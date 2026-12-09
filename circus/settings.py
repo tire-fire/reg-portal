@@ -1,0 +1,351 @@
+"""
+Django settings for the CIRCUS portal.
+
+Everything deployment-specific comes from environment variables (see
+.env.example). Defaults are safe for local development only.
+"""
+
+import logging
+import os
+from pathlib import Path
+
+import dj_database_url
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+logger = logging.getLogger(__name__)
+
+
+def _load_dotenv(path):
+    """Minimal .env support: KEY=value lines; real environment variables win."""
+    if not path.exists():
+        return
+    for line in path.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        os.environ.setdefault(key.strip(), value.strip().strip("'\""))
+
+
+_load_dotenv(BASE_DIR / ".env")
+
+
+def env(name, default=None):
+    return os.environ.get(name, default)
+
+
+def env_bool(name, default=False):
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def env_list(name, default=""):
+    return [item.strip() for item in env(name, default).split(",") if item.strip()]
+
+
+DEBUG = env_bool("DJANGO_DEBUG", False)
+
+SECRET_KEY = env("DJANGO_SECRET_KEY")
+if not SECRET_KEY:
+    if not DEBUG:
+        raise RuntimeError("DJANGO_SECRET_KEY must be set when DJANGO_DEBUG is off.")
+    SECRET_KEY = "dev-only-insecure-key"
+
+ALLOWED_HOSTS = env_list("DJANGO_ALLOWED_HOSTS", "localhost,127.0.0.1")
+CSRF_TRUSTED_ORIGINS = env_list("DJANGO_CSRF_TRUSTED_ORIGINS")
+
+# Public base URL, used in emailed links (verification, invitations).
+SITE_URL = env("SITE_URL", "http://localhost:8000").rstrip("/")
+SITE_NAME = env("SITE_NAME", "CIRCUS Portal")
+
+
+INSTALLED_APPS = [
+    # Unfold reskins the configuration pages; it must come before the admin.
+    # BasicAppConfig, because the default one replaces admin.site with its own
+    # and drops our role-based CircusAdminSite.
+    "unfold.apps.BasicAppConfig",
+    "circus.apps.CircusAdminConfig",
+    "django.contrib.auth",
+    "django.contrib.contenttypes",
+    "django.contrib.sessions",
+    "django.contrib.messages",
+    "django.contrib.staticfiles",
+    "mozilla_django_oidc",
+    "accounts",
+    "core",
+    "teams",
+]
+
+MIDDLEWARE = [
+    "django.middleware.security.SecurityMiddleware",
+    "django.contrib.sessions.middleware.SessionMiddleware",
+    "django.middleware.common.CommonMiddleware",
+    "django.middleware.csrf.CsrfViewMiddleware",
+    "django.contrib.auth.middleware.AuthenticationMiddleware",
+    "django.contrib.messages.middleware.MessageMiddleware",
+    "django.middleware.clickjacking.XFrameOptionsMiddleware",
+]
+
+ROOT_URLCONF = "circus.urls"
+
+TEMPLATES = [
+    {
+        "BACKEND": "django.template.backends.django.DjangoTemplates",
+        "DIRS": [BASE_DIR / "templates"],
+        "APP_DIRS": True,
+        "OPTIONS": {
+            "context_processors": [
+                "django.template.context_processors.request",
+                "django.contrib.auth.context_processors.auth",
+                "django.contrib.messages.context_processors.messages",
+                "core.context_processors.portal",
+            ],
+        },
+    },
+]
+
+WSGI_APPLICATION = "circus.wsgi.application"
+
+DATABASES = {
+    "default": dj_database_url.config(
+        default=f"sqlite:///{BASE_DIR / 'db.sqlite3'}",
+        conn_max_age=600,
+    )
+}
+
+DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
+
+
+# Authentication
+
+AUTH_USER_MODEL = "accounts.User"
+LOGIN_URL = "accounts:login"
+LOGIN_REDIRECT_URL = "home"
+LOGOUT_REDIRECT_URL = "home"
+
+AUTH_PASSWORD_VALIDATORS = [
+    {"NAME": "django.contrib.auth.password_validation.UserAttributeSimilarityValidator"},
+    {
+        "NAME": "django.contrib.auth.password_validation.MinimumLengthValidator",
+        "OPTIONS": {"min_length": 12},
+    },
+    {"NAME": "django.contrib.auth.password_validation.CommonPasswordValidator"},
+    {"NAME": "django.contrib.auth.password_validation.NumericPasswordValidator"},
+]
+
+PASSWORD_HASHERS = [
+    "django.contrib.auth.hashers.Argon2PasswordHasher",
+    "django.contrib.auth.hashers.PBKDF2PasswordHasher",
+]
+
+# Staff sessions are capped so removing someone from an IdP group takes effect
+# within a working day even if they never log out.
+SESSION_COOKIE_AGE = int(env("SESSION_COOKIE_AGE", 12 * 60 * 60))
+SESSION_COOKIE_SECURE = not DEBUG
+CSRF_COOKIE_SECURE = not DEBUG
+SESSION_COOKIE_HTTPONLY = True
+
+# Failed local logins allowed per email+IP before a temporary lockout.
+LOGIN_MAX_FAILURES = int(env("LOGIN_MAX_FAILURES", 5))
+LOGIN_LOCKOUT_SECONDS = int(env("LOGIN_LOCKOUT_SECONDS", 15 * 60))
+
+# How long emailed verification and invitation links stay valid.
+VERIFICATION_MAX_AGE = int(env("VERIFICATION_MAX_AGE", 7 * 24 * 60 * 60))
+
+AUTHENTICATION_BACKENDS = [
+    "accounts.backends.LocalBackend",
+    "accounts.backends.RolePermissionBackend",
+]
+
+
+# Staff SSO: any standards-compliant OpenID Connect provider (Authentik first).
+# Set OIDC_DISCOVERY_URL, or the individual endpoint variables, plus the client
+# credentials. OIDC stays disabled until a client ID is configured.
+
+OIDC_RP_CLIENT_ID = env("OIDC_RP_CLIENT_ID")
+OIDC_RP_CLIENT_SECRET = env("OIDC_RP_CLIENT_SECRET")
+OIDC_DISCOVERY_URL = env("OIDC_DISCOVERY_URL")
+OIDC_OP_ISSUER = env("OIDC_OP_ISSUER")
+OIDC_OP_AUTHORIZATION_ENDPOINT = env("OIDC_OP_AUTHORIZATION_ENDPOINT")
+OIDC_OP_TOKEN_ENDPOINT = env("OIDC_OP_TOKEN_ENDPOINT")
+OIDC_OP_USER_ENDPOINT = env("OIDC_OP_USER_ENDPOINT")
+OIDC_OP_JWKS_ENDPOINT = env("OIDC_OP_JWKS_ENDPOINT")
+OIDC_OP_LOGOUT_ENDPOINT = env("OIDC_OP_LOGOUT_ENDPOINT")
+OIDC_RP_SIGN_ALGO = env("OIDC_RP_SIGN_ALGO", "RS256")
+OIDC_RP_SCOPES = env("OIDC_RP_SCOPES", "openid email profile")
+OIDC_GROUPS_CLAIM = env("OIDC_GROUPS_CLAIM", "groups")
+OIDC_USE_PKCE = True
+OIDC_TIMEOUT = 10
+OIDC_AUTHENTICATION_CALLBACK_URL = "oidc_authentication_callback"
+LOGIN_REDIRECT_URL_FAILURE = "accounts:staff_login_failed"
+
+
+def _discover_oidc():
+    """Fill in unset endpoints from the provider's discovery document."""
+    import requests
+
+    try:
+        response = requests.get(OIDC_DISCOVERY_URL, timeout=OIDC_TIMEOUT)
+        response.raise_for_status()
+        return response.json()
+    except Exception as exc:  # noqa: BLE001 - never block startup on the IdP
+        logger.warning("OIDC discovery failed (%s); staff SSO is disabled.", exc)
+        return None
+
+
+if OIDC_RP_CLIENT_ID and OIDC_DISCOVERY_URL and not OIDC_OP_TOKEN_ENDPOINT:
+    _discovery = _discover_oidc()
+    if _discovery:
+        OIDC_OP_ISSUER = OIDC_OP_ISSUER or _discovery.get("issuer")
+        OIDC_OP_AUTHORIZATION_ENDPOINT = _discovery.get("authorization_endpoint")
+        OIDC_OP_TOKEN_ENDPOINT = _discovery.get("token_endpoint")
+        OIDC_OP_USER_ENDPOINT = _discovery.get("userinfo_endpoint")
+        OIDC_OP_JWKS_ENDPOINT = _discovery.get("jwks_uri")
+        OIDC_OP_LOGOUT_ENDPOINT = OIDC_OP_LOGOUT_ENDPOINT or _discovery.get(
+            "end_session_endpoint"
+        )
+
+OIDC_ENABLED = bool(
+    OIDC_RP_CLIENT_ID
+    and OIDC_OP_AUTHORIZATION_ENDPOINT
+    and OIDC_OP_TOKEN_ENDPOINT
+    and OIDC_OP_USER_ENDPOINT
+)
+if OIDC_ENABLED:
+    # mozilla-django-oidc's backend refuses to load without its settings, so it
+    # is only registered once SSO is configured.
+    AUTHENTICATION_BACKENDS.insert(0, "accounts.backends.StaffOIDCBackend")
+
+
+# Configuration pages (Django admin, reskinned with Unfold).
+
+def _admin_link(name):
+    from django.urls import reverse_lazy
+
+    return reverse_lazy(f"admin:{name}_changelist")
+
+
+def _static(path):
+    def resolve(request):
+        from django.templatetags.static import static
+
+        return static(path)
+
+    return resolve
+
+
+# Sidebar links only administrators see. Team pages are open to every portal role.
+ADMIN_ONLY = "circus.admin_site.is_administrator"
+
+UNFOLD = {
+    "SITE_TITLE": "CIRCUS admin",
+    "SITE_HEADER": "CIRCUS",
+    "SITE_SUBHEADER": "Admin portal",
+    "SITE_URL": "/",
+    "SITE_ICON": _static("img/favicon-64.png"),
+    "SITE_FAVICONS": [
+        {"rel": "icon", "sizes": "32x32", "type": "image/png", "href": _static("img/favicon-32.png")},
+    ],
+    "ENVIRONMENT": "circus.admin_site.environment_label",
+    "DASHBOARD_CALLBACK": "circus.admin_site.dashboard",
+    "SHOW_VIEW_ON_SITE": False,
+    "COLORS": {
+        # Tailwind's red palette, matching the logo and Pico's red theme.
+        "primary": {
+            "50": "oklch(97.1% .013 17.38)",
+            "100": "oklch(93.6% .032 17.717)",
+            "200": "oklch(88.5% .062 18.334)",
+            "300": "oklch(80.8% .114 19.571)",
+            "400": "oklch(70.4% .191 22.216)",
+            "500": "oklch(63.7% .237 25.331)",
+            "600": "oklch(57.7% .245 27.325)",
+            "700": "oklch(50.5% .213 27.518)",
+            "800": "oklch(44.4% .177 26.899)",
+            "900": "oklch(39.6% .141 25.723)",
+            "950": "oklch(25.8% .092 26.042)",
+        },
+    },
+    "SIDEBAR": {
+        "show_search": True,
+        "show_all_applications": False,
+        "navigation": [
+            {
+                "title": "Teams",
+                "items": [
+                    {"title": "Teams", "icon": "groups", "link": _admin_link("teams_team")},
+                    {"title": "Audit log", "icon": "history", "link": _admin_link("core_auditevent"), "permission": ADMIN_ONLY},
+                ],
+            },
+            {
+                "title": "Events",
+                "items": [
+                    {"title": "Events", "icon": "event", "link": _admin_link("core_event"), "permission": ADMIN_ONLY},
+                    {"title": "Event categories", "icon": "label", "link": _admin_link("core_eventcategory"), "permission": ADMIN_ONLY},
+                ],
+            },
+            {
+                "title": "Season setup",
+                "items": [
+                    {"title": "Seasons", "icon": "calendar_month", "link": _admin_link("core_season"), "permission": ADMIN_ONLY},
+                    {"title": "Regions", "icon": "map", "link": _admin_link("core_region"), "permission": ADMIN_ONLY},
+                    {"title": "Team states", "icon": "flag", "link": _admin_link("core_teamstate"), "permission": ADMIN_ONLY},
+                    {"title": "Status changes", "icon": "alt_route", "link": _admin_link("core_teamtransition"), "permission": ADMIN_ONLY},
+                    {"title": "Registration questions", "icon": "dynamic_form", "link": _admin_link("core_customfield"), "permission": ADMIN_ONLY},
+                    {"title": "Presentation roles", "icon": "badge", "link": _admin_link("core_presentationrole"), "permission": ADMIN_ONLY},
+                    {"title": "Payment pages", "icon": "payments", "link": _admin_link("core_paymentpage"), "permission": ADMIN_ONLY},
+                    {"title": "Portal settings", "icon": "settings", "link": _admin_link("core_portalsettings"), "permission": ADMIN_ONLY},
+                ],
+            },
+            {
+                "title": "Access",
+                "items": [
+                    {"title": "Role mappings", "icon": "admin_panel_settings", "link": _admin_link("accounts_rolemapping"), "permission": ADMIN_ONLY},
+                    {"title": "Users", "icon": "person", "link": _admin_link("accounts_user"), "permission": ADMIN_ONLY},
+                ],
+            },
+        ],
+    },
+}
+
+
+# Internationalization
+
+LANGUAGE_CODE = "en-us"
+TIME_ZONE = env("TIME_ZONE", "UTC")
+USE_I18N = True
+USE_TZ = True
+
+
+# Static files
+
+STATIC_URL = "static/"
+STATICFILES_DIRS = [BASE_DIR / "static"]
+STATIC_ROOT = BASE_DIR / "staticfiles"
+
+
+# System email (verification, invitations, notifications). Correspondence
+# mailboxes for staff are configured in the admin UI in Phase 2.
+
+EMAIL_BACKEND = env(
+    "EMAIL_BACKEND",
+    "django.core.mail.backends.console.EmailBackend"
+    if DEBUG
+    else "django.core.mail.backends.smtp.EmailBackend",
+)
+EMAIL_HOST = env("EMAIL_HOST", "localhost")
+EMAIL_PORT = int(env("EMAIL_PORT", 587))
+EMAIL_HOST_USER = env("EMAIL_HOST_USER", "")
+EMAIL_HOST_PASSWORD = env("EMAIL_HOST_PASSWORD", "")
+EMAIL_USE_TLS = env_bool("EMAIL_USE_TLS", True)
+EMAIL_USE_SSL = env_bool("EMAIL_USE_SSL", False)
+DEFAULT_FROM_EMAIL = env("DEFAULT_FROM_EMAIL", "CIRCUS <no-reply@wccomps.org>")
+
+
+LOGGING = {
+    "version": 1,
+    "disable_existing_loggers": False,
+    "handlers": {"console": {"class": "logging.StreamHandler"}},
+    "root": {"handlers": ["console"], "level": env("LOG_LEVEL", "INFO")},
+}

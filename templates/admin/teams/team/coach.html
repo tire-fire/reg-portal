@@ -1,0 +1,8 @@
+{% extends "admin/teams/team/_action_page.html" %}
+{% load unfold %}
+{% block intro %}
+    <div class="mb-6">
+        {% component "unfold/components/text.html" %}The current coach{% if team.coach %} ({{ team.coach.full_name }}, {{ team.coach.email }}){% endif %} is removed from <strong>{{ team.team_id }}</strong>, and the new coach is emailed an invitation to accept.{% endcomponent %}
+    </div>
+{% endblock %}
+{% block submit_label %}Change coach{% endblock %}

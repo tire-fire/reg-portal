@@ -1,0 +1,418 @@
+import nh3
+from django import forms as django_forms
+from django.contrib import messages
+from django.contrib.auth import get_user_model, login
+from django.contrib.auth.decorators import login_required
+from django.core.exceptions import PermissionDenied
+from django.db.models import Prefetch
+from django.core.cache import cache
+from django.http import Http404, JsonResponse
+from django.shortcuts import get_object_or_404, redirect, render
+from django.urls import reverse
+from django.views.decorators.http import require_GET, require_POST
+
+from core.markdown import render_markdown
+from core.models import PaymentPage, PortalSettings, Season
+
+from . import services
+from .forms import (
+    AcceptInviteForm,
+    CoachForm,
+    MemberForm,
+    RegistrationForm,
+    SCHOOL_REGISTERED,
+    RequiredMemberForm,
+    TeamDetailsForm,
+    check_member_emails,
+)
+from core import custom_fields
+from .models import Team, TeamMember
+from .services import TeamRuleError
+
+
+def load_team(team_id):
+    queryset = Team.objects.select_related("season", "state", "region").prefetch_related(
+        Prefetch("members", queryset=TeamMember.objects.select_related("presentation_role"))
+    )
+    return get_object_or_404(queryset, team_id=team_id.upper())
+
+
+def back_to_team(request, team):
+    if services.member_role_for(request.user, team):
+        return redirect(f"{reverse('teams:dashboard')}?team={team.team_id}")
+    return redirect("admin:teams_team_change", team.pk)
+
+
+# Registration ----------------------------------------------------------------
+
+
+def register(request):
+    season = Season.current()
+    if season is None or not season.registration_open:
+        return render(request, "teams/registration_closed.html", {"season": season})
+
+    user = request.user if request.user.is_authenticated else None
+    if user is not None and user.is_sso:
+        messages.error(request, "Staff accounts can't register teams.")
+        return redirect("home")
+
+    extra = max(PortalSettings.load().max_team_members - 1, 0)
+    MemberFormSet = django_forms.formset_factory(MemberForm, extra=extra, max_num=extra)
+    form = RegistrationForm(request.POST or None, season=season, user=user)
+    members = MemberFormSet(
+        request.POST or None,
+        prefix="members",
+        form_kwargs={"questions": custom_fields.person_questions("member")},
+    )
+
+    if (
+        request.method == "POST"
+        and form.is_valid()
+        and members.is_valid()
+        and check_member_emails(form, members)
+    ):
+        data = form.cleaned_data
+        reg = services.Registration(
+            school_name=data["school_name"],
+            school_city=data["school_city"],
+            school_state=data["school_state"],
+            region=data["region"],
+            captain_name=data["captain_name"],
+            captain_email=data.get("captain_email", ""),
+            coach_name=data["coach_name"],
+            coach_email=data["coach_email"],
+            password=data.get("password"),
+            members=tuple(
+                (m.cleaned_data["full_name"], m.cleaned_data["email"],
+                 m.cleaned_data.get("presentation_role"), m.collected_answers)
+                for m in members
+                if not m.is_blank
+            ),
+            team_answers=form.team_answers,
+            captain_answers=form.captain_answers,
+        )
+        try:
+            team = services.register_team(season, reg, user=user)
+        except TeamRuleError as exc:
+            form.add_error(None, str(exc))
+        else:
+            if user is None:
+                login(request, team.captain.user, backend="accounts.backends.LocalBackend")
+            messages.success(
+                request,
+                f"Team {team.team_id} registered. Check your email to verify your "
+                "address. We've also emailed your coach.",
+            )
+            return redirect(f"{reverse('teams:dashboard')}?team={team.team_id}")
+
+    return render(
+        request,
+        "teams/register.html",
+        {"form": form, "members": members, "season": season},
+    )
+
+
+LIVE_CHECK_LIMIT = 60  # lookups per visitor per window
+LIVE_CHECK_WINDOW = 10 * 60
+
+
+@require_GET
+def register_check(request):
+    """Live check for one registration field, called as the user leaves it.
+
+    Returns {"status": "ok" | "error" | "warning", "code", "message"}. It says
+    nothing the form wouldn't say on submit, and is rate-limited per IP to
+    make bulk lookups of who is registered impractical.
+    """
+    season = Season.current()
+    if season is None or not season.registration_open:
+        return JsonResponse({"status": "ok"})
+
+    key = "register-check:" + request.META.get("REMOTE_ADDR", "")
+    count = cache.get_or_set(key, 0, LIVE_CHECK_WINDOW)
+    if count >= LIVE_CHECK_LIMIT:
+        return JsonResponse({"status": "ok", "code": "rate_limited"}, status=429)
+    try:
+        cache.incr(key)
+    except ValueError:
+        cache.set(key, 1, LIVE_CHECK_WINDOW)
+
+    field, value = request.GET.get("field", ""), request.GET.get("value", "").strip()
+    if field == "school_name":
+        if services.school_registered(value, season):
+            return JsonResponse({"status": "warning", "code": "school_registered", "message": SCHOOL_REGISTERED})
+        return JsonResponse({"status": "ok"})
+    if field in {"captain_email", "coach_email", "member_email"}:
+        problem = services.email_problem(
+            value,
+            season,
+            as_captain=field == "captain_email",
+            user=request.user if request.user.is_authenticated else None,
+        )
+        if problem == services.ACCOUNT_EXISTS:
+            return JsonResponse({
+                "status": "error",
+                "code": "account_exists",
+                "message": problem,
+                "login_url": f"{reverse('accounts:login')}?next={reverse('teams:register')}",
+            })
+        if problem:
+            return JsonResponse({"status": "error", "code": "email_taken", "message": problem})
+        return JsonResponse({"status": "ok"})
+    return JsonResponse({"status": "ok"})
+
+
+def verify(request, token):
+    member = services.member_from_token(token)
+    if member is None:
+        return render(request, "teams/link_invalid.html", status=400)
+    if member.kind == TeamMember.Kind.COACH and member.user is None:
+        # A coach without an account needs to set a password first.
+        return redirect("teams:invite", token)
+    services.mark_verified(member, member.user)
+    messages.success(request, f"Thanks, {member.email} is verified.")
+    if request.user.is_authenticated:
+        return redirect(f"{reverse('teams:dashboard')}?team={member.team.team_id}")
+    return redirect("accounts:login")
+
+
+def invite(request, token):
+    coach = services.member_from_token(token)
+    if coach is None or coach.kind != TeamMember.Kind.COACH:
+        return render(request, "teams/link_invalid.html", status=400)
+    team = coach.team
+    if coach.is_verified:
+        messages.info(request, "You've already accepted this invitation.")
+        return redirect("teams:dashboard" if request.user.is_authenticated else "accounts:login")
+
+    existing = get_user_model().objects.filter(email=coach.email).first()
+    form = AcceptInviteForm(
+        request.POST or None,
+        needs_password=existing is None,
+        initial={"full_name": coach.full_name},
+        answers=coach.answers,
+    )
+    if request.method == "POST":
+        action = request.POST.get("action")
+        try:
+            if action == "decline":
+                services.decline_coach_invite(coach)
+                return render(request, "teams/invite_declined.html", {"team": team})
+            if action == "accept" and form.is_valid():
+                user = services.accept_coach_invite(
+                    coach,
+                    full_name=form.cleaned_data["full_name"],
+                    password=form.cleaned_data.get("password"),
+                    user=existing,
+                    answers=form.collected_answers,
+                )
+                if existing is None:
+                    login(request, user, backend="accounts.backends.LocalBackend")
+                    messages.success(request, f"Welcome! You're now the coach for {team.team_id}.")
+                    return redirect(f"{reverse('teams:dashboard')}?team={team.team_id}")
+                messages.success(
+                    request, f"You're now the coach for {team.team_id}. Log in to see the team."
+                )
+                return redirect("accounts:login")
+        except TeamRuleError as exc:
+            form.add_error(None, str(exc))
+
+    return render(
+        request,
+        "teams/invite.html",
+        {"coach": coach, "team": team, "form": form, "existing": existing},
+    )
+
+
+# Team dashboard --------------------------------------------------------------
+
+
+@login_required
+def dashboard(request):
+    teams = list(services.teams_for_user(request.user))
+    if not teams:
+        if request.user.is_sso:
+            return redirect("staff:home")
+        return render(request, "teams/no_team.html")
+    wanted = request.GET.get("team", "").upper()
+    team = next((t for t in teams if t.team_id == wanted), teams[0])
+    team = load_team(team.team_id)
+    team_qs = custom_fields.team_questions()
+    attach_answers(team)
+    return render(
+        request,
+        "teams/dashboard.html",
+        {
+            "team": team,
+            "teams": teams,
+            "my_role": services.member_role_for(request.user, team),
+            "checklist": services.checklist(team),
+            "can_edit_roster": services.can_edit_roster(request.user, team),
+            "can_change_coach": services.can_change_coach(request.user, team),
+            "max_members": PortalSettings.load().max_team_members,
+            "has_payment_page": PaymentPage.for_team(team) is not None,
+            "team_questions": team_qs,
+            "team_answers": custom_fields.answer_rows(team_qs, team.answers),
+        },
+    )
+
+
+def attach_answers(team, *, hide_sensitive=False):
+    """Give each member `answer_rows` for the roster table."""
+    person_qs = custom_fields.person_questions(hide_sensitive=hide_sensitive)
+    for member in team.members.all():
+        member.answer_rows = custom_fields.answer_rows(
+            [q for q in person_qs if custom_fields.applies_to_member(q, member)], member.answers
+        )
+    team.has_coach_questions = any(q.ask_coach for q in person_qs)
+
+
+@login_required
+def team_details(request, team_id):
+    team = _roster_team(request, team_id)
+    form = TeamDetailsForm(request.POST or None, team=team)
+    if not form.questions:
+        return back_to_team(request, team)
+    if request.method == "POST" and form.is_valid():
+        services.update_team_answers(team, form.collected_answers, actor=request.user)
+        messages.success(request, "Team details saved.")
+        return back_to_team(request, team)
+    return render(
+        request, "teams/member_form.html", {"team": team, "form": form, "title": "Team details"}
+    )
+
+
+@login_required
+def payment(request, team_id):
+    team = load_team(team_id)
+    if not services.can_view_team(request.user, team):
+        raise PermissionDenied
+    page = PaymentPage.for_team(team)
+    if page is None:
+        raise Http404("No payment page has been set up yet.")
+    return render(request, "teams/payment.html", {"team": team, "body": render_payment(page, team)})
+
+
+def render_payment(page, team):
+    fields = {
+        "team_id": team.team_id,
+        "school_name": team.school_name,
+        "amount": page.amount,
+        "region": team.region.name,
+        "season": team.season.name,
+    }
+    text = page.body
+    for key, value in fields.items():
+        # Escape merge values so a school name can't inject markup.
+        text = text.replace("{{" + key + "}}", nh3.clean_text(value))
+    return render_markdown(text)
+
+
+# Roster ------------------------------------------------------------------------
+
+
+def _roster_team(request, team_id):
+    team = load_team(team_id)
+    if not services.can_edit_roster(request.user, team):
+        raise PermissionDenied
+    return team
+
+
+@login_required
+def member_add(request, team_id):
+    team = _roster_team(request, team_id)
+    form = RequiredMemberForm(request.POST or None)
+    if request.method == "POST" and form.is_valid():
+        try:
+            services.add_member(
+                team, actor=request.user, answers=form.collected_answers, **form.details
+            )
+        except TeamRuleError as exc:
+            form.add_error(None, str(exc))
+        else:
+            messages.success(request, "Member added.")
+            return back_to_team(request, team)
+    return render(request, "teams/member_form.html", {"team": team, "form": form, "title": "Add member"})
+
+
+@login_required
+def member_edit(request, team_id, member_id):
+    team = _roster_team(request, team_id)
+    member = get_object_or_404(TeamMember, team=team, pk=member_id)
+    initial = {
+        "full_name": member.full_name,
+        "email": member.email,
+        "presentation_role": member.presentation_role,
+    }
+    form = RequiredMemberForm(
+        request.POST or None,
+        initial=initial,
+        questions=custom_fields.person_questions(member.kind),
+        answers=member.answers,
+    )
+    if member.can_log_in:
+        form.fields["email"].disabled = True
+    if member.kind == TeamMember.Kind.COACH:
+        # The coach row only edits the coach's answers; Change coach replaces them.
+        for name in ("full_name", "email", "presentation_role"):
+            form.fields[name].disabled = True
+    if request.method == "POST" and form.is_valid():
+        try:
+            services.update_member(
+                member, actor=request.user, answers=form.collected_answers, **form.details
+            )
+        except TeamRuleError as exc:
+            form.add_error(None, str(exc))
+        else:
+            messages.success(request, "Member updated.")
+            return back_to_team(request, team)
+    return render(
+        request,
+        "teams/member_form.html",
+        {"team": team, "form": form, "member": member, "title": f"Edit {member.full_name}"},
+    )
+
+
+@login_required
+@require_POST
+def member_remove(request, team_id, member_id):
+    team = _roster_team(request, team_id)
+    member = get_object_or_404(TeamMember, team=team, pk=member_id)
+    try:
+        services.remove_member(member, actor=request.user)
+        messages.success(request, f"Removed {member.full_name}.")
+    except TeamRuleError as exc:
+        messages.error(request, str(exc))
+    return back_to_team(request, team)
+
+
+@login_required
+@require_POST
+def member_resend(request, team_id, member_id):
+    team = load_team(team_id)
+    member = get_object_or_404(TeamMember, team=team, pk=member_id)
+    if not (services.can_manage_team(request.user, team) or services.member_role_for(request.user, team)):
+        raise PermissionDenied
+    try:
+        services.resend(member, actor=request.user)
+        messages.success(request, f"Sent a new link to {member.email}.")
+    except TeamRuleError as exc:
+        messages.error(request, str(exc))
+    return back_to_team(request, team)
+
+
+@login_required
+def coach_change(request, team_id):
+    team = load_team(team_id)
+    if not services.can_change_coach(request.user, team):
+        raise PermissionDenied
+    form = CoachForm(request.POST or None)
+    if request.method == "POST" and form.is_valid():
+        try:
+            services.change_coach(team, actor=request.user, **form.cleaned_data)
+        except TeamRuleError as exc:
+            form.add_error(None, str(exc))
+        else:
+            messages.success(request, "Coach changed. We've emailed them an invitation.")
+            return back_to_team(request, team)
+    return render(request, "teams/coach_form.html", {"team": team, "form": form})

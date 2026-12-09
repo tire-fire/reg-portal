@@ -1,0 +1,3 @@
+Team {{ team.team_id }} ({{ team.school_name }}, {{ team.region }}) has verified its captain and coach and is ready for review.
+
+{{ link }}

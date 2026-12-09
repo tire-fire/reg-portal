@@ -1,0 +1,48 @@
+{# Shared by the team dashboard and the staff team page. #}
+<div class="overflow-auto">
+<table>
+  <thead><tr><th>Name</th><th>Role</th><th>Email</th><th>Status</th><th></th></tr></thead>
+  <tbody>
+  {% with coach=team.coach %}
+    <tr>
+      <td>{% if coach %}{{ coach.full_name }}{% include "teams/_answers.html" with member=coach %}{% else %}<em>No coach</em>{% endif %}</td>
+      <td>Coach</td>
+      <td>{{ coach.email }}</td>
+      <td>{% if coach.is_verified %}✓ Verified{% elif coach.declined_at %}✗ Declined{% elif coach %}Invitation pending{% endif %}</td>
+      <td>
+        {% if coach and not coach.is_verified %}
+          <form method="post" action="{% url 'teams:member_resend' team.team_id coach.id %}">{% csrf_token %}<input type="submit" class="secondary outline" value="Resend invite"></form>
+        {% endif %}
+        {% if coach and can_edit_roster and team.has_coach_questions %}<a href="{% url 'teams:member_edit' team.team_id coach.id %}">Edit</a>{% endif %}
+        {% if can_change_coach %}<a href="{% url 'teams:coach_change' team.team_id %}">Change coach</a>{% endif %}
+      </td>
+    </tr>
+  {% endwith %}
+  {% for m in team.roster %}
+    <tr>
+      <td>{{ m.full_name }}{% include "teams/_answers.html" with member=m %}</td>
+      <td>{{ m.get_kind_display }}{% if m.presentation_role %}<br><small>{{ m.presentation_role }}</small>{% endif %}</td>
+      <td>{{ m.email }}</td>
+      <td>{% if m.kind == "captain" %}{% if m.is_verified %}✓ Verified{% else %}Not verified{% endif %}{% endif %}</td>
+      <td>
+        {% if m.kind == "captain" and not m.is_verified %}
+          <form method="post" action="{% url 'teams:member_resend' team.team_id m.id %}">{% csrf_token %}<input type="submit" class="secondary outline" value="Resend verification"></form>
+        {% endif %}
+        {% if can_edit_roster %}
+          <a href="{% url 'teams:member_edit' team.team_id m.id %}">Edit</a>
+          {% if m.kind == "member" %}
+          <form method="post" action="{% url 'teams:member_remove' team.team_id m.id %}" onsubmit="return confirm('Remove {{ m.full_name|escapejs }} from the team?')">{% csrf_token %}<input type="submit" class="secondary outline" value="Remove"></form>
+          {% endif %}
+        {% endif %}
+      </td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{% if can_edit_roster %}
+  <p>{% if team.roster|length < max_members %}<a href="{% url 'teams:member_add' team.team_id %}" role="button">Add member</a> {% endif %}
+  <small>{{ team.roster|length }} of {{ max_members }} members.</small></p>
+{% elif team.state.roster_locked %}
+  <p><small>The roster is locked because the team is {{ team.state.label_for_team|lower }}. Contact the organizers to change it.</small></p>
+{% endif %}

@@ -1,0 +1,5 @@
+Hello,
+
+The status of team {{ team.team_id }} ({{ team.school_name }}) is now: {{ state.label_for_team }}.
+
+{{ link }}

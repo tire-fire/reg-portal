@@ -1,0 +1,5 @@
+{% extends "base.html" %}
+{% block content %}
+<p><a href="{% url 'teams:dashboard' %}?team={{ team.team_id }}">← Back to team</a></p>
+<article>{{ body }}</article>
+{% endblock %}

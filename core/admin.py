@@ -1,0 +1,136 @@
+from django.contrib import admin
+from unfold.admin import ModelAdmin, TabularInline
+
+from .models import (
+    AuditEvent,
+    CustomField,
+    Event,
+    EventCategory,
+    PaymentPage,
+    PortalSettings,
+    PresentationRole,
+    Region,
+    Season,
+    TeamState,
+    TeamTransition,
+)
+
+
+@admin.register(Season)
+class SeasonAdmin(ModelAdmin):
+    list_display = ["name", "code", "is_current", "registration_open"]
+    list_editable = ["is_current", "registration_open"]
+
+
+@admin.register(Region)
+class RegionAdmin(ModelAdmin):
+    list_display = ["name", "code", "order", "active", "selectable_at_registration"]
+    list_editable = ["order", "active", "selectable_at_registration"]
+    prepopulated_fields = {"code": ["name"]}
+
+
+class TransitionInline(TabularInline):
+    model = TeamTransition
+    fk_name = "from_state"
+    extra = 0
+    fields = [
+        "to_state", "label", "min_role", "require_reason",
+        "check_verified", "check_payment", "check_roster", "notify_team", "order",
+    ]
+
+
+@admin.register(TeamState)
+class TeamStateAdmin(ModelAdmin):
+    list_display = ["name", "team_label", "order", "is_initial", "blocks_emails", "roster_locked"]
+    list_editable = ["order"]
+    prepopulated_fields = {"slug": ["name"]}
+    inlines = [TransitionInline]
+
+
+@admin.register(TeamTransition)
+class TeamTransitionAdmin(ModelAdmin):
+    list_display = ["from_state", "to_state", "label", "min_role", "check_verified", "check_payment"]
+    list_filter = ["from_state", "to_state"]
+
+
+@admin.register(PresentationRole)
+class PresentationRoleAdmin(ModelAdmin):
+    list_display = ["name", "order"]
+    list_editable = ["order"]
+
+
+@admin.register(CustomField)
+class CustomFieldAdmin(ModelAdmin):
+    list_display = ["label", "key", "applies_to", "field_type", "required", "sensitive", "active", "order"]
+    list_editable = ["required", "active", "order"]
+    list_filter = ["applies_to", "active"]
+    search_fields = ["label", "key"]
+    fieldsets = [
+        (None, {"fields": ["label", "key", "help_text"]}),
+        ("Answer", {"fields": ["field_type", "choices"]}),
+        ("Who answers", {"fields": ["applies_to", "ask_coach", "required"]}),
+        ("Visibility", {"fields": ["sensitive", "active", "order"]}),
+    ]
+
+    def get_readonly_fields(self, request, obj=None):
+        # Answers are stored under the key, so it's fixed once created.
+        return ["key"] if obj else []
+
+
+@admin.register(PaymentPage)
+class PaymentPageAdmin(ModelAdmin):
+    list_display = ["season", "region", "amount"]
+    list_filter = ["season"]
+
+
+@admin.register(PortalSettings)
+class PortalSettingsAdmin(ModelAdmin):
+    def has_add_permission(self, request):
+        return not PortalSettings.objects.exists() and super().has_add_permission(request)
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(AuditEvent)
+class AuditEventAdmin(ModelAdmin):
+    list_display = ["created_at", "kind", "team", "actor", "message"]
+    list_filter = ["kind"]
+    search_fields = ["message", "team__team_id", "actor__email"]
+    readonly_fields = [f.name for f in AuditEvent._meta.fields]
+
+    # The audit log is append-only.
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(EventCategory)
+class EventCategoryAdmin(ModelAdmin):
+    list_display = ["name", "color", "order"]
+    list_editable = ["order"]
+
+
+@admin.register(Event)
+class EventAdmin(ModelAdmin):
+    list_display = ["title", "category", "starts_at", "ends_at", "region_list", "is_published", "is_featured"]
+    list_filter = ["is_published", "is_featured", "category", "regions"]
+    list_editable = ["is_published", "is_featured"]
+    search_fields = ["title", "summary", "location"]
+    date_hierarchy = "starts_at"
+    filter_horizontal = ["regions"]
+    fieldsets = [
+        (None, {"fields": ["title", "category", "summary", "body"]}),
+        ("When and where", {"fields": ["starts_at", "ends_at", "all_day", "location", "regions"]}),
+        ("Link", {"fields": ["link_url", "link_label"]}),
+        ("Visibility", {"fields": ["is_published", "is_featured"]}),
+    ]
+
+    @admin.display(description="Regions")
+    def region_list(self, obj):
+        return ", ".join(r.name for r in obj.regions.all()) or "All"

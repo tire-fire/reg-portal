@@ -1,0 +1,449 @@
+"""Team management in the admin portal.
+
+Viewers see teams in their regions read-only; Organizers can edit details,
+the roster and status; Administrators everything. Every change goes through
+the same rules as the team-facing pages (teams.services) and is logged to the
+team's timeline.
+"""
+
+from django import forms
+from django.contrib import admin, messages
+from django.core.exceptions import PermissionDenied, ValidationError
+from django.db.models import Count, Q
+from django.forms.models import BaseInlineFormSet
+from django.shortcuts import get_object_or_404, redirect
+from django.template.response import TemplateResponse
+from django.urls import path, reverse
+from unfold.admin import ModelAdmin, StackedInline
+from unfold.decorators import action, display
+from unfold.widgets import (
+    UnfoldAdminEmailInputWidget,
+    UnfoldAdminTextareaWidget,
+    UnfoldAdminTextInputWidget,
+    UnfoldBooleanWidget,
+)
+
+from accounts.roles import ALL_REGIONS, Role, has_role, region_scope
+from core import custom_fields
+from core.models import PortalSettings, Region, TeamTransition, log_event
+
+from . import services
+from .exports import people_csv, teams_csv
+from .models import Team, TeamMember
+from .services import TeamRuleError
+
+# Unfold label colours for the default team states; other states show gray.
+STATE_LABELS = {
+    "Pending": "warning",
+    "Registered": "info",
+    "Playing": "success",
+    "Withdrawn": "danger",
+    "Rejected": "danger",
+}
+
+
+class AnswersModelForm(forms.ModelForm):
+    """Base for admin forms that also edit registration answers (see with_questions)."""
+
+    questions = ()
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        answers = self.instance.answers or {}
+        for q in self.questions:
+            if q.key in answers:
+                self.initial.setdefault(custom_fields.field_name(q), answers[q.key])
+
+    def save(self, commit=True):
+        self.instance.answers = custom_fields.collect(
+            self.cleaned_data, self.questions, self.instance.answers
+        )
+        return super().save(commit)
+
+
+def with_questions(question_list):
+    """A form class with one admin field per question; staff aren't forced to answer."""
+    attrs = custom_fields.build_fields(question_list, admin=True)
+    attrs["questions"] = question_list
+    return type("AnswersForm", (AnswersModelForm,), attrs)
+
+
+def hide_sensitive(request, team):
+    """Viewers (no Organizer rights over the team) don't see sensitive answers."""
+    if team is None:
+        return not has_role(request.user, Role.ORGANIZER)
+    return not services.can_manage_team(request.user, team)
+
+
+def question_names(question_list):
+    return [custom_fields.field_name(q) for q in question_list]
+
+
+class MemberFormSet(BaseInlineFormSet):
+    """Roster edits from the portal follow the same rules as the team pages."""
+
+    def clean(self):
+        super().clean()
+        team = self.instance
+        emails, competitors = set(), 0
+        for form in self.forms:
+            if not getattr(form, "cleaned_data", None):
+                continue
+            member = form.instance
+            kind = member.kind if member.pk else TeamMember.Kind.MEMBER
+            if self.can_delete and self._should_delete_form(form):
+                if kind != TeamMember.Kind.MEMBER:
+                    raise ValidationError(
+                        "The captain and coach can't be removed. Use Change coach instead."
+                    )
+                continue
+            email = (form.cleaned_data.get("email") or "").strip().lower()
+            if member.pk and kind != TeamMember.Kind.MEMBER and email != member.email:
+                form.add_error(
+                    "email",
+                    "The captain's and coach's emails are their logins. Use Change coach for the coach.",
+                )
+            elif email in emails:
+                form.add_error("email", "This email is already on this team.")
+            elif (not member.pk or "email" in form.changed_data) and services.email_conflict(
+                email, team.season, exclude_team=team
+            ):
+                form.add_error("email", services.EMAIL_TAKEN)
+            emails.add(email)
+            if kind != TeamMember.Kind.COACH:
+                competitors += 1
+        max_members = PortalSettings.load().max_team_members
+        if competitors > max_members:
+            raise ValidationError(f"A team can have at most {max_members} members.")
+
+
+class MemberInline(StackedInline):
+    model = TeamMember
+    formset = MemberFormSet
+    extra = 0
+    fields = ["kind", "full_name", "email", "presentation_role", "verified"]
+    readonly_fields = ["kind", "verified"]
+    verbose_name = "member"
+    verbose_name_plural = "Team members"
+
+    @display(description="Verified", boolean=True)
+    def verified(self, obj):
+        if obj.pk is None or obj.kind == TeamMember.Kind.MEMBER:
+            return None
+        return obj.is_verified
+
+    def _questions(self, request, obj):
+        return custom_fields.person_questions(hide_sensitive=hide_sensitive(request, obj))
+
+    def get_fieldsets(self, request, obj=None):
+        # Member details on one line, answers on the line below, so the
+        # questions don't squeeze the name and email.
+        fieldsets = [(None, {"fields": [tuple(self.fields)]})]
+        names = question_names(self._questions(request, obj))
+        if names:
+            fieldsets.append((None, {"fields": [tuple(names)]}))
+        return fieldsets
+
+    def get_formset(self, request, obj=None, **kwargs):
+        kwargs["form"] = with_questions(self._questions(request, obj))
+        return super().get_formset(request, obj, **kwargs)
+
+    def _can_manage(self, request, obj):
+        return obj is None or services.can_manage_team(request.user, obj)
+
+    def has_add_permission(self, request, obj=None):
+        return super().has_add_permission(request, obj) and self._can_manage(request, obj)
+
+    def has_change_permission(self, request, obj=None):
+        return super().has_change_permission(request, obj) and self._can_manage(request, obj)
+
+    def has_delete_permission(self, request, obj=None):
+        return super().has_delete_permission(request, obj) and self._can_manage(request, obj)
+
+
+@admin.register(Team)
+class TeamAdmin(ModelAdmin):
+    list_display = [
+        "team_id", "school", "region", "status", "verified", "member_count",
+        "payment_status", "created_at",
+    ]
+    list_display_links = ["team_id", "school"]
+    list_filter = ["season", "state", "region", "payment_status"]
+    search_fields = ["team_id", "school_name", "members__email", "members__full_name"]
+    list_per_page = 50
+    actions = ["export_csv", "export_people_csv"]
+    readonly_fields = ["team_id", "season", "state", "created_at"]
+    fieldsets = [
+        (None, {"fields": ["team_id", "season", "state", "created_at"]}),
+        ("School", {"fields": ["school_name", "school_city", "school_state", "region"]}),
+        ("Payment", {"fields": ["payment_status", "payment_amount", "payment_reference"]}),
+    ]
+    inlines = [MemberInline]
+    change_form_outer_before_template = "admin/teams/team/status_panel.html"
+    change_form_outer_after_template = "admin/teams/team/timeline.html"
+
+    # List -------------------------------------------------------------------
+
+    def get_queryset(self, request):
+        return (
+            services.teams_visible_to(request.user)
+            .select_related("season", "state", "region")
+            .annotate(
+                verified_count=Count(
+                    "members",
+                    filter=Q(
+                        members__kind__in=[TeamMember.Kind.CAPTAIN, TeamMember.Kind.COACH],
+                        members__email_verified_at__isnull=False,
+                    ),
+                    distinct=True,
+                ),
+                competitor_count=Count(
+                    "members", filter=~Q(members__kind=TeamMember.Kind.COACH), distinct=True
+                ),
+            )
+            .order_by("state__order", "-created_at")
+        )
+
+    @display(description="School", ordering="school_name", header=True)
+    def school(self, obj):
+        place = ", ".join(p for p in (obj.school_city, obj.school_state) if p)
+        return obj.school_name, place
+
+    @display(description="Status", ordering="state__order", label=STATE_LABELS)
+    def status(self, obj):
+        return obj.state.name
+
+    @display(description="Captain & coach verified")
+    def verified(self, obj):
+        return "✓ Both" if obj.verified_count == 2 else f"{obj.verified_count} of 2"
+
+    @display(description="Members", ordering="competitor_count")
+    def member_count(self, obj):
+        return obj.competitor_count
+
+    def _export_questions(self, request, teams, person=False):
+        hide = any(hide_sensitive(request, team) for team in teams)
+        if person:
+            return custom_fields.person_questions(hide_sensitive=hide)
+        return custom_fields.team_questions(hide_sensitive=hide)
+
+    @action(description="Export selected teams as CSV", icon="download")
+    def export_csv(self, request, queryset):
+        teams = list(queryset.prefetch_related("members"))
+        return teams_csv(teams, self._export_questions(request, teams))
+
+    @action(description="Export people on selected teams as CSV (one row each)", icon="groups")
+    def export_people_csv(self, request, queryset):
+        teams = list(queryset.prefetch_related("members__presentation_role"))
+        return people_csv(teams, self._export_questions(request, teams, person=True))
+
+    # Registration questions ----------------------------------------------------
+
+    def _questions(self, request, obj):
+        return custom_fields.team_questions(hide_sensitive=hide_sensitive(request, obj))
+
+    def get_fieldsets(self, request, obj=None):
+        fieldsets = list(super().get_fieldsets(request, obj))
+        names = question_names(self._questions(request, obj))
+        if names:
+            fieldsets.append(("Team details", {"fields": names}))
+        return fieldsets
+
+    def get_form(self, request, obj=None, **kwargs):
+        kwargs["form"] = with_questions(self._questions(request, obj))
+        return super().get_form(request, obj, **kwargs)
+
+    # Permissions -------------------------------------------------------------
+
+    def has_add_permission(self, request):
+        # Teams register themselves, which runs verification and invitations.
+        return False
+
+    def has_view_permission(self, request, obj=None):
+        allowed = super().has_view_permission(request, obj)
+        return allowed and (obj is None or has_role(request.user, Role.VIEWER, obj.region))
+
+    def has_change_permission(self, request, obj=None):
+        allowed = super().has_change_permission(request, obj)
+        return allowed and (obj is None or services.can_manage_team(request.user, obj))
+
+    def formfield_for_foreignkey(self, db_field, request, **kwargs):
+        if db_field.name == "region":
+            scope = region_scope(request.user, Role.ORGANIZER)
+            regions = Region.objects.filter(active=True)
+            kwargs["queryset"] = regions if scope is ALL_REGIONS else regions.filter(id__in=scope)
+        return super().formfield_for_foreignkey(db_field, request, **kwargs)
+
+    # Saving (logged to the team timeline) -----------------------------------------
+
+    def save_model(self, request, obj, form, change):
+        before = {f: form.initial.get(f) for f in form.changed_data}
+        super().save_model(request, obj, form, change)
+        if change and form.changed_data:
+            parts = []
+            for field in form.changed_data:
+                if field.startswith(custom_fields.PREFIX):
+                    # Label only: answers may be sensitive and Viewers see the timeline.
+                    parts.append(f"{form.fields[field].label}: updated")
+                    continue
+                old = before[field]
+                if field == "region" and old:
+                    old = Region.objects.filter(pk=old).first()
+                parts.append(f"{form.fields[field].label}: {old or '—'} → {getattr(obj, field) or '—'}")
+            log_event("team.updated", "Updated " + "; ".join(parts) + ".", team=obj, actor=request.user)
+
+    def save_formset(self, request, form, formset, change):
+        if formset.model is not TeamMember:
+            return super().save_formset(request, form, formset, change)
+        team = form.instance
+        formset.save(commit=False)  # fills new/changed/deleted_objects; validated in MemberFormSet
+        for member in formset.deleted_objects:
+            log_event(
+                "roster.removed", f"Removed {member.full_name} ({member.email}).",
+                team=team, actor=request.user,
+            )
+            member.delete()
+        for member in formset.new_objects:
+            member.team = team
+            member.kind = TeamMember.Kind.MEMBER
+            member.save()
+            log_event(
+                "roster.added", f"Added {member.full_name} ({member.email}).",
+                team=team, actor=request.user,
+            )
+        for member, changed in formset.changed_objects:
+            member.save()
+            fields = ", ".join(str(formset.form.base_fields[f].label or f).lower() for f in changed)
+            log_event(
+                "roster.updated", f"Updated {member.full_name}: {fields}.",
+                team=team, actor=request.user,
+            )
+
+    # Change page: status, contacts and timeline -------------------------------------
+
+    def change_view(self, request, object_id, form_url="", extra_context=None):
+        team = self.get_object(request, object_id)
+        extra_context = extra_context or {}
+        if team is not None:
+            can_manage = services.can_manage_team(request.user, team)
+            transitions = services.available_transitions(team, request.user) if can_manage else []
+            extra_context.update({
+                "team": team,
+                "can_manage": can_manage,
+                "checklist": services.checklist(team),
+                "transitions": [(t, services.transition_warnings(team, t)) for t in transitions],
+                "contacts": [m for m in (team.captain, team.coach) if m],
+                "events": team.events.select_related("actor")[:200],
+            })
+        return super().change_view(request, object_id, form_url, extra_context)
+
+    def get_urls(self):
+        view = self.admin_site.admin_view
+        return [
+            path(
+                "<int:team_pk>/status/<int:transition_pk>/",
+                view(self.transition_view),
+                name="teams_team_transition",
+            ),
+            path(
+                "<int:team_pk>/resend/<int:member_pk>/",
+                view(self.resend_view),
+                name="teams_team_resend",
+            ),
+            path("<int:team_pk>/coach/", view(self.coach_view), name="teams_team_coach"),
+        ] + super().get_urls()
+
+    def _managed_team(self, request, team_pk):
+        team = get_object_or_404(self.get_queryset(request), pk=team_pk)
+        if not services.can_manage_team(request.user, team):
+            raise PermissionDenied
+        return team
+
+    def _page(self, request, template, title, team, **context):
+        return TemplateResponse(request, template, {
+            **self.admin_site.each_context(request),
+            "title": title,
+            "opts": self.model._meta,
+            "original": team,
+            "team": team,
+            "change_url": reverse("admin:teams_team_change", args=[team.pk]),
+            **context,
+        })
+
+    def transition_view(self, request, team_pk, transition_pk):
+        team = self._managed_team(request, team_pk)
+        transition = get_object_or_404(TeamTransition, pk=transition_pk, from_state=team.state)
+        warnings = services.transition_warnings(team, transition)
+        form = TransitionForm(
+            request.POST or None,
+            require_reason=bool(warnings or transition.require_reason),
+            has_warnings=bool(warnings),
+        )
+        if request.method == "POST" and form.is_valid():
+            try:
+                services.apply_transition(
+                    team, transition, actor=request.user,
+                    reason=form.cleaned_data["reason"],
+                    override=form.cleaned_data.get("override", False),
+                )
+            except TeamRuleError as exc:
+                form.add_error(None, str(exc))
+            else:
+                messages.success(request, f"{team.team_id} is now {transition.to_state}.")
+                return redirect("admin:teams_team_change", team.pk)
+        return self._page(
+            request, "admin/teams/team/transition.html",
+            f"{transition.label}: {team.school_name}", team,
+            transition=transition, warnings=warnings, form=form,
+        )
+
+    def resend_view(self, request, team_pk, member_pk):
+        team = self._managed_team(request, team_pk)
+        if request.method != "POST":
+            return redirect("admin:teams_team_change", team.pk)
+        member = get_object_or_404(TeamMember, team=team, pk=member_pk)
+        try:
+            services.resend(member, actor=request.user)
+            messages.success(request, f"Sent a new link to {member.email}.")
+        except TeamRuleError as exc:
+            messages.error(request, str(exc))
+        return redirect("admin:teams_team_change", team.pk)
+
+    def coach_view(self, request, team_pk):
+        team = self._managed_team(request, team_pk)
+        form = CoachForm(request.POST or None)
+        if request.method == "POST" and form.is_valid():
+            try:
+                services.change_coach(team, actor=request.user, **form.cleaned_data)
+            except TeamRuleError as exc:
+                form.add_error(None, str(exc))
+            else:
+                messages.success(request, "Coach changed. They've been emailed an invitation.")
+                return redirect("admin:teams_team_change", team.pk)
+        return self._page(
+            request, "admin/teams/team/coach.html", f"Change coach: {team.school_name}", team,
+            form=form,
+        )
+
+
+class TransitionForm(forms.Form):
+    override = forms.BooleanField(
+        required=False,
+        label="I've reviewed the warnings and want to continue",
+        widget=UnfoldBooleanWidget,
+    )
+    reason = forms.CharField(required=False, widget=UnfoldAdminTextareaWidget(attrs={"rows": 3}))
+
+    def __init__(self, *args, require_reason=False, has_warnings=False, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields["reason"].required = require_reason
+        self.fields["reason"].label = "Reason" if require_reason else "Note (optional)"
+        if has_warnings:
+            self.fields["override"].required = True
+        else:
+            del self.fields["override"]
+
+
+class CoachForm(forms.Form):
+    full_name = forms.CharField(label="New coach's name", widget=UnfoldAdminTextInputWidget)
+    email = forms.EmailField(label="New coach's email", widget=UnfoldAdminEmailInputWidget)

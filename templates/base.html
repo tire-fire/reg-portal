@@ -1,0 +1,35 @@
+{% load static %}<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>{% block title %}{{ portal_name }}{% endblock %}</title>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@picocss/pico@2.1.1/css/pico.red.min.css">
+  <link rel="icon" type="image/png" sizes="32x32" href="{% static 'img/favicon-32.png' %}">
+  <link rel="icon" type="image/png" sizes="64x64" href="{% static 'img/favicon-64.png' %}">
+  <link rel="apple-touch-icon" href="{% static 'img/apple-touch-icon.png' %}">
+</head>
+<body>
+<header class="container">
+  <nav>
+    <ul><li><a href="{% url 'home' %}"><img src="{% static 'img/favicon-64.png' %}" alt="C.I.R.C.U.S. home" width="44" height="44"></a></li></ul>
+    <ul>
+      <li><a href="{% url 'event_list' %}">Events</a></li>
+      {% if user.is_authenticated %}
+        {% if is_viewer %}<li><a href="{% url 'admin:index' %}">Admin</a></li>{% endif %}
+        {% if not is_staff_member %}<li><a href="{% url 'teams:dashboard' %}">Team Info</a></li>{% endif %}
+        <li><form method="post" action="{% url 'accounts:logout' %}">{% csrf_token %}<input type="submit" class="secondary outline" value="Log out" title="Log out {{ user.email }}"></form></li>
+      {% else %}
+        <li><a href="{% url 'teams:register' %}">Register</a></li>
+        <li><a href="{% url 'accounts:login' %}" role="button">Log in</a></li>
+      {% endif %}
+    </ul>
+  </nav>
+</header>
+<main class="container">
+  {% for m in messages %}<article role="{% if m.level_tag == 'error' %}alert{% else %}status{% endif %}">{% if m.level_tag == 'error' %}<strong>Error:</strong> {% endif %}{{ m }}</article>{% endfor %}
+  {% block content %}{% endblock %}
+</main>
+</body>
+</html>

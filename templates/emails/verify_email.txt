@@ -1,0 +1,10 @@
+Hello {{ member.full_name }},
+
+You registered team {{ team.team_id }} ({{ team.school_name }}) on the {{ site_name }}.
+Please confirm your email address:
+
+{{ link }}
+
+This link expires in 7 days.
+
+Your Team ID is {{ team.team_id }}. Include it in the subject of any email to the organizers.

@@ -1,0 +1,7 @@
+{% extends "base.html" %}
+{% block content %}
+<article>
+  <header><hgroup><h1>{{ title }}</h1><p>Team <code>{{ team.team_id }}</code> · {{ team.school_name }}</p></hgroup></header>
+  <form method="post">{% csrf_token %}{% include "form_fields.html" %}<button type="submit">Save</button></form>
+</article>
+{% endblock %}

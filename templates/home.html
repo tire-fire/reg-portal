@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% load static %}
+{% block content %}
+<section>
+  <img src="{% static 'img/logo.webp' %}" alt="C.I.R.C.U.S. logo" width="240" height="240">
+  <hgroup>
+    <h1>Competition portal</h1>
+    <p>{% if season %}The {{ season.name }} season{% else %}C.I.R.C.U.S.{% endif %}</p>
+  </hgroup>
+  {% if season and season.registration_open %}
+    <p><a href="{% url 'teams:register' %}" role="button">Register a team</a>
+       <a href="{% url 'accounts:login' %}" role="button" class="secondary outline">Log in</a></p>
+  {% else %}
+    <p>Team registration is currently closed.</p>
+    <p><a href="{% url 'accounts:login' %}" role="button" class="secondary outline">Log in</a></p>
+  {% endif %}
+  <p><small>Staff, organizers and graders also <a href="{% url 'accounts:login' %}">log in here</a> with SSO.</small></p>
+</section>
+{% if events %}
+<section>
+  <h2>Upcoming events</h2>
+  {% for event in events %}{% include "events/_card.html" %}{% endfor %}
+  <p><a href="{% url 'event_list' %}">See all events →</a></p>
+</section>
+{% endif %}
+{% endblock %}

@@ -1,0 +1,274 @@
+from django import forms
+from django.contrib.auth import password_validation
+from django.urls import reverse
+from django.utils.html import format_html
+
+from core import custom_fields
+from core.models import PresentationRole, Region
+
+from . import services
+from .models import Team
+
+SCHOOL_REGISTERED = (
+    "A team from this school is already registered this season. If you're on that team, "
+    "ask its captain or coach to add you instead of registering again."
+)
+
+
+def email_error(problem):
+    """Turn a services.email_problem message into a form error, with a login link if useful."""
+    if problem == services.ACCOUNT_EXISTS:
+        return forms.ValidationError(
+            format_html(
+                'An account already exists for this email. <a href="{}?next={}">Log in</a> '
+                "first, then register your team.",
+                reverse("accounts:login"),
+                reverse("teams:register"),
+            )
+        )
+    return forms.ValidationError(problem)
+
+
+class RegistrationForm(forms.Form):
+    school_name = forms.CharField(max_length=200)
+    school_city = forms.CharField(label="City", max_length=100)
+    school_state = forms.CharField(label="State / province", max_length=100)
+    region = forms.ModelChoiceField(
+        queryset=Region.objects.none(),
+        label="Home region",
+        help_text="Staff may adjust this when they review your registration.",
+    )
+    captain_name = forms.CharField(label="Your name (team captain)", max_length=200)
+    captain_email = forms.EmailField(label="Your email")
+    password = forms.CharField(
+        widget=forms.PasswordInput(attrs={"autocomplete": "new-password"}),
+        help_text=password_validation.password_validators_help_text_html(),
+    )
+    password_confirm = forms.CharField(
+        label="Confirm password",
+        widget=forms.PasswordInput(attrs={"autocomplete": "new-password"}),
+    )
+    coach_name = forms.CharField(label="Coach's name", max_length=200)
+    coach_email = forms.EmailField(
+        label="Coach's email",
+        help_text="We'll email your coach to confirm. The coach is the team's point of contact.",
+    )
+    another_team = forms.BooleanField(
+        required=False,
+        label="Yes, our school is registering another team",
+        widget=forms.HiddenInput,
+    )
+
+    def __init__(self, *args, season=None, user=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.season = season
+        self.user = user
+        self.fields["region"].queryset = Region.objects.filter(
+            active=True, selectable_at_registration=True
+        )
+        # Fields the register page checks live as the user leaves them.
+        for name in ("school_name", "captain_email", "coach_email"):
+            self.fields[name].widget.attrs["data-check"] = name
+        if user is not None:
+            # Logged in: the account is already the captain.
+            for name in ("captain_email", "password", "password_confirm"):
+                del self.fields[name]
+            self.fields["captain_name"].initial = user.full_name
+        self.team_questions = custom_fields.team_questions()
+        self.captain_questions = custom_fields.person_questions("captain")
+        self.team_question_names = custom_fields.add_fields(self, self.team_questions, required=True)
+        self.captain_question_names = custom_fields.add_fields(
+            self, self.captain_questions, prefix="captain_", required=True
+        )
+
+    @property
+    def team_question_fields(self):
+        return [self[name] for name in self.team_question_names]
+
+    @property
+    def captain_question_fields(self):
+        return [self[name] for name in self.captain_question_names]
+
+    @property
+    def team_answers(self):
+        return custom_fields.collect(self.cleaned_data, self.team_questions)
+
+    @property
+    def captain_answers(self):
+        return custom_fields.collect(self.cleaned_data, self.captain_questions, prefix="captain_")
+
+    def clean_captain_email(self):
+        email = self.cleaned_data["captain_email"].strip().lower()
+        problem = services.email_problem(email, self.season, as_captain=True)
+        if problem:
+            raise email_error(problem)
+        return email
+
+    def clean_coach_email(self):
+        email = self.cleaned_data["coach_email"].strip().lower()
+        problem = services.email_problem(email, self.season)
+        if problem:
+            raise email_error(problem)
+        return email
+
+    @property
+    def captain_email_value(self):
+        if self.user is not None:
+            return self.user.email
+        return self.cleaned_data.get("captain_email")
+
+    def clean(self):
+        data = super().clean()
+        if self.user is not None:
+            problem = services.email_problem(self.user.email, self.season)
+            if problem:
+                self.add_error(None, "Your account is already on a team this season.")
+        coach = data.get("coach_email")
+        if coach and coach == self.captain_email_value:
+            self.add_error("coach_email", "The coach needs a different email from the captain.")
+        school = data.get("school_name")
+        if school and not data.get("another_team") and services.school_registered(school, self.season):
+            # A warning the user can acknowledge: schools may field several teams.
+            self.fields["another_team"].widget = forms.CheckboxInput()
+            self.add_error("school_name", SCHOOL_REGISTERED)
+        if self.user is None:
+            password, confirm = data.get("password"), data.get("password_confirm")
+            if password and confirm and password != confirm:
+                self.add_error("password_confirm", "Passwords don't match.")
+            elif password:
+                try:
+                    password_validation.validate_password(password)
+                except forms.ValidationError as exc:
+                    self.add_error("password", exc)
+        return data
+
+
+class MemberForm(forms.Form):
+    full_name = forms.CharField(label="Name", max_length=200, required=False)
+    email = forms.EmailField(required=False, widget=forms.EmailInput(attrs={"data-check": "member_email"}))
+    presentation_role = forms.ModelChoiceField(
+        queryset=PresentationRole.objects.all(), required=False, label="Presentation role"
+    )
+
+    def __init__(self, *args, require=False, questions=None, answers=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.require = require
+        if require:
+            self.fields["full_name"].required = True
+            self.fields["email"].required = True
+        # Registration questions for this person. Required ones are enforced in
+        # clean(), so blank optional rows on the register page stay valid.
+        self.questions = custom_fields.person_questions("member") if questions is None else questions
+        self.answers = answers or {}
+        self.question_names = custom_fields.add_fields(self, self.questions, self.answers)
+
+    @property
+    def question_fields(self):
+        return [self[name] for name in self.question_names]
+
+    def clean(self):
+        data = super().clean()
+        name, email = data.get("full_name"), data.get("email")
+        if bool(name) != bool(email) and not self.errors:
+            raise forms.ValidationError("Enter both a name and an email, or leave both blank.")
+        if name or email or self.require:
+            for field in custom_fields.required_missing(data, self.questions):
+                self.add_error(field, "This field is required.")
+        return data
+
+    @property
+    def details(self):
+        """Name, email and role, for services.add_member / update_member."""
+        return {k: self.cleaned_data.get(k) for k in ("full_name", "email", "presentation_role")}
+
+    @property
+    def collected_answers(self):
+        return custom_fields.collect(self.cleaned_data, self.questions, self.answers)
+
+    @property
+    def is_blank(self):
+        return not (self.cleaned_data.get("full_name") or self.cleaned_data.get("email"))
+
+
+class RequiredMemberForm(MemberForm):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, require=True, **kwargs)
+
+
+MemberFormSet = forms.formset_factory(MemberForm, extra=0)
+
+
+def check_member_emails(form, members):
+    """Per-row errors for member emails: taken this season, or repeated on the form."""
+    seen = {form.captain_email_value, form.cleaned_data.get("coach_email")}
+    ok = True
+    for member in members:
+        if member.is_blank:
+            continue
+        email = member.cleaned_data["email"].strip().lower()
+        problem = services.email_problem(email, form.season)
+        if problem:
+            member.add_error("email", problem)
+            ok = False
+        elif email in seen:
+            member.add_error("email", "This email is already used elsewhere on this form.")
+            ok = False
+        seen.add(email)
+    return ok
+
+
+class CoachForm(forms.Form):
+    full_name = forms.CharField(label="Coach's name", max_length=200)
+    email = forms.EmailField(label="Coach's email")
+
+
+class AcceptInviteForm(forms.Form):
+    full_name = forms.CharField(label="Your name", max_length=200)
+    password = forms.CharField(
+        widget=forms.PasswordInput(attrs={"autocomplete": "new-password"}),
+        help_text=password_validation.password_validators_help_text_html(),
+    )
+    password_confirm = forms.CharField(
+        label="Confirm password", widget=forms.PasswordInput(attrs={"autocomplete": "new-password"})
+    )
+
+    def __init__(self, *args, needs_password=True, answers=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.needs_password = needs_password
+        if not needs_password:
+            del self.fields["password"]
+            del self.fields["password_confirm"]
+        self.questions = custom_fields.person_questions("coach")
+        self.answers = answers or {}
+        custom_fields.add_fields(self, self.questions, self.answers, required=True)
+
+    @property
+    def collected_answers(self):
+        return custom_fields.collect(self.cleaned_data, self.questions, self.answers)
+
+    def clean(self):
+        data = super().clean()
+        if self.needs_password:
+            password, confirm = data.get("password"), data.get("password_confirm")
+            if password and confirm and password != confirm:
+                self.add_error("password_confirm", "Passwords don't match.")
+            elif password:
+                try:
+                    password_validation.validate_password(password)
+                except forms.ValidationError as exc:
+                    self.add_error("password", exc)
+        return data
+
+
+class TeamDetailsForm(forms.Form):
+    """The team's answers to team registration questions."""
+
+    def __init__(self, *args, team, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.team = team
+        self.questions = custom_fields.team_questions()
+        custom_fields.add_fields(self, self.questions, team.answers, required=True)
+
+    @property
+    def collected_answers(self):
+        return custom_fields.collect(self.cleaned_data, self.questions, self.team.answers)

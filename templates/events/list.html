@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% block title %}{{ title }} · {{ portal_name }}{% endblock %}
+{% block content %}
+<h1>{% if show_past %}Past events{% else %}{{ title }}{% endif %}</h1>
+{% if intro and not show_past %}{{ intro }}{% endif %}
+
+<form method="get">
+  {% if show_past %}<input type="hidden" name="when" value="past">{% endif %}
+  <div class="grid">
+    <select name="region" aria-label="Region"><option value="">All regions</option>
+      {% for r in regions %}<option value="{{ r.code }}" {% if selected_region == r %}selected{% endif %}>{{ r }}</option>{% endfor %}
+    </select>
+    <select name="category" aria-label="Type"><option value="">All types</option>
+      {% for c in categories %}<option value="{{ c.pk }}" {% if selected_category == c %}selected{% endif %}>{{ c }}</option>{% endfor %}
+    </select>
+    <button type="submit">Filter</button>
+  </div>
+</form>
+<p>{% if show_past %}<a href="{% url 'event_list' %}">← Upcoming events</a>{% else %}<a href="?when=past">Past events →</a>{% endif %}</p>
+
+{% for event in events %}{% include "events/_card.html" %}
+{% empty %}<article><p>{% if show_past %}No past events.{% else %}No upcoming events yet. Check back soon.{% endif %}</p></article>{% endfor %}
+{% endblock %}

@@ -1,0 +1,7 @@
+{% extends "base.html" %}
+{% block content %}
+<article>
+  <header><hgroup><h1>Change coach</h1><p>The new coach gets an invitation by email. The current coach is removed from the team.</p></hgroup></header>
+  <form method="post">{% csrf_token %}{% include "form_fields.html" %}<button type="submit">Change coach</button></form>
+</article>
+{% endblock %}

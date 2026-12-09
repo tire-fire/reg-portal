@@ -1,0 +1,630 @@
+"""Team registration, verification, roster rules and state transitions."""
+
+import re
+from dataclasses import dataclass, field
+
+from django.conf import settings
+from django.contrib.auth import get_user_model
+from django.core import signing
+from django.db import IntegrityError, transaction
+from django.urls import reverse
+from django.utils import timezone
+
+from accounts.roles import ALL_REGIONS, Role, has_role, region_scope
+from core import custom_fields
+from core.emails import absolute_url, send_system_email
+from core.models import CustomField, PortalSettings, TeamState, TeamTransition, log_event
+
+from . import team_ids
+from .models import Team, TeamMember
+
+User = get_user_model()
+TOKEN_SALT = "teams.member-email"
+
+
+class TeamRuleError(Exception):
+    """A registration or roster rule was broken. The message is user-facing."""
+
+
+# Email uniqueness ---------------------------------------------------------
+
+
+def email_conflict(email, season, *, exclude_team=None):
+    """The team that already holds this email this season, if any.
+
+    Only teams in a state that blocks emails count (everything but Archived,
+    by default). Coaches who declined don't hold the address.
+    """
+    members = TeamMember.objects.filter(
+        email=email.strip().lower(),
+        team__season=season,
+        team__state__blocks_emails=True,
+        declined_at__isnull=True,
+    ).select_related("team")
+    if exclude_team is not None:
+        members = members.exclude(team=exclude_team)
+    member = members.first()
+    return member.team if member else None
+
+
+EMAIL_TAKEN = "This email is already on a team this season. Each person can be on one active team per season."
+ACCOUNT_EXISTS = "An account already exists for this email. Log in first, then register your team."
+
+
+def email_problem(email, season, *, as_captain=False, user=None):
+    """User-facing reason this email can't be used to register, or None.
+
+    Shared by the registration form and the live field check, so both say
+    the same thing.
+    """
+    email = (email or "").strip().lower()
+    if not email:
+        return None
+    if email_conflict(email, season):
+        return EMAIL_TAKEN
+    if as_captain and user is None and User.objects.filter(email=email).exists():
+        return ACCOUNT_EXISTS
+    return None
+
+
+_SCHOOL_NOISE = re.compile(r"[^a-z0-9 ]+")
+
+
+def normalize_school(name):
+    """'The Lincoln University.' and 'lincoln  university' compare equal."""
+    name = _SCHOOL_NOISE.sub(" ", (name or "").lower().replace("&", " and "))
+    words = name.split()
+    if words and words[0] == "the":
+        words = words[1:]
+    return " ".join(words)
+
+
+def school_registered(name, season):
+    """True if an active team this season has a school name matching `name`."""
+    wanted = normalize_school(name)
+    if not wanted:
+        return False
+    names = Team.objects.filter(season=season, state__blocks_emails=True).values_list(
+        "school_name", flat=True
+    )
+    return any(normalize_school(existing) == wanted for existing in names)
+
+
+def ensure_email_available(email, season, *, exclude_team=None):
+    if email_conflict(email, season, exclude_team=exclude_team):
+        raise TeamRuleError(
+            f"{email} is already on a team this season. Each person can be on "
+            "one active team per season."
+        )
+
+
+# Tokens --------------------------------------------------------------------
+
+
+def make_member_token(member):
+    # The email is part of the token so replacing a coach's address
+    # invalidates links sent to the old one.
+    return signing.dumps({"m": member.pk, "e": member.email}, salt=TOKEN_SALT)
+
+
+def member_from_token(token):
+    """The TeamMember a link was sent to, or None if invalid or expired."""
+    try:
+        data = signing.loads(token, salt=TOKEN_SALT, max_age=settings.VERIFICATION_MAX_AGE)
+    except signing.BadSignature:
+        return None
+    member = TeamMember.objects.select_related("team").filter(pk=data.get("m")).first()
+    if member is None or member.email != data.get("e"):
+        return None
+    return member
+
+
+# Registration ---------------------------------------------------------------
+
+
+def new_team_id(season):
+    for _ in range(20):
+        candidate = team_ids.make_team_id(season.code)
+        if not Team.objects.filter(team_id=candidate).exists():
+            return candidate
+    raise RuntimeError("Could not generate a unique Team ID.")
+
+
+@dataclass
+class Registration:
+    school_name: str
+    school_city: str
+    school_state: str
+    region: object
+    captain_name: str
+    captain_email: str
+    coach_name: str
+    coach_email: str
+    password: str | None = None
+    # (full_name, email, presentation_role or None[, answers dict])
+    members: tuple = ()
+    team_answers: dict = field(default_factory=dict)
+    captain_answers: dict = field(default_factory=dict)
+
+
+@transaction.atomic
+def register_team(season, reg, *, user=None):
+    """Create a Pending team with its captain, coach and optional members.
+
+    `user` is the logged-in captain if they already have an account (e.g.
+    from an archived team last season); otherwise one is created.
+    """
+    captain_email = (user.email if user else reg.captain_email).strip().lower()
+    coach_email = reg.coach_email.strip().lower()
+    member_emails = [m[1].strip().lower() for m in reg.members]
+    all_emails = [captain_email, coach_email, *member_emails]
+
+    if len(set(all_emails)) != len(all_emails):
+        raise TeamRuleError("Each person on the team needs a different email address.")
+    max_members = PortalSettings.load().max_team_members
+    if 1 + len(reg.members) > max_members:
+        raise TeamRuleError(f"A team can have at most {max_members} members.")
+    for email in all_emails:
+        ensure_email_available(email, season)
+
+    if user is None:
+        if User.objects.filter(email=captain_email).exists():
+            raise TeamRuleError(
+                "An account already exists for the captain's email. Log in first, "
+                "then register the team."
+            )
+        user = User.objects.create_user(
+            email=captain_email, password=reg.password, full_name=reg.captain_name
+        )
+
+    team = Team.objects.create(
+        season=season,
+        team_id=new_team_id(season),
+        school_name=reg.school_name.strip(),
+        school_city=reg.school_city.strip(),
+        school_state=reg.school_state.strip(),
+        region=reg.region,
+        state=TeamState.initial(),
+        answers=reg.team_answers,
+    )
+    now = timezone.now()
+    captain = TeamMember.objects.create(
+        team=team,
+        kind=TeamMember.Kind.CAPTAIN,
+        full_name=reg.captain_name.strip(),
+        email=captain_email,
+        user=user,
+        answers=reg.captain_answers,
+        # Already proven if they logged in with a verified account.
+        email_verified_at=user.email_verified_at,
+    )
+    coach = TeamMember.objects.create(
+        team=team, kind=TeamMember.Kind.COACH, full_name=reg.coach_name.strip(), email=coach_email
+    )
+    for name, email, role, *rest in reg.members:
+        TeamMember.objects.create(
+            team=team,
+            kind=TeamMember.Kind.MEMBER,
+            full_name=name.strip(),
+            email=email,
+            presentation_role=role,
+            answers=rest[0] if rest else {},
+        )
+
+    log_event(
+        "team.registered",
+        f"Team registered by {captain.full_name} ({captain.email}).",
+        team=team,
+        actor=user,
+    )
+    if not captain.is_verified:
+        send_verification(captain, actor=user)
+    send_coach_invite(coach, actor=user, sent_at=now)
+    return team
+
+
+def send_verification(member, *, actor=None):
+    link = absolute_url(reverse("teams:verify", args=[make_member_token(member)]))
+    send_system_email(
+        member.email,
+        f"Verify your email for team {member.team.team_id}",
+        "verify_email",
+        {"member": member, "team": member.team, "link": link},
+    )
+    member.invited_at = timezone.now()
+    member.save(update_fields=["invited_at"])
+    log_event(
+        "member.verification_sent",
+        f"Verification email sent to {member.email}.",
+        team=member.team,
+        actor=actor,
+    )
+
+
+def send_coach_invite(coach, *, actor=None, sent_at=None):
+    team = coach.team
+    link = absolute_url(reverse("teams:invite", args=[make_member_token(coach)]))
+    send_system_email(
+        coach.email,
+        f"You've been listed as coach for team {team.team_id}",
+        "coach_invite",
+        {"coach": coach, "team": team, "captain": team.captain, "link": link},
+    )
+    coach.invited_at = sent_at or timezone.now()
+    coach.save(update_fields=["invited_at"])
+    log_event("coach.invited", f"Coach invitation sent to {coach.email}.", team=team, actor=actor)
+
+
+def resend(member, *, actor=None):
+    if member.is_verified:
+        raise TeamRuleError(f"{member.email} is already verified.")
+    if member.kind == TeamMember.Kind.COACH:
+        member.declined_at = None
+        member.save(update_fields=["declined_at"])
+        send_coach_invite(member, actor=actor)
+    elif member.kind == TeamMember.Kind.CAPTAIN:
+        send_verification(member, actor=actor)
+    else:
+        raise TeamRuleError("Only the captain and coach verify their emails.")
+
+
+@transaction.atomic
+def mark_verified(member, user=None):
+    """Record that the person proved control of the address."""
+    now = timezone.now()
+    if member.email_verified_at is None:
+        member.email_verified_at = now
+    member.declined_at = None
+    if user is not None:
+        member.user = user
+        if user.email_verified_at is None and user.email == member.email:
+            user.email_verified_at = now
+            user.save(update_fields=["email_verified_at"])
+    member.save()
+    log_event(
+        "member.verified",
+        f"{member.get_kind_display()} {member.email} verified their email.",
+        team=member.team,
+        actor=user,
+    )
+    notify_if_ready(member.team)
+
+
+def accept_coach_invite(coach, *, full_name, password=None, user=None, answers=None):
+    """Coach accepts: create their account (or link an existing one)."""
+    if coach.declined_at:
+        raise TeamRuleError("This invitation was declined. Ask the captain to resend it.")
+    ensure_email_available(coach.email, coach.team.season, exclude_team=coach.team)
+    if user is None:
+        user = User.objects.filter(email=coach.email).first()
+    if user is None:
+        user = User.objects.create_user(
+            email=coach.email, password=password, full_name=full_name
+        )
+    if full_name:
+        coach.full_name = full_name
+    if answers is not None:
+        coach.answers = answers
+    mark_verified(coach, user)
+    return user
+
+
+def decline_coach_invite(coach):
+    if coach.is_verified:
+        raise TeamRuleError("This invitation was already accepted.")
+    coach.declined_at = timezone.now()
+    coach.save(update_fields=["declined_at"])
+    log_event("coach.declined", f"{coach.email} declined the coach invitation.", team=coach.team)
+    captain = coach.team.captain
+    if captain:
+        send_system_email(
+            captain.email,
+            f"Coach invitation declined for team {coach.team.team_id}",
+            "coach_declined",
+            {"coach": coach, "team": coach.team},
+        )
+
+
+def notify_if_ready(team):
+    """Tell staff once the captain and coach have both verified (once only)."""
+    if team.ready_notified_at or not both_verified(team):
+        return
+    team.ready_notified_at = timezone.now()
+    team.save(update_fields=["ready_notified_at"])
+    log_event("team.ready_for_review", "Captain and coach verified. Ready for review.", team=team)
+    address = PortalSettings.load().staff_notification_email
+    if address:
+        send_system_email(
+            address,
+            f"Team {team.team_id} is ready for review",
+            "team_ready",
+            {
+                "team": team,
+                "link": absolute_url(reverse("admin:teams_team_change", args=[team.pk])),
+            },
+        )
+
+
+# Roster ----------------------------------------------------------------------
+
+
+def both_verified(team):
+    captain, coach = team.captain, team.coach
+    return bool(captain and coach and captain.is_verified and coach.is_verified)
+
+
+def member_role_for(user, team):
+    """'coach', 'captain' or None for the logged-in user on this team."""
+    for member in team.members.all():
+        if member.user_id == user.id and member.can_log_in:
+            return member.kind
+    return None
+
+
+def can_view_team(user, team):
+    return member_role_for(user, team) is not None or has_role(user, Role.VIEWER, team.region)
+
+
+def can_manage_team(user, team):
+    """Staff with Organizer rights over the team's region."""
+    return has_role(user, Role.ORGANIZER, team.region)
+
+
+def can_edit_roster(user, team):
+    if can_manage_team(user, team):
+        return True
+    return member_role_for(user, team) is not None and not team.state.roster_locked
+
+
+def can_change_coach(user, team):
+    """Teams can replace a coach who hasn't accepted yet; staff always can."""
+    if can_manage_team(user, team):
+        return True
+    coach = team.coach
+    return can_edit_roster(user, team) and not (coach and coach.is_verified)
+
+
+def competitor_count(team):
+    return team.members.exclude(kind=TeamMember.Kind.COACH).count()
+
+
+@transaction.atomic
+def add_member(team, *, full_name, email, presentation_role=None, answers=None, actor=None):
+    email = email.strip().lower()
+    max_members = PortalSettings.load().max_team_members
+    if competitor_count(team) >= max_members:
+        raise TeamRuleError(f"A team can have at most {max_members} members.")
+    if team.members.filter(email=email).exists():
+        raise TeamRuleError(f"{email} is already on this team.")
+    ensure_email_available(email, team.season, exclude_team=team)
+    member = TeamMember.objects.create(
+        team=team,
+        kind=TeamMember.Kind.MEMBER,
+        full_name=full_name.strip(),
+        email=email,
+        presentation_role=presentation_role,
+        answers=answers or {},
+    )
+    log_event("roster.added", f"Added {member.full_name} ({email}).", team=team, actor=actor)
+    return member
+
+
+@transaction.atomic
+def update_member(member, *, full_name, email, presentation_role=None, answers=None, actor=None):
+    email = email.strip().lower()
+    team = member.team
+    if email != member.email:
+        if member.can_log_in:
+            raise TeamRuleError(
+                "The captain's and coach's emails are their logins. Change the coach "
+                "instead, or ask staff to update the captain."
+            )
+        if team.members.filter(email=email).exclude(pk=member.pk).exists():
+            raise TeamRuleError(f"{email} is already on this team.")
+        ensure_email_available(email, team.season, exclude_team=team)
+    changes = []
+    if member.full_name != full_name.strip():
+        changes.append(f"name {member.full_name!r} → {full_name.strip()!r}")
+    if member.email != email:
+        changes.append(f"email {member.email} → {email}")
+    if member.presentation_role != presentation_role:
+        changes.append(f"role {member.presentation_role or '—'} → {presentation_role or '—'}")
+    if answers is not None and answers != member.answers:
+        # Labels only: answers may be sensitive and the timeline is visible to Viewers.
+        changed = changed_labels(member.answers, answers, custom_fields.person_questions())
+        changes.append("answered " + ", ".join(changed) if changed else "answers")
+        member.answers = answers
+    member.full_name, member.email, member.presentation_role = (
+        full_name.strip(),
+        email,
+        presentation_role,
+    )
+    member.save()
+    if changes:
+        log_event(
+            "roster.updated",
+            f"Updated {member.full_name}: " + "; ".join(changes) + ".",
+            team=team,
+            actor=actor,
+        )
+    return member
+
+
+def changed_labels(old, new, question_list):
+    return [q.label.lower() for q in question_list if (old or {}).get(q.key) != (new or {}).get(q.key)]
+
+
+def update_team_answers(team, answers, *, actor=None):
+    if answers == team.answers:
+        return
+    changed = changed_labels(team.answers, answers, custom_fields.team_questions())
+    team.answers = answers
+    team.save(update_fields=["answers", "updated_at"])
+    log_event(
+        "team.updated",
+        "Updated team details: " + (", ".join(changed) or "answers") + ".",
+        team=team,
+        actor=actor,
+    )
+
+
+def remove_member(member, *, actor=None):
+    if member.kind != TeamMember.Kind.MEMBER:
+        raise TeamRuleError("The captain and coach can't be removed from the roster.")
+    log_event(
+        "roster.removed",
+        f"Removed {member.full_name} ({member.email}).",
+        team=member.team,
+        actor=actor,
+    )
+    member.delete()
+
+
+@transaction.atomic
+def change_coach(team, *, full_name, email, actor=None):
+    email = email.strip().lower()
+    old = team.coach
+    if old and old.email == email:
+        raise TeamRuleError("That's already the coach's email.")
+    if team.members.filter(email=email).exists():
+        raise TeamRuleError(f"{email} is already on this team.")
+    ensure_email_available(email, team.season, exclude_team=team)
+    if old:
+        old.delete()
+    try:
+        coach = TeamMember.objects.create(
+            team=team, kind=TeamMember.Kind.COACH, full_name=full_name.strip(), email=email
+        )
+    except IntegrityError as exc:
+        raise TeamRuleError("Could not change the coach. Please try again.") from exc
+    team.ready_notified_at = None
+    team.save(update_fields=["ready_notified_at"])
+    log_event(
+        "coach.changed",
+        f"Coach changed from {old.email if old else '—'} to {email}.",
+        team=team,
+        actor=actor,
+    )
+    send_coach_invite(coach, actor=actor)
+    return coach
+
+
+# Checklist & transitions ---------------------------------------------------
+
+
+def checklist(team):
+    portal = PortalSettings.load()
+    captain, coach = team.captain, team.coach
+    count = len(team.roster)
+    items = [
+        ("Captain email verified", bool(captain and captain.is_verified)),
+        ("Coach email verified", bool(coach and coach.is_verified)),
+        (f"Roster has at least {portal.min_team_members} member(s) ({count} now)",
+         count >= portal.min_team_members),
+        (f"Payment received ({team.get_payment_status_display()})", team.is_paid),
+    ]
+    if CustomField.objects.filter(active=True, required=True).exists():
+        missing = custom_fields.missing_for_team(team)
+        label = "Registration questions answered"
+        if missing:
+            label += f" ({len(missing)} missing: {', '.join(missing[:3])}{'…' if len(missing) > 3 else ''})"
+        items.insert(3, (label, not missing))
+    return items
+
+
+def transition_warnings(team, transition):
+    warnings = []
+    if transition.check_verified and not both_verified(team):
+        warnings.append("The captain and coach haven't both verified their emails.")
+    if transition.check_payment and not team.is_paid:
+        warnings.append(f"Payment is {team.get_payment_status_display()}, not Paid or Waived.")
+    if transition.check_roster and len(team.roster) < PortalSettings.load().min_team_members:
+        warnings.append("The roster is below the minimum size.")
+    return warnings
+
+
+def available_transitions(team, user):
+    transitions = TeamTransition.objects.filter(from_state=team.state).select_related("to_state")
+    allowed = []
+    for t in transitions:
+        role = Role.ADMINISTRATOR if t.min_role == t.MinRole.ADMINISTRATOR else Role.ORGANIZER
+        if has_role(user, role, team.region):
+            allowed.append(t)
+    return allowed
+
+
+@transaction.atomic
+def apply_transition(team, transition, *, actor, reason="", override=False):
+    """Move a team to a new state. Returns the warnings that were overridden.
+
+    Unmet checks don't block outright (approval is always a human call), but
+    the actor has to acknowledge them and give a reason.
+    """
+    team = Team.objects.select_for_update().get(pk=team.pk)
+    if transition.from_state_id != team.state_id:
+        raise TeamRuleError("The team's state changed since you loaded the page.")
+    if transition not in available_transitions(team, actor):
+        raise TeamRuleError("You can't make that change.")
+    reason = reason.strip()
+    warnings = transition_warnings(team, transition)
+    if warnings and not override:
+        raise TeamRuleError("Confirm the warnings to continue: " + " ".join(warnings))
+    if (transition.require_reason or warnings) and not reason:
+        raise TeamRuleError("A reason is required for this change.")
+
+    if transition.to_state.blocks_emails and not transition.from_state.blocks_emails:
+        # Re-activating an archived team: its people must not have joined
+        # another team in the meantime.
+        for member in team.members.filter(declined_at__isnull=True):
+            ensure_email_available(member.email, team.season, exclude_team=team)
+
+    old_state = team.state
+    team.state = transition.to_state
+    team.save(update_fields=["state", "updated_at"])
+    message = f"State changed from {old_state} to {team.state} ({transition.label})."
+    if reason:
+        message += f" Reason: {reason}"
+    log_event(
+        "team.state_changed",
+        message,
+        team=team,
+        actor=actor,
+        from_state=old_state.slug,
+        to_state=team.state.slug,
+        overridden_warnings=warnings,
+    )
+    if transition.notify_team:
+        recipients = [m.email for m in (team.captain, team.coach) if m and m.is_verified]
+        if recipients:
+            send_system_email(
+                recipients,
+                f"Team {team.team_id} is now {team.state.label_for_team}",
+                "state_changed",
+                {"team": team, "state": team.state, "link": absolute_url(reverse("teams:dashboard"))},
+            )
+    return warnings
+
+
+# Queries -----------------------------------------------------------------------
+
+
+def teams_for_user(user):
+    """Teams this person can log in to as captain or coach, newest first."""
+    return (
+        Team.objects.filter(
+            members__user=user,
+            members__kind__in=[TeamMember.Kind.COACH, TeamMember.Kind.CAPTAIN],
+        )
+        .select_related("season", "state", "region")
+        .distinct()
+        .order_by("-season__name", "-state__blocks_emails", "-created_at")
+    )
+
+
+def teams_visible_to(user):
+    """Team queryset limited to the regions the user's Viewer role covers."""
+    scope = region_scope(user, Role.VIEWER)
+    teams = Team.objects.select_related("season", "state", "region")
+    if scope is ALL_REGIONS:
+        return teams
+    return teams.filter(region_id__in=scope)

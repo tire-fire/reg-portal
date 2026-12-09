@@ -1,0 +1,5 @@
+Hello,
+
+{{ coach.full_name }} ({{ coach.email }}) declined to be the coach for team {{ team.team_id }}.
+
+Log in to the {{ site_name }} to enter a different coach: {{ site_url }}/team/

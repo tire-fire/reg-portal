@@ -1,0 +1,46 @@
+{% extends 'admin/base.html' %}
+{% load i18n unfold %}
+
+{# Card dashboard for the configuration index. Built only from Unfold components and its Tailwind classes. #}
+
+{% block title %}{{ title }} | {{ site_title|default:_('Django site admin') }}{% endblock %}
+
+{% block branding %}
+    {% include "unfold/helpers/site_branding.html" %}
+{% endblock %}
+
+{% block content %}
+<div class="flex flex-col gap-8">
+    {% if season %}{% component "unfold/components/text.html" %}Team counts are for the {{ season }} season.{% endcomponent %}{% endif %}
+    <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-6">
+        {% for stat in stats %}
+            {% component "unfold/components/card.html" with href=stat.href %}
+                <div class="flex flex-row items-center gap-4">
+                    {# Icon square like Unfold's card titles, in gray so counts stand apart from the red menu cards. #}
+                    <div class="border border-base-600 bg-base-500 flex items-center h-[38px] justify-center rounded-default text-white w-[38px] dark:border-base-400">
+                        <span class="material-symbols-outlined">{{ stat.icon }}</span>
+                    </div>
+                    <div class="flex flex-col">
+                        {% component "unfold/components/text.html" %}{{ stat.label }}{% endcomponent %}
+                        {% component "unfold/components/title.html" %}{{ stat.value }}{% endcomponent %}
+                    </div>
+                </div>
+            {% endcomponent %}
+        {% endfor %}
+    </div>
+
+    <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-6">
+        {% for section in sections %}
+            {% component "unfold/components/card.html" with title=section.title title_icon=section.items.0.icon %}
+                <div class="flex flex-col gap-3">
+                    {% for item in section.items %}
+                        {% component "unfold/components/link.html" with href=item.link icon=item.icon %}{{ item.title }}{% endcomponent %}
+                    {% endfor %}
+                </div>
+            {% endcomponent %}
+        {% endfor %}
+    </div>
+
+    {% include "unfold/helpers/history.html" %}
+</div>
+{% endblock %}

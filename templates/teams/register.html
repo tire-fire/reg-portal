@@ -1,0 +1,126 @@
+{% extends "base.html" %}
+{% block title %}Register a team · {{ portal_name }}{% endblock %}
+{% block content %}
+<hgroup>
+  <h1>Register a team</h1>
+  <p>{{ season.name }} season. Your team starts as <strong>Pending</strong> until the organizers confirm it.</p>
+</hgroup>
+<form method="post" novalidate>{% csrf_token %}
+  {% if form.non_field_errors %}<article role="alert">{% for e in form.non_field_errors %}<p>{{ e }}</p>{% endfor %}</article>{% endif %}
+  <article>
+    <header><h2>School</h2></header>
+    {% include "_field.html" with field=form.school_name %}
+    {% if form.another_team.is_hidden %}{{ form.another_team }}{% else %}{% include "_field.html" with field=form.another_team %}{% endif %}
+    <div class="grid">
+      <div>{% include "_field.html" with field=form.school_city %}</div>
+      <div>{% include "_field.html" with field=form.school_state %}</div>
+    </div>
+    {% include "_field.html" with field=form.region %}
+  </article>
+  {% if form.team_question_fields %}
+  <article>
+    <header><h2>Team details</h2></header>
+    {% for field in form.team_question_fields %}{% include "_field.html" %}{% endfor %}
+  </article>
+  {% endif %}
+  <article>
+    <header><h2>Team captain (you)</h2></header>
+    {% include "_field.html" with field=form.captain_name %}
+    {% if form.captain_email %}
+      {% include "_field.html" with field=form.captain_email %}
+      <div class="grid">
+        <div>{% include "_field.html" with field=form.password %}</div>
+        <div>{% include "_field.html" with field=form.password_confirm %}</div>
+      </div>
+    {% else %}
+      <p><small>Registering as {{ user.email }}.</small></p>
+    {% endif %}
+    {% for field in form.captain_question_fields %}{% include "_field.html" %}{% endfor %}
+  </article>
+  <article>
+    <header><h2>Coach</h2></header>
+    <div class="grid">
+      <div>{% include "_field.html" with field=form.coach_name %}</div>
+      <div>{% include "_field.html" with field=form.coach_email %}</div>
+    </div>
+  </article>
+  <article>
+    <header><hgroup><h2>Other team members</h2><p>Optional. Up to {{ members.max_num }} more besides you. You can add or change members until your registration is approved.</p></hgroup></header>
+    {{ members.management_form }}
+    {% for m in members %}
+      {% if m.non_field_errors %}<p role="alert"><small>{{ m.non_field_errors|join:" " }}</small></p>{% endif %}
+      <div class="grid">
+        <div>{% include "_field.html" with field=m.full_name %}</div>
+        <div>{% include "_field.html" with field=m.email %}</div>
+        <div>{% include "_field.html" with field=m.presentation_role %}</div>
+      </div>
+      {% if m.question_fields %}
+      <div class="grid">
+        {% for field in m.question_fields %}<div>{% include "_field.html" %}</div>{% endfor %}
+      </div>
+      {% endif %}
+      {% if not forloop.last %}<hr>{% endif %}
+    {% endfor %}
+  </article>
+  <button type="submit">Register team</button>
+</form>
+
+<script>
+// Live checks: as each field is left, ask the server whether the school or email
+// is already registered this season, and show the answer under the field.
+(() => {
+  const checkUrl = "{% url 'teams:register_check' %}";
+  const emailInputs = () => [...document.querySelectorAll('input[type=email][data-check]')];
+
+  function messageSlot(input) {
+    let slot = input.nextElementSibling;
+    if (!slot || slot.tagName !== "SMALL") {
+      slot = document.createElement("small");
+      input.after(slot);
+    }
+    if (!("original" in slot.dataset)) slot.dataset.original = slot.innerHTML;
+    return slot;
+  }
+
+  function show(input, status, message, link) {
+    const slot = messageSlot(input);
+    if (status === "error") input.setAttribute("aria-invalid", "true");
+    else if (status === "ok" && input.type === "email") input.setAttribute("aria-invalid", "false");
+    else input.removeAttribute("aria-invalid");
+    if (!message) { slot.innerHTML = slot.dataset.original; return; }
+    slot.textContent = (status === "warning" ? "⚠ " : "") + message + " ";
+    if (link) {
+      const a = document.createElement("a");
+      a.href = link; a.textContent = "Log in";
+      slot.append(a);
+    }
+  }
+
+  function duplicateOnForm(input) {
+    const value = input.value.trim().toLowerCase();
+    return value && emailInputs().some(other => other !== input && other.value.trim().toLowerCase() === value);
+  }
+
+  async function check(input) {
+    const value = input.value.trim();
+    if (!value) { input.removeAttribute("aria-invalid"); show(input, "clear", ""); return; }
+    if (input.type === "email" && !input.checkValidity()) return;
+    if (input.type === "email" && duplicateOnForm(input)) {
+      show(input, "error", "This email is already used elsewhere on this form.");
+      return;
+    }
+    try {
+      const params = new URLSearchParams({ field: input.dataset.check, value });
+      const response = await fetch(`${checkUrl}?${params}`, { headers: { Accept: "application/json" } });
+      if (!response.ok) return;  // rate limited: the form still checks on submit
+      const result = await response.json();
+      show(input, result.status, result.message, result.login_url);
+    } catch (e) { /* offline: the form still checks on submit */ }
+  }
+
+  document.querySelectorAll("[data-check]").forEach(input => {
+    input.addEventListener("change", () => check(input));
+  });
+})();
+</script>
+{% endblock %}

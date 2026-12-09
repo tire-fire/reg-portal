@@ -1,0 +1,434 @@
+from django.conf import settings
+from django.core.exceptions import ValidationError
+from django.core.validators import RegexValidator
+from django.db import models
+from django.db.models import Q
+from django.utils import timezone
+
+
+class Season(models.Model):
+    """A competition year. Teams and the email-uniqueness rule are per season."""
+
+    name = models.CharField(max_length=50, unique=True, help_text="e.g. 2026–2027")
+    code = models.CharField(
+        max_length=4,
+        unique=True,
+        help_text="Short code used in Team IDs, e.g. 26 gives C26-XXXXX.",
+    )
+    is_current = models.BooleanField(
+        default=False, help_text="The season new registrations go into."
+    )
+    registration_open = models.BooleanField(default=False)
+
+    class Meta:
+        ordering = ["-name"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["is_current"],
+                condition=Q(is_current=True),
+                name="one_current_season",
+            )
+        ]
+
+    def __str__(self):
+        return self.name
+
+    @classmethod
+    def current(cls):
+        return cls.objects.filter(is_current=True).first()
+
+
+class Region(models.Model):
+    name = models.CharField(max_length=100, unique=True)
+    code = models.SlugField(max_length=30, unique=True)
+    order = models.PositiveIntegerField(default=0)
+    active = models.BooleanField(default=True)
+    selectable_at_registration = models.BooleanField(
+        default=True,
+        help_text="Teams can pick this as their home region. Turn off for Nationals.",
+    )
+
+    class Meta:
+        ordering = ["order", "name"]
+
+    def __str__(self):
+        return self.name
+
+
+class TeamState(models.Model):
+    """One state in the configurable team lifecycle."""
+
+    name = models.CharField(max_length=50, unique=True)
+    slug = models.SlugField(max_length=50, unique=True)
+    team_label = models.CharField(
+        max_length=100,
+        blank=True,
+        help_text="What teams see for this state. Defaults to the name.",
+    )
+    description = models.TextField(blank=True)
+    color = models.CharField(max_length=7, default="#6b7280", help_text="Hex color.")
+    order = models.PositiveIntegerField(default=0)
+    is_initial = models.BooleanField(
+        default=False, help_text="New registrations start in this state."
+    )
+    blocks_emails = models.BooleanField(
+        default=True,
+        help_text="People on a team in this state can't join another team this season.",
+    )
+    roster_locked = models.BooleanField(
+        default=False,
+        help_text="Teams can't edit their own roster in this state.",
+    )
+
+    class Meta:
+        ordering = ["order", "name"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["is_initial"],
+                condition=Q(is_initial=True),
+                name="one_initial_team_state",
+            )
+        ]
+
+    def __str__(self):
+        return self.name
+
+    @property
+    def label_for_team(self):
+        return self.team_label or self.name
+
+    @classmethod
+    def initial(cls):
+        return cls.objects.get(is_initial=True)
+
+
+class TeamTransition(models.Model):
+    """An allowed move between two team states, with optional checks and effects."""
+
+    class MinRole(models.TextChoices):
+        ORGANIZER = "organizer", "Organizer"
+        ADMINISTRATOR = "administrator", "Administrator"
+
+    from_state = models.ForeignKey(
+        TeamState, on_delete=models.CASCADE, related_name="transitions_out"
+    )
+    to_state = models.ForeignKey(
+        TeamState, on_delete=models.CASCADE, related_name="transitions_in"
+    )
+    label = models.CharField(max_length=100, help_text="Button text, e.g. Approve.")
+    min_role = models.CharField(
+        max_length=20, choices=MinRole.choices, default=MinRole.ORGANIZER
+    )
+    require_reason = models.BooleanField(default=False)
+    check_verified = models.BooleanField(
+        default=False,
+        help_text="Warn unless the captain and coach have both verified their emails.",
+    )
+    check_payment = models.BooleanField(
+        default=False, help_text="Warn unless payment is Paid or Waived."
+    )
+    check_roster = models.BooleanField(
+        default=False, help_text="Warn unless the roster has at least the minimum size."
+    )
+    notify_team = models.BooleanField(
+        default=False, help_text="Email the coach and captain when this happens."
+    )
+    order = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        ordering = ["from_state__order", "order", "to_state__order"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["from_state", "to_state"], name="unique_team_transition"
+            )
+        ]
+
+    def __str__(self):
+        return f"{self.from_state} → {self.to_state} ({self.label})"
+
+
+class PresentationRole(models.Model):
+    """Roles a team member can hold in the presentation/deposition."""
+
+    name = models.CharField(max_length=100, unique=True)
+    order = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        ordering = ["order", "name"]
+
+    def __str__(self):
+        return self.name
+
+
+class PaymentPage(models.Model):
+    """Markdown payment instructions. A region-specific page wins over the default."""
+
+    season = models.ForeignKey(Season, on_delete=models.CASCADE, related_name="payment_pages")
+    region = models.ForeignKey(
+        Region,
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        help_text="Leave blank for the season's default page.",
+    )
+    amount = models.CharField(
+        max_length=50, blank=True, help_text="Shown as {{amount}}, e.g. $150."
+    )
+    body = models.TextField(
+        help_text=(
+            "Markdown. Merge fields: {{team_id}}, {{school_name}}, {{amount}}, "
+            "{{region}}, {{season}}."
+        )
+    )
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["season", "region"], name="unique_payment_page"
+            ),
+            models.UniqueConstraint(
+                fields=["season"],
+                condition=Q(region__isnull=True),
+                name="one_default_payment_page",
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.season} – {self.region or 'Default'}"
+
+    @classmethod
+    def for_team(cls, team):
+        pages = cls.objects.filter(season=team.season)
+        return pages.filter(region=team.region).first() or pages.filter(
+            region__isnull=True
+        ).first()
+
+
+class EventCategory(models.Model):
+    """Kinds of public event, e.g. Regional, Deadline, Info session."""
+
+    name = models.CharField(max_length=50, unique=True)
+    color = models.CharField(max_length=7, default="#6b7280", help_text="Hex color.")
+    order = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        ordering = ["order", "name"]
+        verbose_name_plural = "event categories"
+
+    def __str__(self):
+        return self.name
+
+
+class EventQuerySet(models.QuerySet):
+    def published(self):
+        return self.filter(is_published=True)
+
+    def upcoming(self, now=None):
+        """Events that haven't finished yet (multi-day events stay while running)."""
+        now = now or timezone.now()
+        return self.filter(
+            Q(ends_at__gte=now) | Q(ends_at__isnull=True, starts_at__gte=now)
+        ).order_by("starts_at")
+
+    def past(self, now=None):
+        now = now or timezone.now()
+        return self.filter(
+            Q(ends_at__lt=now) | Q(ends_at__isnull=True, starts_at__lt=now)
+        ).order_by("-starts_at")
+
+
+class Event(models.Model):
+    """A public calendar entry: competitions, deadlines, info sessions."""
+
+    title = models.CharField(max_length=200)
+    category = models.ForeignKey(
+        EventCategory, on_delete=models.SET_NULL, null=True, blank=True, related_name="events"
+    )
+    starts_at = models.DateTimeField()
+    ends_at = models.DateTimeField(null=True, blank=True)
+    all_day = models.BooleanField(default=False, help_text="Show dates only, no times.")
+    location = models.CharField(
+        max_length=200, blank=True, help_text="A venue, or 'Online'."
+    )
+    regions = models.ManyToManyField(
+        Region, blank=True, related_name="events", help_text="Leave empty for all regions."
+    )
+    summary = models.CharField(
+        max_length=300, blank=True, help_text="One or two sentences for the listing."
+    )
+    body = models.TextField(blank=True, help_text="Markdown, shown on the event's own page.")
+    link_url = models.URLField(blank=True, help_text="Optional button, e.g. a sign-up form.")
+    link_label = models.CharField(max_length=50, blank=True, default="More information")
+    is_published = models.BooleanField(
+        default=False, help_text="Visible on the public site."
+    )
+    is_featured = models.BooleanField(
+        default=False, help_text="Also shown on the home page."
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    objects = EventQuerySet.as_manager()
+
+    class Meta:
+        ordering = ["starts_at"]
+
+    def __str__(self):
+        return f"{self.title} ({self.starts_at:%Y-%m-%d})"
+
+    def clean(self):
+        if self.ends_at and self.starts_at and self.ends_at < self.starts_at:
+            raise ValidationError({"ends_at": "The end must be after the start."})
+
+    @property
+    def is_multi_day(self):
+        if not self.ends_at:
+            return False
+        local = timezone.localtime
+        return local(self.ends_at).date() != local(self.starts_at).date()
+
+    @property
+    def is_happening(self):
+        now = timezone.now()
+        return self.starts_at <= now and (self.ends_at or self.starts_at) >= now
+
+
+key_validator = RegexValidator(
+    r"^[a-z][a-z0-9_]*$", "Use lowercase letters, numbers and underscores, starting with a letter."
+)
+
+
+class CustomField(models.Model):
+    """An extra question on the registration forms, e.g. dietary restrictions.
+
+    Answers live in a JSON `answers` dict on Team or TeamMember, keyed by `key`,
+    so adding a question needs no migration and retiring one keeps old answers.
+    """
+
+    class AppliesTo(models.TextChoices):
+        PERSON = "person", "Each person"
+        TEAM = "team", "Once per team"
+
+    class Type(models.TextChoices):
+        TEXT = "text", "Short text"
+        LONG_TEXT = "long_text", "Long text"
+        YES_NO = "yes_no", "Yes / no"
+        CHOICE = "choice", "Pick one"
+        MULTI = "multi", "Pick any"
+        NUMBER = "number", "Number"
+        DATE = "date", "Date"
+
+    CHOICE_TYPES = {Type.CHOICE, Type.MULTI}
+
+    label = models.CharField(max_length=200, help_text="The question, e.g. Dietary restrictions.")
+    key = models.CharField(
+        max_length=50,
+        unique=True,
+        validators=[key_validator],
+        help_text="Stored name for the answers and the CSV column, e.g. dietary. Can't be changed later.",
+    )
+    help_text = models.CharField(max_length=300, blank=True, help_text="Shown under the field.")
+    applies_to = models.CharField(max_length=10, choices=AppliesTo.choices, default=AppliesTo.PERSON)
+    field_type = models.CharField("Type", max_length=20, choices=Type.choices, default=Type.TEXT)
+    choices = models.TextField(blank=True, help_text="For Pick one / Pick any: one option per line.")
+    ask_coach = models.BooleanField(
+        default=False, help_text="Person questions are asked of every player; tick to ask the coach too."
+    )
+    required = models.BooleanField(
+        default=False,
+        help_text="Must be answered on the team's forms. Missing answers show on the team's checklist.",
+    )
+    sensitive = models.BooleanField(
+        default=False,
+        help_text="Medical or similar. Viewers don't see the answers, in the portal or in exports.",
+    )
+    active = models.BooleanField(default=True, help_text="Turn off to stop asking. Answers are kept.")
+    order = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        ordering = ["order", "id"]
+        verbose_name = "registration question"
+
+    def __str__(self):
+        return self.label
+
+    @property
+    def choice_list(self):
+        return [line.strip() for line in self.choices.splitlines() if line.strip()]
+
+    def clean(self):
+        if self.field_type in self.CHOICE_TYPES and not self.choice_list:
+            raise ValidationError({"choices": "List at least one option, one per line."})
+        if self.applies_to == self.AppliesTo.TEAM and self.ask_coach:
+            raise ValidationError({"ask_coach": "Only applies to person questions."})
+
+
+class PortalSettings(models.Model):
+    """Singleton for settings admins change without a deploy."""
+
+    max_team_members = models.PositiveIntegerField(
+        default=6, help_text="Including the captain, not the coach."
+    )
+    min_team_members = models.PositiveIntegerField(
+        default=1, help_text="Used by the roster check on transitions."
+    )
+    staff_notification_email = models.EmailField(
+        blank=True, help_text="Gets an email when a team is ready for review."
+    )
+    events_page_title = models.CharField(max_length=100, default="Upcoming events")
+    events_intro = models.TextField(
+        blank=True, help_text="Markdown shown at the top of the public events page."
+    )
+    home_events_count = models.PositiveIntegerField(
+        default=3,
+        help_text="How many featured upcoming events the home page shows. 0 hides the section.",
+    )
+
+    class Meta:
+        verbose_name = "portal settings"
+        verbose_name_plural = "portal settings"
+
+    def __str__(self):
+        return "Portal settings"
+
+    @classmethod
+    def load(cls):
+        obj, _ = cls.objects.get_or_create(pk=1)
+        return obj
+
+
+class AuditEvent(models.Model):
+    """Append-only log. Team events make up the team timeline."""
+
+    team = models.ForeignKey(
+        "teams.Team",
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name="events",
+    )
+    actor = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="+",
+    )
+    kind = models.CharField(max_length=50, db_index=True)
+    message = models.TextField()
+    data = models.JSONField(default=dict, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        ordering = ["-created_at", "-id"]
+
+    def __str__(self):
+        return f"{self.created_at:%Y-%m-%d %H:%M} {self.kind}"
+
+
+def log_event(kind, message, *, team=None, actor=None, **data):
+    if actor is not None and not getattr(actor, "is_authenticated", False):
+        actor = None
+    return AuditEvent.objects.create(
+        team=team, actor=actor, kind=kind, message=message, data=data
+    )

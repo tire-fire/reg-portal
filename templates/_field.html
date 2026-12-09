@@ -1,0 +1,13 @@
+{% if field.field.widget.allow_multiple_selected and field.field.widget.input_type == "checkbox" %}
+<fieldset>
+<legend>{{ field.label }}</legend>
+{% for option in field %}<label>{{ option.tag }} {{ option.choice_label }}</label>{% endfor %}
+</fieldset>
+{% elif field.field.widget.input_type == "checkbox" %}
+<label>{{ field }} {{ field.label }}</label>
+{% else %}
+<label for="{{ field.id_for_label }}">{{ field.label }}</label>
+{{ field }}
+{% endif %}
+{% if field.errors %}<small id="{{ field.auto_id }}_error">{{ field.errors|join:" " }}</small>
+{% elif field.help_text %}<small id="{{ field.auto_id }}_helptext">{{ field.help_text|safe }}</small>{% endif %}

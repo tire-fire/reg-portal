@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block content %}
+<article>
+  <header>
+    <hgroup>
+      <h1>Coach invitation</h1>
+      <p><strong>{{ team.captain.full_name }}</strong> listed you as the coach for team <code>{{ team.team_id }}</code>, <strong>{{ team.school_name }}</strong>.</p>
+    </hgroup>
+  </header>
+  <p>The coach is the team's point of contact with the organizers.</p>
+  <form method="post">{% csrf_token %}
+    {% if existing %}<p><small>You already have an account as {{ coach.email }}. Accepting links it to this team.</small></p>{% endif %}
+    {% include "form_fields.html" %}
+    <div role="group">
+      <button type="submit" name="action" value="accept">Accept and become coach</button>
+      <button type="submit" name="action" value="decline" class="secondary outline" formnovalidate>This isn't me / decline</button>
+    </div>
+  </form>
+</article>
+{% endblock %}

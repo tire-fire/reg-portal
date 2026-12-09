@@ -1,0 +1,696 @@
+import re
+
+from django.core import mail
+from django.core.cache import cache
+from django.test import TestCase
+from django.urls import reverse
+
+from accounts.models import RoleMapping, User
+from core.models import AuditEvent, PaymentPage, Region, Season, TeamState, TeamTransition
+
+from . import services, team_ids
+from .forms import SCHOOL_REGISTERED
+from .models import Team, TeamMember
+from .services import Registration, TeamRuleError
+
+PASSWORD = "correct-horse-battery-staple"
+
+
+def registration(**overrides):
+    data = dict(
+        school_name="Lincoln University",
+        school_city="Portland",
+        school_state="OR",
+        region=Region.objects.get(code="western"),
+        captain_name="Casey Captain",
+        captain_email="captain@example.edu",
+        coach_name="Cory Coach",
+        coach_email="coach@example.edu",
+        password=PASSWORD,
+        members=(),
+    )
+    data.update(overrides)
+    return Registration(**data)
+
+
+def links_in(message):
+    return re.findall(r"https?://\S+", message.body)
+
+
+def path_of(url):
+    return re.sub(r"^https?://[^/]+", "", url)
+
+
+def staff_user(email, *groups):
+    user = User.objects.create_user(email=email, password=None)
+    user.auth_source = User.Source.OIDC
+    user.oidc_sub = email
+    user.oidc_groups = list(groups)
+    user.save()
+    return user
+
+
+class TeamIdTests(TestCase):
+    def test_generated_ids_validate(self):
+        for _ in range(200):
+            team_id = team_ids.make_team_id("26")
+            self.assertTrue(team_ids.is_valid(team_id), team_id)
+            self.assertRegex(team_id, r"^C26-[2-9A-HJKMNP-Z]{5}$")
+
+    def test_single_typo_is_rejected(self):
+        team_id = team_ids.make_team_id("26")
+        body = team_id[4:]
+        for i in range(5):
+            for ch in team_ids.ALPHABET:
+                if ch != body[i]:
+                    typo = team_id[:4] + body[:i] + ch + body[i + 1:]
+                    self.assertFalse(team_ids.is_valid(typo), typo)
+
+    def test_find_in_subject(self):
+        team_id = team_ids.make_team_id("26")
+        subject = f"Re: question about scoring ({team_id.lower()})"
+        self.assertEqual(team_ids.find_in_text(subject), [team_id])
+        self.assertEqual(team_ids.find_in_text("C26-22223"), [])  # bad check char
+
+
+class RegistrationTests(TestCase):
+    def setUp(self):
+        self.season = Season.current()
+
+    def test_registers_pending_team_and_emails_captain_and_coach(self):
+        team = services.register_team(self.season, registration())
+        self.assertEqual(team.state.slug, "pending")
+        self.assertTrue(team_ids.is_valid(team.team_id))
+        self.assertEqual(team.captain.user.email, "captain@example.edu")
+        self.assertIsNone(team.coach.user)
+        self.assertEqual(sorted(m.to[0] for m in mail.outbox), ["captain@example.edu", "coach@example.edu"])
+        self.assertTrue(AuditEvent.objects.filter(team=team, kind="team.registered").exists())
+
+    def test_email_used_once_per_season_until_archived(self):
+        first = services.register_team(self.season, registration())
+        with self.assertRaisesMessage(TeamRuleError, "already on a team"):
+            services.register_team(
+                self.season,
+                registration(captain_email="other@example.edu", coach_email="coach@example.edu"),
+            )
+        first.state = TeamState.objects.get(slug="archived")
+        first.save()
+        second = services.register_team(
+            self.season,
+            registration(captain_email="other@example.edu", coach_email="coach@example.edu"),
+        )
+        self.assertEqual(second.coach.email, "coach@example.edu")
+
+    def test_member_limit(self):
+        members = tuple((f"M{i}", f"m{i}@example.edu", None) for i in range(6))
+        with self.assertRaisesMessage(TeamRuleError, "at most 6"):
+            services.register_team(self.season, registration(members=members))
+
+    def test_duplicate_emails_within_team(self):
+        with self.assertRaisesMessage(TeamRuleError, "different email"):
+            services.register_team(self.season, registration(coach_email="captain@example.edu"))
+
+
+class VerificationFlowTests(TestCase):
+    def setUp(self):
+        self.season = Season.current()
+        self.team = services.register_team(self.season, registration())
+        self.captain_link, self.coach_link = None, None
+        for message in mail.outbox:
+            link = path_of(links_in(message)[0])
+            if message.to == ["captain@example.edu"]:
+                self.captain_link = link
+            else:
+                self.coach_link = link
+        mail.outbox.clear()
+
+    def test_captain_verifies(self):
+        self.client.get(self.captain_link)
+        self.team.refresh_from_db()
+        self.assertTrue(self.team.captain.is_verified)
+        self.assertIsNotNone(User.objects.get(email="captain@example.edu").email_verified_at)
+
+    def test_coach_accepts_and_staff_are_notified_once_both_verified(self):
+        from core.models import PortalSettings
+
+        settings = PortalSettings.load()
+        settings.staff_notification_email = "staff@wccomps.org"
+        settings.save()
+
+        self.client.get(self.captain_link)
+        response = self.client.post(
+            self.coach_link,
+            {"action": "accept", "full_name": "Cory Coach", "password": PASSWORD,
+             "password_confirm": PASSWORD},
+        )
+        self.assertRedirects(response, f"/team/?team={self.team.team_id}", fetch_redirect_response=False)
+        self.team.refresh_from_db()
+        self.assertTrue(self.team.coach.is_verified)
+        self.assertEqual(self.team.coach.user.email, "coach@example.edu")
+        self.assertIsNotNone(self.team.ready_notified_at)
+        self.assertEqual([m.to for m in mail.outbox], [["staff@wccomps.org"]])
+
+    def test_coach_declines_and_captain_is_told(self):
+        self.client.post(self.coach_link, {"action": "decline"})
+        self.team.refresh_from_db()
+        self.assertIsNotNone(self.team.coach.declined_at)
+        self.assertEqual(mail.outbox[0].to, ["captain@example.edu"])
+
+    def test_changing_coach_invalidates_old_link(self):
+        services.change_coach(self.team, full_name="New Coach", email="new@example.edu")
+        response = self.client.get(self.coach_link)
+        self.assertEqual(response.status_code, 400)
+
+    def test_tampered_token_rejected(self):
+        response = self.client.get(self.captain_link.rstrip("/") + "x/")
+        self.assertEqual(response.status_code, 400)
+
+
+class RosterTests(TestCase):
+    def setUp(self):
+        self.team = services.register_team(Season.current(), registration())
+        self.captain = self.team.captain.user
+
+    def test_captain_can_edit_until_approved(self):
+        self.client.force_login(self.captain)
+        url = reverse("teams:member_add", args=[self.team.team_id])
+        response = self.client.post(url, {"full_name": "Ann", "email": "ann@example.edu"})
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(len(self.team.roster), 2)
+
+        self.team.state = TeamState.objects.get(slug="registered")
+        self.team.save()
+        response = self.client.post(url, {"full_name": "Bob", "email": "bob@example.edu"})
+        self.assertEqual(response.status_code, 403)
+
+    def test_other_teams_cannot_edit(self):
+        other = services.register_team(
+            Season.current(),
+            registration(captain_email="x@example.edu", coach_email="y@example.edu"),
+        )
+        self.client.force_login(other.captain.user)
+        response = self.client.post(
+            reverse("teams:member_add", args=[self.team.team_id]),
+            {"full_name": "Eve", "email": "eve@example.edu"},
+        )
+        self.assertEqual(response.status_code, 403)
+
+    def test_captain_email_cannot_be_changed_by_team(self):
+        captain = self.team.captain
+        with self.assertRaises(TeamRuleError):
+            services.update_member(captain, full_name="Casey", email="new@example.edu")
+
+
+class TransitionTests(TestCase):
+    def setUp(self):
+        self.team = services.register_team(Season.current(), registration())
+        self.approve = TeamTransition.objects.get(from_state__slug="pending", to_state__slug="registered")
+        self.organizer = staff_user("org@wccomps.org", "circus-organizers")
+
+    def test_unmet_checks_need_override_and_reason(self):
+        with self.assertRaisesMessage(TeamRuleError, "Confirm the warnings"):
+            services.apply_transition(self.team, self.approve, actor=self.organizer)
+        with self.assertRaisesMessage(TeamRuleError, "reason is required"):
+            services.apply_transition(self.team, self.approve, actor=self.organizer, override=True)
+        warnings = services.apply_transition(
+            self.team, self.approve, actor=self.organizer, override=True, reason="Paying on site"
+        )
+        self.assertTrue(warnings)
+        self.team.refresh_from_db()
+        self.assertEqual(self.team.state.slug, "registered")
+        event = AuditEvent.objects.get(team=self.team, kind="team.state_changed")
+        self.assertIn("Paying on site", event.message)
+
+    def test_clean_approval(self):
+        for member in (self.team.captain, self.team.coach):
+            services.mark_verified(member)
+        self.team.payment_status = Team.Payment.PAID
+        self.team.save()
+        self.assertEqual(services.apply_transition(self.team, self.approve, actor=self.organizer), [])
+
+    def test_viewer_cannot_transition(self):
+        viewer = staff_user("view@wccomps.org", "circus-viewers")
+        self.assertEqual(services.available_transitions(self.team, viewer), [])
+        with self.assertRaises(TeamRuleError):
+            services.apply_transition(self.team, self.approve, actor=viewer, override=True, reason="x")
+
+    def test_admin_only_transition(self):
+        withdrawn = TeamState.objects.get(slug="withdrawn")
+        self.team.state = withdrawn
+        self.team.save()
+        self.assertEqual(services.available_transitions(self.team, self.organizer), [])
+        admin = staff_user("admin@wccomps.org", "circus-admins")
+        self.assertEqual(len(services.available_transitions(self.team, admin)), 1)
+
+    def test_unarchive_blocked_if_people_moved_on(self):
+        archived = TeamState.objects.get(slug="archived")
+        self.team.state = archived
+        self.team.save()
+        services.register_team(
+            Season.current(),
+            registration(captain_email="new@example.edu", coach_email="coach@example.edu"),
+        )
+        admin = staff_user("admin@wccomps.org", "circus-admins")
+        unarchive = TeamTransition.objects.get(from_state=archived)
+        with self.assertRaisesMessage(TeamRuleError, "coach@example.edu"):
+            services.apply_transition(self.team, unarchive, actor=admin, reason="mistake")
+
+
+class AdminPortalTeamTests(TestCase):
+    """Team management in the admin portal, by role."""
+
+    def setUp(self):
+        self.west = services.register_team(Season.current(), registration())
+        self.east = services.register_team(
+            Season.current(),
+            registration(
+                school_name="Eastern Tech",
+                region=Region.objects.get(code="eastern"),
+                captain_email="e1@example.edu",
+                coach_email="e2@example.edu",
+            ),
+        )
+        self.changelist = reverse("admin:teams_team_changelist")
+
+    def change_url(self, team):
+        return reverse("admin:teams_team_change", args=[team.pk])
+
+    def west_organizer(self):
+        mapping = RoleMapping.objects.create(group_name="circus-org-west", role="organizer")
+        mapping.regions.add(Region.objects.get(code="western"))
+        return staff_user("west@wccomps.org", "circus-org-west")
+
+    def roster_post(self, team, rows):
+        """POST the team change form with the given member rows (dicts)."""
+        data = {
+            "school_name": team.school_name, "school_city": team.school_city,
+            "school_state": team.school_state, "region": team.region_id,
+            "payment_status": team.payment_status, "payment_amount": "", "payment_reference": "",
+            "members-TOTAL_FORMS": str(len(rows)), "members-INITIAL_FORMS": str(sum(1 for r in rows if r.get("id"))),
+            "members-MIN_NUM_FORMS": "0", "members-MAX_NUM_FORMS": "1000",
+        }
+        for i, row in enumerate(rows):
+            for key, value in row.items():
+                data[f"members-{i}-{key}"] = value
+            data[f"members-{i}-team"] = team.pk
+        return self.client.post(self.change_url(team), data)
+
+    def existing_rows(self, team):
+        return [
+            {"id": m.pk, "full_name": m.full_name, "email": m.email, "presentation_role": ""}
+            for m in team.members.order_by("id")
+        ]
+
+    def test_region_scoped_organizer(self):
+        self.client.force_login(self.west_organizer())
+        response = self.client.get(self.changelist)
+        self.assertContains(response, self.west.team_id)
+        self.assertNotContains(response, self.east.team_id)
+        # Teams outside the region don't exist as far as this user is concerned.
+        self.assertEqual(self.client.get(self.change_url(self.east)).status_code, 302)
+        self.assertFalse(Team.objects.filter(pk=self.east.pk, school_name="Hacked").exists())
+
+    def test_viewer_is_read_only(self):
+        self.client.force_login(staff_user("view@wccomps.org", "circus-viewers"))
+        response = self.client.get(self.change_url(self.west))
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(response.context["has_change_permission"])
+        self.assertFalse(response.context["can_manage"])
+        approve = TeamTransition.objects.get(from_state__slug="pending", to_state__slug="registered")
+        url = reverse("admin:teams_team_transition", args=[self.west.pk, approve.pk])
+        self.assertEqual(self.client.get(url).status_code, 403)
+
+    def test_viewer_cannot_open_configuration(self):
+        self.client.force_login(staff_user("view@wccomps.org", "circus-viewers"))
+        self.assertEqual(self.client.get("/admin/core/teamstate/").status_code, 403)
+        self.assertNotContains(self.client.get("/admin/"), "Season setup")
+
+    def test_grader_and_team_user_kept_out(self):
+        self.client.force_login(staff_user("grader@wccomps.org", "circus-graders"))
+        self.assertEqual(self.client.get(self.changelist, follow=True).status_code, 403)
+        self.client.force_login(self.west.captain.user)
+        self.assertEqual(self.client.get("/admin/", follow=True).status_code, 403)
+
+    def test_search_by_member_email(self):
+        self.client.force_login(staff_user("view@wccomps.org", "circus-viewers"))
+        response = self.client.get(self.changelist, {"q": "e2@example.edu"})
+        self.assertContains(response, self.east.team_id)
+        self.assertNotContains(response, self.west.team_id)
+
+    def test_csv_export_action(self):
+        self.client.force_login(staff_user("view@wccomps.org", "circus-viewers"))
+        response = self.client.post(self.changelist, {
+            "action": "export_csv", "_selected_action": [self.west.pk, self.east.pk],
+        })
+        body = response.content.decode()
+        self.assertIn(self.west.team_id, body)
+        self.assertIn(self.east.team_id, body)
+
+    def test_transition_page_with_warnings(self):
+        self.client.force_login(staff_user("org@wccomps.org", "circus-organizers"))
+        approve = TeamTransition.objects.get(from_state__slug="pending", to_state__slug="registered")
+        url = reverse("admin:teams_team_transition", args=[self.west.pk, approve.pk])
+        self.assertContains(self.client.get(url), "Payment is Unpaid")
+        response = self.client.post(url, {"reason": "PO coming"})
+        self.assertEqual(response.status_code, 200)  # override box not ticked
+        response = self.client.post(url, {"reason": "PO coming", "override": "on"})
+        self.assertRedirects(response, self.change_url(self.west))
+        self.west.refresh_from_db()
+        self.assertEqual(self.west.state.slug, "registered")
+
+    def test_roster_add_member_is_logged(self):
+        self.client.force_login(staff_user("org@wccomps.org", "circus-organizers"))
+        rows = self.existing_rows(self.west) + [{"full_name": "Ann", "email": "ANN@example.edu", "presentation_role": ""}]
+        response = self.roster_post(self.west, rows)
+        self.assertEqual(response.status_code, 302, response.context and response.context.get("errors"))
+        added = self.west.members.get(email="ann@example.edu")
+        self.assertEqual(added.kind, TeamMember.Kind.MEMBER)
+        self.assertTrue(AuditEvent.objects.filter(team=self.west, kind="roster.added").exists())
+
+    def test_roster_rejects_email_on_another_team(self):
+        self.client.force_login(staff_user("org@wccomps.org", "circus-organizers"))
+        rows = self.existing_rows(self.west) + [{"full_name": "Dup", "email": "e1@example.edu", "presentation_role": ""}]
+        response = self.roster_post(self.west, rows)
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(self.west.members.filter(email="e1@example.edu").exists())
+
+    def test_roster_cannot_remove_captain(self):
+        self.client.force_login(staff_user("org@wccomps.org", "circus-organizers"))
+        rows = self.existing_rows(self.west)
+        captain_row = next(r for r in rows if r["id"] == self.west.captain.pk)
+        captain_row["DELETE"] = "on"
+        self.assertEqual(self.roster_post(self.west, rows).status_code, 200)
+        self.assertIsNotNone(Team.objects.get(pk=self.west.pk).captain)
+
+    def test_change_coach_page(self):
+        self.client.force_login(staff_user("org@wccomps.org", "circus-organizers"))
+        url = reverse("admin:teams_team_coach", args=[self.west.pk])
+        response = self.client.post(url, {"full_name": "New Coach", "email": "newcoach@example.edu"})
+        self.assertRedirects(response, self.change_url(self.west))
+        self.assertEqual(Team.objects.get(pk=self.west.pk).coach.email, "newcoach@example.edu")
+
+    def test_no_adding_teams_in_portal(self):
+        self.client.force_login(staff_user("admin@wccomps.org", "circus-admins"))
+        self.assertEqual(self.client.get(reverse("admin:teams_team_add")).status_code, 403)
+
+    def test_dashboard_cards(self):
+        self.client.force_login(staff_user("admin@wccomps.org", "circus-admins"))
+        response = self.client.get("/admin/")
+        self.assertContains(response, "Teams pending review")
+        self.assertContains(response, f"{self.changelist}?season__id__exact=")
+        self.assertContains(response, "Season setup")
+        self.assertEqual(response.context["stats"][0]["value"], 2)  # both setUp teams are pending
+
+    def test_dashboard_counts_follow_region_scope(self):
+        self.client.force_login(self.west_organizer())
+        response = self.client.get("/admin/")
+        self.assertEqual(response.context["stats"][0]["value"], 1)
+        self.assertNotContains(response, "Upcoming events")
+
+    def test_admin_can_open_configuration(self):
+        self.client.force_login(staff_user("admin@wccomps.org", "circus-admins"))
+        self.assertEqual(self.client.get("/admin/core/teamstate/").status_code, 200)
+
+    def test_staff_land_in_portal(self):
+        self.client.force_login(staff_user("view@wccomps.org", "circus-viewers"))
+        self.assertRedirects(self.client.get("/"), reverse("staff:home"), target_status_code=302)
+        self.assertRedirects(self.client.get(reverse("staff:home")), "/admin/")
+
+
+class PaymentPageTests(TestCase):
+    def test_merge_fields_are_escaped(self):
+        team = services.register_team(
+            Season.current(), registration(school_name="<script>alert(1)</script> U")
+        )
+        self.client.force_login(team.captain.user)
+        response = self.client.get(reverse("teams:payment", args=[team.team_id]))
+        self.assertContains(response, team.team_id)
+        self.assertNotContains(response, "<script>")
+
+    def test_region_page_overrides_default(self):
+        team = services.register_team(Season.current(), registration())
+        PaymentPage.objects.create(
+            season=team.season, region=team.region, amount="$99", body="West pays {{amount}}"
+        )
+        self.client.force_login(team.captain.user)
+        self.assertContains(self.client.get(reverse("teams:payment", args=[team.team_id])), "West pays $99")
+
+
+class RegisterViewTests(TestCase):
+    def test_full_form(self):
+        data = {
+            "school_name": "Lincoln University", "school_city": "Portland", "school_state": "OR",
+            "region": Region.objects.get(code="western").id,
+            "captain_name": "Casey", "captain_email": "casey@example.edu",
+            "password": PASSWORD, "password_confirm": PASSWORD,
+            "coach_name": "Cory", "coach_email": "cory@example.edu",
+            "members-TOTAL_FORMS": "5", "members-INITIAL_FORMS": "0",
+            "members-0-full_name": "Ann", "members-0-email": "ann@example.edu",
+        }
+        response = self.client.post(reverse("teams:register"), data)
+        self.assertEqual(response.status_code, 302)
+        team = Team.objects.get()
+        self.assertEqual(len(team.roster), 2)
+        # Logged in as the captain afterwards.
+        self.assertContains(self.client.get(response["Location"]), team.team_id)
+
+    def test_closed_registration(self):
+        Season.objects.update(registration_open=False)
+        self.assertContains(self.client.get(reverse("teams:register")), "Registration is closed")
+
+    def test_nationals_not_selectable(self):
+        response = self.client.get(reverse("teams:register"))
+        self.assertNotContains(response, ">Nationals<")
+
+
+class LoginThrottleTests(TestCase):
+    def setUp(self):
+        cache.clear()
+
+    def test_lockout_after_failures(self):
+        services.register_team(Season.current(), registration())
+        for _ in range(5):
+            self.client.post(reverse("accounts:login"), {"username": "captain@example.edu", "password": "wrong"})
+        response = self.client.post(
+            reverse("accounts:login"), {"username": "captain@example.edu", "password": PASSWORD}
+        )
+        self.assertContains(response, "Too many failed attempts")
+
+
+class RegistrationValidationTests(TestCase):
+    def setUp(self):
+        self.existing = services.register_team(Season.current(), registration())
+        cache.clear()
+
+    def form_data(self, **overrides):
+        data = {
+            "school_name": "Riverside College", "school_city": "Austin", "school_state": "TX",
+            "region": Region.objects.get(code="western").id,
+            "captain_name": "Robin", "captain_email": "robin@example.edu",
+            "password": PASSWORD, "password_confirm": PASSWORD,
+            "coach_name": "Sam", "coach_email": "sam@example.edu",
+            "members-TOTAL_FORMS": "5", "members-INITIAL_FORMS": "0",
+        }
+        data.update(overrides)
+        return data
+
+    def post(self, **overrides):
+        return self.client.post(reverse("teams:register"), self.form_data(**overrides))
+
+    def test_taken_coach_email_is_a_field_error(self):
+        response = self.post(coach_email="coach@example.edu")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.context["form"].errors["coach_email"], [services.EMAIL_TAKEN])
+
+    def test_existing_account_gets_login_link(self):
+        User.objects.create_user(email="robin@example.edu", password=PASSWORD)
+        response = self.post()
+        self.assertContains(response, "An account already exists for this email.")
+        self.assertContains(response, f'href="{reverse("accounts:login")}?next=')
+
+    def test_taken_member_email_is_flagged_on_its_row(self):
+        response = self.post(**{"members-1-full_name": "Ann", "members-1-email": "CAPTAIN@example.edu"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.context["members"][1].errors["email"], [services.EMAIL_TAKEN])
+
+    def test_repeated_email_on_form(self):
+        response = self.post(**{"members-0-full_name": "Sam again", "members-0-email": "sam@example.edu"})
+        self.assertIn("already used elsewhere", response.context["members"][0].errors["email"][0])
+
+    def test_coach_same_as_captain(self):
+        response = self.post(coach_email="robin@example.edu")
+        self.assertIn("different email", response.context["form"].errors["coach_email"][0])
+
+    def test_same_school_warns_then_allows_confirmed_second_team(self):
+        response = self.post(school_name="the lincoln university.")
+        self.assertEqual(response.context["form"].errors["school_name"], [SCHOOL_REGISTERED])
+        self.assertContains(response, "our school is registering another team")
+        self.assertEqual(Team.objects.count(), 1)
+
+        response = self.post(school_name="the lincoln university.", another_team="on")
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(Team.objects.count(), 2)
+
+    def test_archived_school_does_not_warn(self):
+        self.existing.state = TeamState.objects.get(slug="archived")
+        self.existing.save()
+        self.assertEqual(self.post(school_name="Lincoln University").status_code, 302)
+
+    def test_normalize_school(self):
+        self.assertEqual(services.normalize_school("The Lincoln  University."), "lincoln university")
+        self.assertEqual(services.normalize_school("Texas A&M"), "texas a and m")
+
+
+class RegisterCheckTests(TestCase):
+    def setUp(self):
+        services.register_team(Season.current(), registration())
+        cache.clear()
+
+    def check(self, field, value):
+        return self.client.get(reverse("teams:register_check"), {"field": field, "value": value})
+
+    def test_email_checks(self):
+        self.assertEqual(self.check("coach_email", "new@example.edu").json()["status"], "ok")
+        taken = self.check("member_email", "Coach@Example.edu").json()
+        self.assertEqual((taken["status"], taken["code"]), ("error", "email_taken"))
+        account = self.check("captain_email", "captain@example.edu").json()
+        self.assertEqual(account["code"], "email_taken")
+
+    def test_account_exists_for_captain_only(self):
+        User.objects.create_user(email="old@example.edu", password=PASSWORD)
+        self.assertEqual(self.check("captain_email", "old@example.edu").json()["code"], "account_exists")
+        self.assertEqual(self.check("coach_email", "old@example.edu").json()["status"], "ok")
+
+    def test_school_warning(self):
+        self.assertEqual(self.check("school_name", "Lincoln University").json()["status"], "warning")
+        self.assertEqual(self.check("school_name", "Other U").json()["status"], "ok")
+
+    def test_rate_limited(self):
+        from teams.views import LIVE_CHECK_LIMIT
+
+        for _ in range(LIVE_CHECK_LIMIT):
+            self.check("school_name", "x")
+        self.assertEqual(self.check("school_name", "x").status_code, 429)
+
+
+class CustomFieldTests(TestCase):
+    """Configurable registration questions, e.g. dietary restrictions per person."""
+
+    def setUp(self):
+        from core.models import CustomField
+
+        cache.clear()
+        self.diet = CustomField.objects.create(
+            label="Dietary restrictions", key="dietary", applies_to="person",
+            field_type="multi", choices="Vegetarian\nVegan\nGluten-free", ask_coach=True,
+        )
+        self.medical = CustomField.objects.create(
+            label="Medical conditions", key="medical", applies_to="person",
+            field_type="long_text", sensitive=True,
+        )
+        self.hotel = CustomField.objects.create(
+            label="Needs a hotel", key="hotel", applies_to="team", field_type="yes_no", required=True,
+        )
+
+    def form_data(self, **overrides):
+        data = {
+            "school_name": "Riverside College", "school_city": "Austin", "school_state": "TX",
+            "region": Region.objects.get(code="western").id,
+            "captain_name": "Robin", "captain_email": "robin@example.edu",
+            "password": PASSWORD, "password_confirm": PASSWORD,
+            "coach_name": "Sam", "coach_email": "sam@example.edu",
+            "members-TOTAL_FORMS": "2", "members-INITIAL_FORMS": "0",
+            "cf_hotel": "yes",
+            "captain_cf_dietary": ["Vegan"],
+            "members-0-full_name": "Mo", "members-0-email": "mo@example.edu",
+            "members-0-cf_dietary": ["Vegetarian", "Gluten-free"],
+            "members-0-cf_medical": "Peanut allergy",
+        }
+        data.update(overrides)
+        return data
+
+    def test_registration_stores_answers(self):
+        response = self.client.post(reverse("teams:register"), self.form_data())
+        self.assertEqual(response.status_code, 302)
+        team = Team.objects.get(school_name="Riverside College")
+        self.assertEqual(team.answers, {"hotel": "yes"})
+        self.assertEqual(team.captain.answers, {"dietary": ["Vegan"]})
+        mo = team.members.get(email="mo@example.edu")
+        self.assertEqual(mo.answers, {"dietary": ["Vegetarian", "Gluten-free"], "medical": "Peanut allergy"})
+        page = self.client.get(reverse("teams:dashboard"))
+        self.assertContains(page, "Dietary restrictions: Vegetarian, Gluten-free")
+        self.assertContains(page, "Needs a hotel")
+
+    def test_required_team_question_is_enforced(self):
+        response = self.client.post(reverse("teams:register"), self.form_data(cf_hotel=""))
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(Team.objects.filter(school_name="Riverside College").exists())
+
+    def test_required_person_question_only_for_filled_rows(self):
+        self.diet.required = True
+        self.diet.save()
+        # Member 1 is blank and valid; member 0 must answer.
+        response = self.client.post(
+            reverse("teams:register"), self.form_data(**{"members-0-cf_dietary": []})
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("cf_dietary", response.context["members"].forms[0].errors)
+        self.assertFalse(response.context["members"].forms[1].errors)
+
+    def test_checklist_reports_missing_answers(self):
+        team = services.register_team(Season.current(), registration())
+        labels = [label for label, done in services.checklist(team) if not done]
+        self.assertTrue(any("Needs a hotel" in label for label in labels))
+        services.update_team_answers(team, {"hotel": "no"})
+        labels = [label for label, done in services.checklist(team) if not done]
+        self.assertFalse(any("Registration questions" in label for label in labels))
+
+    def test_member_edit_and_team_details(self):
+        self.client.post(reverse("teams:register"), self.form_data())
+        team = Team.objects.get(school_name="Riverside College")
+        mo = team.members.get(email="mo@example.edu")
+        url = reverse("teams:member_edit", args=[team.team_id, mo.pk])
+        self.client.post(url, {"full_name": "Mo", "email": "mo@example.edu", "cf_dietary": ["Vegan"]})
+        mo.refresh_from_db()
+        self.assertEqual(mo.answers, {"dietary": ["Vegan"]})
+        # Timeline gets labels, never the (possibly sensitive) values.
+        event = team.events.filter(kind="roster.updated").first()
+        self.assertIn("dietary restrictions", event.message)
+        self.assertNotIn("Vegan", event.message)
+        self.client.post(reverse("teams:team_details", args=[team.team_id]), {"cf_hotel": "no"})
+        team.refresh_from_db()
+        self.assertEqual(team.answers, {"hotel": "no"})
+
+    def test_coach_answers_on_invite(self):
+        team = services.register_team(Season.current(), registration())
+        token = services.make_member_token(team.coach)
+        self.client.post(reverse("teams:invite", args=[token]), {
+            "action": "accept", "full_name": "Cory Coach", "password": PASSWORD,
+            "password_confirm": PASSWORD, "cf_dietary": ["Vegetarian"],
+        })
+        coach = TeamMember.objects.get(team=team, kind=TeamMember.Kind.COACH)
+        self.assertEqual(coach.answers, {"dietary": ["Vegetarian"]})
+
+    def test_admin_shows_and_hides_sensitive_answers(self):
+        self.client.post(reverse("teams:register"), self.form_data())
+        team = Team.objects.get(school_name="Riverside College")
+        self.client.logout()
+        url = reverse("admin:teams_team_change", args=[team.pk])
+        self.client.force_login(staff_user("admin@wccomps.org", "circus-admins"))
+        self.assertContains(self.client.get(url), "Peanut allergy")
+        self.client.force_login(staff_user("view@wccomps.org", "circus-viewers"))
+        page = self.client.get(url)
+        self.assertContains(page, "Vegetarian, Gluten-free")
+        self.assertNotContains(page, "Peanut allergy")
+
+    def test_people_csv(self):
+        self.client.post(reverse("teams:register"), self.form_data())
+        team = Team.objects.get(school_name="Riverside College")
+        self.client.logout()
+        self.client.force_login(staff_user("admin@wccomps.org", "circus-admins"))
+        response = self.client.post(reverse("admin:teams_team_changelist"), {
+            "action": "export_people_csv", "_selected_action": [team.pk],
+        })
+        body = response.content.decode()
+        self.assertIn("Dietary restrictions,Medical conditions", body)
+        self.assertIn("Mo,Member,mo@example.edu,,\"Vegetarian, Gluten-free\",Peanut allergy", body)

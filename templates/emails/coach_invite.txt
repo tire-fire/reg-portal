@@ -1,0 +1,9 @@
+Hello {{ coach.full_name }},
+
+{{ captain.full_name }} ({{ captain.email }}) registered team {{ team.team_id }} for {{ team.school_name }} on the {{ site_name }} and listed you as the team's coach.
+
+The coach is the team's point of contact with the organizers. To accept, or to tell us this isn't you, open:
+
+{{ link }}
+
+This link expires in 7 days.

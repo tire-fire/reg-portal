@@ -1,0 +1,61 @@
+from django.db.models import Q
+from django.shortcuts import get_object_or_404, redirect, render
+
+from accounts.roles import is_staff_member
+from core.markdown import render_markdown
+from core.models import Event, EventCategory, PortalSettings, Region, Season
+
+
+def home(request):
+    if request.user.is_authenticated:
+        if is_staff_member(request.user):
+            return redirect("staff:home")  # sends Viewers and up on to the admin portal
+        return redirect("teams:dashboard")
+    count = PortalSettings.load().home_events_count
+    events = []
+    if count:
+        events = _public_events().filter(is_featured=True).upcoming()[:count]
+    return render(request, "home.html", {"season": Season.current(), "events": events})
+
+
+def _public_events():
+    return Event.objects.published().select_related("category").prefetch_related("regions")
+
+
+def event_list(request):
+    portal = PortalSettings.load()
+    show_past = request.GET.get("when") == "past"
+    events = _public_events()
+    events = events.past() if show_past else events.upcoming()
+
+    region = Region.objects.filter(active=True, code=request.GET.get("region", "")).first()
+    if region:
+        # Events with no regions apply to everyone.
+        events = events.filter(Q(regions=region) | Q(regions__isnull=True)).distinct()
+    category = EventCategory.objects.filter(pk=request.GET.get("category") or None).first()
+    if category:
+        events = events.filter(category=category)
+
+    return render(
+        request,
+        "events/list.html",
+        {
+            "events": events,
+            "title": portal.events_page_title,
+            "intro": render_markdown(portal.events_intro) if portal.events_intro else "",
+            "show_past": show_past,
+            "regions": Region.objects.filter(active=True),
+            "categories": EventCategory.objects.all(),
+            "selected_region": region,
+            "selected_category": category,
+        },
+    )
+
+
+def event_detail(request, pk):
+    event = get_object_or_404(_public_events(), pk=pk)
+    return render(
+        request,
+        "events/detail.html",
+        {"event": event, "body": render_markdown(event.body) if event.body else ""},
+    )

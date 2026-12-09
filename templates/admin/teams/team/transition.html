@@ -1,0 +1,12 @@
+{% extends "admin/teams/team/_action_page.html" %}
+{% load unfold %}
+{% block intro %}
+    <div class="flex flex-col gap-2 mb-6">
+        {% component "unfold/components/text.html" %}<strong>{{ team.team_id }}</strong> · {{ team.school_name }}: {{ transition.from_state }} → <strong>{{ transition.to_state }}</strong>{% endcomponent %}
+        {% for w in warnings %}
+            {% include "unfold/helpers/messages/warning.html" with message=w class="mb-0" %}
+        {% endfor %}
+        {% if transition.notify_team %}{% component "unfold/components/text.html" %}This emails the coach and captain.{% endcomponent %}{% endif %}
+    </div>
+{% endblock %}
+{% block submit_label %}{{ transition.label }}{% endblock %}

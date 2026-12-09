@@ -1,0 +1,8 @@
+{% extends "base.html" %}
+{% block content %}
+<article>
+  <header><h1>Sign-in didn't work</h1></header>
+  <p>Single sign-on didn't complete. Common causes: the sign-in was cancelled, your account has no email address, or your email already belongs to a team account on this portal.</p>
+  <a href="{% url 'accounts:staff_login' %}" role="button">Try again</a>
+</article>
+{% endblock %}

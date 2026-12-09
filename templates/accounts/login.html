@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% block title %}Log in · {{ portal_name }}{% endblock %}
+{% block content %}
+<div class="grid">
+  <article>
+    <header><hgroup><h1>Log in</h1><p>Team captains and coaches</p></hgroup></header>
+    <form method="post">{% csrf_token %}
+      {% include "form_fields.html" %}
+      <input type="hidden" name="next" value="{{ next }}">
+      <button type="submit">Log in</button>
+    </form>
+    <footer>
+      <a href="{% url 'accounts:password_reset' %}">Forgot your password?</a><br>
+      <small>New team? <a href="{% url 'teams:register' %}">Register here</a>. Coaches get an email invitation from their captain.</small>
+    </footer>
+  </article>
+  <article>
+    <header><hgroup><h2>Staff</h2><p>Organizers, graders and viewers</p></hgroup></header>
+    {% if oidc_enabled %}
+      <a href="{% url 'oidc_authentication_init' %}?next={{ next|default:'/staff/'|urlencode }}" role="button" class="secondary">Sign in with SSO</a>
+    {% else %}
+      <a href="#id_username" role="button" class="secondary">Login with Password</a>
+    {% endif %}
+  </article>
+</div>
+{% endblock %}

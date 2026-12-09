@@ -1,0 +1,45 @@
+{% extends "base.html" %}
+{% block title %}Team Info · {{ portal_name }}{% endblock %}
+{% block content %}
+{% if teams|length > 1 %}
+<form method="get">
+  <label for="team-switch">Team</label>
+  <select id="team-switch" name="team" onchange="this.form.submit()">
+    {% for t in teams %}<option value="{{ t.team_id }}" {% if t.team_id == team.team_id %}selected{% endif %}>{{ t.team_id }} · {{ t.season }} · {{ t.state }}</option>{% endfor %}
+  </select>
+</form>
+{% endif %}
+<hgroup>
+  <h1>Team Info</h1>
+  <p><strong>{{ team.school_name }}</strong> · Team ID <code>{{ team.team_id }}</code> · {% include "teams/_status.html" with color=team.state.color label=team.state.label_for_team %} · {{ team.region }} · {{ team.season }} · You are the {{ my_role }}</p>
+</hgroup>
+<p><small>Put your Team ID in the subject of any email to the organizers.</small></p>
+
+<div class="grid">
+  <article>
+    <header><h2>Registration checklist</h2></header>
+    <ul>{% for label, done in checklist %}<li>{% if done %}✓{% else %}○{% endif %} {{ label }}</li>{% endfor %}</ul>
+    {% if team.state.slug == "pending" %}<footer><small>Once everything is done, the organizers will review and approve your team.</small></footer>{% endif %}
+  </article>
+  <article>
+    <header><h2>Payment</h2></header>
+    <p>Status: <strong>{{ team.get_payment_status_display }}</strong>{% if team.payment_amount %} · {{ team.payment_amount }}{% endif %}</p>
+    {% if has_payment_page and not team.is_paid %}<a href="{% url 'teams:payment' team.team_id %}" role="button">How to pay</a>{% endif %}
+  </article>
+</div>
+
+{% if team_questions %}
+<article>
+  <header><h2>Team details</h2></header>
+  {% if team_answers %}
+    <dl>{% for label, value in team_answers %}<dt><strong>{{ label }}</strong></dt><dd>{{ value }}</dd>{% endfor %}</dl>
+  {% else %}<p><small>Not filled in yet.</small></p>{% endif %}
+  {% if can_edit_roster %}<a href="{% url 'teams:team_details' team.team_id %}" role="button" class="secondary">Edit team details</a>{% endif %}
+</article>
+{% endif %}
+
+<article>
+  <header><h2>Team</h2></header>
+  {% include "teams/_roster.html" %}
+</article>
+{% endblock %}
