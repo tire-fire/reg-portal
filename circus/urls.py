@@ -10,6 +10,7 @@ urlpatterns = [
     path("events/<int:pk>/", core_views.event_detail, name="event_detail"),
     path("", include("accounts.urls")),
     path("", include("teams.urls")),
+    path("", include("documents.urls")),
     path("staff/", include("teams.staff_urls")),
     path("admin/", admin.site.urls),
 ]

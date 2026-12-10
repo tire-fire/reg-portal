@@ -1,0 +1,10 @@
+Hello{% if user.full_name %} {{ user.full_name }}{% endif %},
+
+An administrator created a staff account for you on the {{ site_name }}.
+
+Choose your password here:
+{{ link }}
+
+Then sign in at {{ site_url }}/login/ with {{ user.email }}.
+
+If the link has expired, use "Forgot your password?" on the login page.

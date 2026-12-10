@@ -1,0 +1,7 @@
+Hello,
+
+The organizers changed the roster for team {{ team.team_id }} ({{ team.school_name }}):
+
+{{ message }}
+
+{{ link }}

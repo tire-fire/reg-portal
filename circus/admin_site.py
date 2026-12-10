@@ -44,6 +44,11 @@ def is_administrator(request):
     return has_role(request.user, Role.ADMINISTRATOR)
 
 
+def is_organizer(request):
+    """Sidebar permission callback for region leader pages (any region)."""
+    return has_role(request.user, Role.ORGANIZER)
+
+
 def environment_label(request):
     """Unfold's environment badge, so nobody mistakes a dev copy for production."""
     if settings.DEBUG:

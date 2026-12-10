@@ -7,6 +7,8 @@ team's timeline.
 """
 
 from django import forms
+from datetime import timedelta
+
 from django.contrib import admin, messages
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db.models import Count, Q
@@ -14,17 +16,20 @@ from django.forms.models import BaseInlineFormSet
 from django.shortcuts import get_object_or_404, redirect
 from django.template.response import TemplateResponse
 from django.urls import path, reverse
+from django.utils import timezone
 from unfold.admin import ModelAdmin, StackedInline
 from unfold.decorators import action, display
 from unfold.widgets import (
     UnfoldAdminEmailInputWidget,
+    UnfoldAdminRadioSelectWidget,
+    UnfoldAdminSplitDateTimeWidget,
     UnfoldAdminTextareaWidget,
     UnfoldAdminTextInputWidget,
     UnfoldBooleanWidget,
 )
 
 from accounts.roles import ALL_REGIONS, Role, has_role, region_scope
-from core import custom_fields
+from core import custom_fields, rules as team_rules_mod
 from core.models import PortalSettings, Region, TeamTransition, log_event
 
 from . import services
@@ -85,7 +90,7 @@ class MemberFormSet(BaseInlineFormSet):
     def clean(self):
         super().clean()
         team = self.instance
-        emails, competitors = set(), 0
+        emails, flags = set(), []
         for form in self.forms:
             if not getattr(form, "cleaned_data", None):
                 continue
@@ -111,17 +116,21 @@ class MemberFormSet(BaseInlineFormSet):
                 form.add_error("email", services.EMAIL_TAKEN)
             emails.add(email)
             if kind != TeamMember.Kind.COACH:
-                competitors += 1
-        max_members = PortalSettings.load().max_team_members
-        if competitors > max_members:
-            raise ValidationError(f"A team can have at most {max_members} members.")
+                flags.append((
+                    bool(form.cleaned_data.get("is_alternate")) and kind != TeamMember.Kind.CAPTAIN,
+                    bool(form.cleaned_data.get("is_graduate")),
+                ))
+        try:
+            services.check_roster(team_rules_mod.team_rules(team), flags)
+        except TeamRuleError as exc:
+            raise ValidationError(str(exc)) from exc
 
 
 class MemberInline(StackedInline):
     model = TeamMember
     formset = MemberFormSet
     extra = 0
-    fields = ["kind", "full_name", "email", "presentation_role", "verified"]
+    fields = ["kind", "full_name", "email", "presentation_role", "is_alternate", "is_graduate", "verified"]
     readonly_fields = ["kind", "verified"]
     verbose_name = "member"
     verbose_name_plural = "Team members"
@@ -333,6 +342,8 @@ class TeamAdmin(ModelAdmin):
                 "checklist": services.checklist(team),
                 "transitions": [(t, services.transition_warnings(team, t)) for t in transitions],
                 "contacts": [m for m in (team.captain, team.coach) if m],
+                "roster_open": services.roster_status(team, for_staff=True),
+                "rules": team_rules_mod.team_rules(team),
                 "events": team.events.select_related("actor")[:200],
             })
         return super().change_view(request, object_id, form_url, extra_context)
@@ -351,6 +362,7 @@ class TeamAdmin(ModelAdmin):
                 name="teams_team_resend",
             ),
             path("<int:team_pk>/coach/", view(self.coach_view), name="teams_team_coach"),
+            path("<int:team_pk>/roster/", view(self.roster_view), name="teams_team_roster"),
         ] + super().get_urls()
 
     def _managed_team(self, request, team_pk):
@@ -409,6 +421,25 @@ class TeamAdmin(ModelAdmin):
             messages.error(request, str(exc))
         return redirect("admin:teams_team_change", team.pk)
 
+    def roster_view(self, request, team_pk):
+        team = self._managed_team(request, team_pk)
+        initial = {"override": team.roster_override or "open", "until": team.roster_open_until}
+        if not team.roster_override:
+            initial["until"] = (timezone.localtime() + timedelta(days=7)).replace(second=0, microsecond=0)
+        form = RosterOverrideForm(request.POST or None, initial=initial)
+        if request.method == "POST" and form.is_valid():
+            services.set_roster_override(
+                team, form.cleaned_data["override"],
+                until=form.cleaned_data.get("until"),
+                reason=form.cleaned_data["reason"], actor=request.user,
+            )
+            messages.success(request, services.roster_status(team, for_staff=True)[1] or "Roster updated.")
+            return redirect("admin:teams_team_change", team.pk)
+        return self._page(
+            request, "admin/teams/team/roster.html", f"Roster: {team.school_name}", team,
+            form=form, roster_open=services.roster_status(team, for_staff=True),
+        )
+
     def coach_view(self, request, team_pk):
         team = self._managed_team(request, team_pk)
         form = CoachForm(request.POST or None)
@@ -424,6 +455,37 @@ class TeamAdmin(ModelAdmin):
             request, "admin/teams/team/coach.html", f"Change coach: {team.school_name}", team,
             form=form,
         )
+
+
+class RosterOverrideForm(forms.Form):
+    override = forms.ChoiceField(
+        label="Roster",
+        choices=[
+            ("open", "Reopen for the team until a date"),
+            ("locked", "Lock now"),
+            ("", "Follow the region's roster deadline"),
+        ],
+        widget=UnfoldAdminRadioSelectWidget,
+        required=False,
+    )
+    until = forms.SplitDateTimeField(
+        label="Open until",
+        required=False,
+        widget=UnfoldAdminSplitDateTimeWidget,
+        help_text="Leave blank to keep it open until you lock it.",
+    )
+    reason = forms.CharField(
+        required=False,
+        widget=UnfoldAdminTextareaWidget(attrs={"rows": 2}),
+        help_text="Shown on the team's timeline and in the email to the coach and captain.",
+    )
+
+    def clean(self):
+        data = super().clean()
+        until = data.get("until")
+        if data.get("override") == "open" and until and until <= timezone.now():
+            self.add_error("until", "Pick a time in the future.")
+        return data
 
 
 class TransitionForm(forms.Form):

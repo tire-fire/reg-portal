@@ -1,0 +1,29 @@
+{% extends "base.html" %}
+{% block title %}Documents · {{ portal_name }}{% endblock %}
+{% block content %}
+<hgroup>
+  <h1>Documents</h1>
+  <p><strong>{{ team.school_name }}</strong> · Team ID <code>{{ team.team_id }}</code> · {{ team.region }}</p>
+</hgroup>
+{% if is_team_member %}<p><a href="{% url 'teams:dashboard' %}?team={{ team.team_id }}">← Back to Team Info</a></p>{% endif %}
+{% if roster_open.1 %}<p><small>{{ roster_open.1 }}</small></p>{% endif %}
+
+<article>
+  {% include "documents/_slots.html" %}
+</article>
+
+{% if can_upload and link_people %}
+<article>
+  <header><hgroup><h2>Upload links for students</h2><p>Students don't need an account. Each link opens a page where that student uploads only their own documents. Links work for {{ link_days|default:30 }} days.</p></hgroup></header>
+  <ul>
+  {% for m in link_people %}
+    <li>
+      <form method="post" action="{% url 'documents:send_link' team.team_id m.pk %}" style="display:inline">{% csrf_token %}
+        {{ m.full_name }} <small>({{ m.email }})</small> <input type="submit" class="secondary outline" value="Email upload link">
+      </form>
+    </li>
+  {% endfor %}
+  </ul>
+</article>
+{% endif %}
+{% endblock %}

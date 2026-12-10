@@ -363,14 +363,72 @@ class CustomField(models.Model):
             raise ValidationError({"ask_coach": "Only applies to person questions."})
 
 
+class RegionSchedule(models.Model):
+    """A region's deadlines and team rules for one season. Set by region leaders.
+
+    Blank rules fall back to the portal settings.
+    """
+
+    season = models.ForeignKey(Season, on_delete=models.CASCADE, related_name="region_schedules")
+    region = models.ForeignKey(Region, on_delete=models.CASCADE, related_name="schedules")
+    registration_opens = models.DateTimeField(
+        null=True, blank=True, help_text="Blank: open as soon as the season's registration opens."
+    )
+    registration_closes = models.DateTimeField(
+        null=True, blank=True, help_text="New teams can't pick this region afterwards."
+    )
+    roster_deadline = models.DateTimeField(
+        null=True,
+        blank=True,
+        help_text="Teams can't change their roster, answers or documents afterwards. "
+        "Blank: same as registration closes.",
+    )
+    min_members = models.PositiveIntegerField("Min competitors", null=True, blank=True)
+    max_members = models.PositiveIntegerField(
+        "Max competitors", null=True, blank=True, help_text="Including the captain."
+    )
+    max_alternates = models.PositiveIntegerField(null=True, blank=True)
+    max_graduates = models.PositiveIntegerField(
+        "Max graduate students", null=True, blank=True, help_text="Across competitors and alternates."
+    )
+    one_team_per_school = models.BooleanField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["season", "region__order", "region__name"]
+        constraints = [
+            models.UniqueConstraint(fields=["season", "region"], name="one_schedule_per_region_season")
+        ]
+        verbose_name = "region schedule"
+
+    def __str__(self):
+        return f"{self.region} · {self.season}"
+
+    def clean(self):
+        if self.registration_opens and self.registration_closes and self.registration_closes <= self.registration_opens:
+            raise ValidationError({"registration_closes": "Must be after registration opens."})
+        if self.min_members and self.max_members and self.min_members > self.max_members:
+            raise ValidationError({"min_members": "Can't be more than the maximum."})
+
+
 class PortalSettings(models.Model):
     """Singleton for settings admins change without a deploy."""
 
+    # Team rules. Defaults for every region; a region schedule can override them.
     max_team_members = models.PositiveIntegerField(
-        default=6, help_text="Including the captain, not the coach."
+        "Max competitors", default=6, help_text="Including the captain; not the coach or alternates."
     )
     min_team_members = models.PositiveIntegerField(
-        default=1, help_text="Used by the roster check on transitions."
+        "Min competitors", default=1, help_text="Used by the roster check on transitions."
+    )
+    max_alternates = models.PositiveIntegerField(default=0, help_text="0 means no alternates.")
+    max_graduates = models.PositiveIntegerField(
+        "Max graduate students",
+        null=True,
+        blank=True,
+        help_text="Across competitors and alternates. Blank means no limit (and no graduate checkbox).",
+    )
+    one_team_per_school = models.BooleanField(
+        default=False, help_text="Otherwise a school can register more teams after a warning."
     )
     staff_notification_email = models.EmailField(
         blank=True, help_text="Gets an email when a team is ready for review."

@@ -21,7 +21,7 @@
   {% for m in team.roster %}
     <tr>
       <td>{{ m.full_name }}{% include "teams/_answers.html" with member=m %}</td>
-      <td>{{ m.get_kind_display }}{% if m.presentation_role %}<br><small>{{ m.presentation_role }}</small>{% endif %}</td>
+      <td>{% if m.is_alternate %}Alternate{% else %}{{ m.get_kind_display }}{% endif %}{% if m.is_graduate %}<br><small>Graduate student</small>{% endif %}{% if m.presentation_role %}<br><small>{{ m.presentation_role }}</small>{% endif %}</td>
       <td>{{ m.email }}</td>
       <td>{% if m.kind == "captain" %}{% if m.is_verified %}✓ Verified{% else %}Not verified{% endif %}{% endif %}</td>
       <td>
@@ -41,8 +41,7 @@
 </table>
 </div>
 {% if can_edit_roster %}
-  <p>{% if team.roster|length < max_members %}<a href="{% url 'teams:member_add' team.team_id %}" role="button">Add member</a> {% endif %}
-  <small>{{ team.roster|length }} of {{ max_members }} members.</small></p>
-{% elif team.state.roster_locked %}
-  <p><small>The roster is locked because the team is {{ team.state.label_for_team|lower }}. Contact the organizers to change it.</small></p>
+  <p>{% if team.roster|length < rules.max_students %}<a href="{% url 'teams:member_add' team.team_id %}" role="button">Add member</a> {% endif %}
+  <small>Team rules for {{ team.region }}: {{ rules.summary }}.</small></p>
 {% endif %}
+{% if roster_open.1 %}<p><small>{{ roster_open.1 }}</small></p>{% endif %}

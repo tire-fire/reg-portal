@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+{% block title %}Your documents · {{ portal_name }}{% endblock %}
+{% block content %}
+<hgroup>
+  <h1>Your documents</h1>
+  <p>{{ member.full_name }} · team <code>{{ team.team_id }}</code>, {{ team.school_name }}</p>
+</hgroup>
+{% if not can_upload %}<article role="alert"><p>{{ roster_message }}</p></article>{% endif %}
+<article>
+  {% include "documents/_slots.html" %}
+</article>
+<p><small>This page is private to you. Don't share the link.</small></p>
+{% endblock %}

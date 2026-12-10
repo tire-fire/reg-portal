@@ -24,7 +24,11 @@ class LocalBackend(ModelBackend):
         if username:
             username = username.strip().lower()
         user = super().authenticate(request, username=username, password=password, **kwargs)
-        if user is not None and user.is_sso:
+        if user is None or user.is_sso:
+            return None
+        if user.is_superuser and not settings.BREAK_GLASS_LOGIN:
+            return None
+        if user.is_local_staff and not settings.LOCAL_STAFF_LOGIN:
             return None
         return user
 
@@ -39,8 +43,13 @@ ROLE_PERMISSIONS = {
         "teams.add_teammember",
         "teams.change_teammember",
         "teams.delete_teammember",
+        "core.view_regionschedule",
+        "core.add_regionschedule",
+        "core.change_regionschedule",
+        "documents.view_document",
+        "documents.change_document",
     },
-    Role.VIEWER: {"teams.view_team", "teams.view_teammember"},
+    Role.VIEWER: {"teams.view_team", "teams.view_teammember", "documents.view_document"},
 }
 
 

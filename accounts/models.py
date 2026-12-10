@@ -51,6 +51,12 @@ class User(AbstractBaseUser, PermissionsMixin):
         default=list, blank=True, help_text="Groups from the IdP at last login."
     )
     oidc_synced_at = models.DateTimeField(null=True, blank=True)
+    # Local staff accounts (staff login "local" or "both"): the groups an
+    # administrator gives them, matched against role mappings like SSO groups.
+    staff_groups = models.JSONField(
+        "Staff groups", default=list, blank=True,
+        help_text="For local staff accounts. Matched against role mappings, like SSO groups.",
+    )
 
     objects = UserManager()
 
@@ -77,6 +83,14 @@ class User(AbstractBaseUser, PermissionsMixin):
     @property
     def is_sso(self):
         return self.auth_source == self.Source.OIDC
+
+    @property
+    def is_local_staff(self):
+        return not self.is_sso and bool(self.staff_groups)
+
+    @property
+    def groups_for_roles(self):
+        return self.oidc_groups if self.is_sso else self.staff_groups
 
 
 class RoleMapping(models.Model):

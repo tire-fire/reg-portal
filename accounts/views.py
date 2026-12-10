@@ -7,6 +7,8 @@ from django.core.cache import cache
 from django.forms import ValidationError
 from django.shortcuts import redirect, render
 
+from .roles import is_staff_member
+
 
 def _client_ip(request):
     return request.META.get("REMOTE_ADDR", "")
@@ -53,19 +55,25 @@ class LoginView(auth_views.LoginView):
         return super().form_valid(form)
 
     def get_context_data(self, **kwargs):
-        return super().get_context_data(oidc_enabled=settings.OIDC_ENABLED, **kwargs)
+        return super().get_context_data(
+            oidc_enabled=settings.OIDC_ENABLED, local_staff=settings.LOCAL_STAFF_LOGIN, **kwargs
+        )
 
     def get_default_redirect_url(self):
         return "/team/"
 
 
 def staff_login(request):
-    if request.user.is_authenticated and request.user.is_sso:
+    if request.user.is_authenticated and is_staff_member(request.user):
         return redirect("staff:home")
     return render(
         request,
         "accounts/staff_login.html",
-        {"oidc_enabled": settings.OIDC_ENABLED, "next": request.GET.get("next", "/staff/")},
+        {
+            "oidc_enabled": settings.OIDC_ENABLED,
+            "local_staff": settings.LOCAL_STAFF_LOGIN or not settings.OIDC_ENABLED,
+            "next": request.GET.get("next", "/staff/"),
+        },
     )
 
 

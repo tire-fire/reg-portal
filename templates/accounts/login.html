@@ -18,8 +18,9 @@
     <header><hgroup><h2>Staff</h2><p>Organizers, graders and viewers</p></hgroup></header>
     {% if oidc_enabled %}
       <a href="{% url 'oidc_authentication_init' %}?next={{ next|default:'/staff/'|urlencode }}" role="button" class="secondary">Sign in with SSO</a>
-    {% else %}
-      <a href="#id_username" role="button" class="secondary">Login with Password</a>
+    {% endif %}
+    {% if local_staff or not oidc_enabled %}
+      <a href="#id_username" role="button" class="secondary{% if oidc_enabled %} outline{% endif %}">Login with Password</a>
     {% endif %}
   </article>
 </div>

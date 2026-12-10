@@ -1,8 +1,12 @@
-from django.contrib import admin
-from unfold.admin import ModelAdmin, TabularInline
+from django import forms
+from django.conf import settings
+from django.contrib import admin, messages
 from django.contrib.auth.models import Group
+from unfold.admin import ModelAdmin
+from unfold.widgets import UnfoldAdminCheckboxSelectMultipleWidget
 
 from .models import RoleMapping, User
+from .staff import group_choices, send_welcome
 
 
 @admin.register(RoleMapping)
@@ -16,19 +20,73 @@ class RoleMappingAdmin(ModelAdmin):
         return ", ".join(r.name for r in obj.regions.all()) or "All"
 
 
+class UserForm(forms.ModelForm):
+    """Local staff get their groups (and so their roles) here."""
+
+    staff_groups = forms.MultipleChoiceField(
+        required=False,
+        widget=UnfoldAdminCheckboxSelectMultipleWidget,
+        help_text="Local staff accounts get their roles from these groups, through Role mappings.",
+    )
+
+    class Meta:
+        model = User
+        fields = "__all__"
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if "staff_groups" in self.fields:
+            choices = group_choices()
+            current = set(self.instance.staff_groups or []) - {c for c, _ in choices}
+            self.fields["staff_groups"].choices = choices + [(g, f"{g} (no role mapping)") for g in sorted(current)]
+
+
 @admin.register(User)
 class UserAdmin(ModelAdmin):
-    list_display = ["email", "full_name", "auth_source", "is_active", "email_verified_at", "last_login"]
+    form = UserForm
+    list_display = ["email", "full_name", "auth_source", "staff_groups", "is_active", "last_login"]
     list_filter = ["auth_source", "is_active"]
     search_fields = ["email", "full_name"]
-    fields = [
-        "email", "full_name", "is_active", "auth_source", "email_verified_at",
-        "oidc_issuer", "oidc_sub", "oidc_groups", "oidc_synced_at", "last_login", "date_joined",
-    ]
-    readonly_fields = [
-        "auth_source", "oidc_issuer", "oidc_sub", "oidc_groups", "oidc_synced_at",
-        "last_login", "date_joined",
-    ]
+    actions = ["resend_welcome"]
+
+    def get_fields(self, request, obj=None):
+        if obj is None:
+            return ["email", "full_name", "staff_groups"]
+        fields = ["email", "full_name", "is_active", "auth_source", "email_verified_at"]
+        if obj.is_sso:
+            fields += ["oidc_issuer", "oidc_sub", "oidc_groups", "oidc_synced_at"]
+        else:
+            fields += ["staff_groups"]
+        return fields + ["last_login", "date_joined"]
+
+    def get_readonly_fields(self, request, obj=None):
+        if obj is None:
+            return []
+        return ["auth_source", "oidc_issuer", "oidc_sub", "oidc_groups", "oidc_synced_at",
+                "last_login", "date_joined"]
+
+    def save_model(self, request, obj, form, change):
+        if not change:
+            # New local staff: no password yet; they choose one from the emailed link.
+            obj.set_unusable_password()
+        super().save_model(request, obj, form, change)
+        if not change:
+            send_welcome(obj)
+            messages.info(request, f"Emailed {obj.email} a link to choose a password.")
+            if not settings.LOCAL_STAFF_LOGIN:
+                messages.warning(
+                    request,
+                    "Staff login is set to SSO only, so this account can't sign in until "
+                    "[auth] staff_login is local or both.",
+                )
+
+    @admin.action(description="Email a set-password link")
+    def resend_welcome(self, request, queryset):
+        sent = 0
+        for user in queryset.exclude(auth_source=User.Source.OIDC):
+            send_welcome(user)
+            sent += 1
+        messages.success(request, f"Sent {sent} link(s). SSO accounts were skipped.")
 
 
 # Portal roles come from IdP groups via RoleMapping; Django's own groups are unused.

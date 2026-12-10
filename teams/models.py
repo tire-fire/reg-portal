@@ -39,6 +39,15 @@ class Team(AnswersMixin, models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
     ready_notified_at = models.DateTimeField(null=True, blank=True)
+
+    class RosterOverride(models.TextChoices):
+        NONE = "", "Follow the deadline"
+        OPEN = "open", "Reopened"
+        LOCKED = "locked", "Locked"
+
+    # Set by region leaders; wins over the roster deadline and the state's lock.
+    roster_override = models.CharField(max_length=10, choices=RosterOverride.choices, blank=True, default="")
+    roster_open_until = models.DateTimeField(null=True, blank=True)
     # Answers to team registration questions (core.CustomField), keyed by key.
     answers = models.JSONField(default=dict, blank=True)
 
@@ -64,9 +73,11 @@ class Team(AnswersMixin, models.Model):
 
     @property
     def roster(self):
-        """Competing members (captain first), excluding the coach."""
-        competitors = [m for m in self.members.all() if m.kind != TeamMember.Kind.COACH]
-        return sorted(competitors, key=lambda m: (m.kind != TeamMember.Kind.CAPTAIN, m.id))
+        """Students (captain first, alternates last), excluding the coach."""
+        students = [m for m in self.members.all() if m.kind != TeamMember.Kind.COACH]
+        return sorted(
+            students, key=lambda m: (m.kind != TeamMember.Kind.CAPTAIN, m.is_alternate, m.id)
+        )
 
     @property
     def is_paid(self):
@@ -83,6 +94,8 @@ class TeamMember(AnswersMixin, models.Model):
     kind = models.CharField(max_length=10, choices=Kind.choices)
     full_name = models.CharField(max_length=200)
     email = models.EmailField()
+    is_alternate = models.BooleanField("Alternate", default=False)
+    is_graduate = models.BooleanField("Graduate student", default=False)
     presentation_role = models.ForeignKey(
         "core.PresentationRole", on_delete=models.SET_NULL, null=True, blank=True
     )

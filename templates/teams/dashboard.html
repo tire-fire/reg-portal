@@ -28,6 +28,16 @@
   </article>
 </div>
 
+{% if document_slots %}
+<article>
+  <header><h2>Documents</h2></header>
+  <p>{{ documents_done }} of {{ document_slots|length }} uploaded.
+    {% for s in document_slots %}{% if s.document.status == "rejected" %}<br><small>✗ {{ s.label }} needs a new upload.</small>{% endif %}{% endfor %}
+  </p>
+  <a href="{% url 'documents:team' team.team_id %}" role="button" class="secondary">Documents and upload links</a>
+</article>
+{% endif %}
+
 {% if team_questions %}
 <article>
   <header><h2>Team details</h2></header>

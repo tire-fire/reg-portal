@@ -40,6 +40,7 @@ class RegistrationForm(forms.Form):
     )
     captain_name = forms.CharField(label="Your name (team captain)", max_length=200)
     captain_email = forms.EmailField(label="Your email")
+    captain_is_graduate = forms.BooleanField(label="I'm a graduate student", required=False)
     password = forms.CharField(
         widget=forms.PasswordInput(attrs={"autocomplete": "new-password"}),
         help_text=password_validation.password_validators_help_text_html(),
@@ -59,13 +60,17 @@ class RegistrationForm(forms.Form):
         widget=forms.HiddenInput,
     )
 
-    def __init__(self, *args, season=None, user=None, **kwargs):
+    def __init__(self, *args, season=None, user=None, open_regions=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.season = season
         self.user = user
+        # Only regions whose registration window is open right now.
+        self.region_rules = dict(open_regions or [])
         self.fields["region"].queryset = Region.objects.filter(
-            active=True, selectable_at_registration=True
+            id__in=[r.id for r in self.region_rules]
         )
+        if not any(r.max_graduates is not None for r in self.region_rules.values()):
+            del self.fields["captain_is_graduate"]
         # Fields the register page checks live as the user leaves them.
         for name in ("school_name", "captain_email", "coach_email"):
             self.fields[name].widget.attrs["data-check"] = name
@@ -127,7 +132,15 @@ class RegistrationForm(forms.Form):
         if coach and coach == self.captain_email_value:
             self.add_error("coach_email", "The coach needs a different email from the captain.")
         school = data.get("school_name")
-        if school and not data.get("another_team") and services.school_registered(school, self.season):
+        region = data.get("region")
+        rules = self.region_rules.get(region) if region else None
+        if school and rules and rules.one_team_per_school and services.school_registered(school, self.season):
+            self.add_error(
+                "school_name",
+                f"{region} allows one team per school, and a team from this school is already "
+                "registered. Ask its captain or coach to add you instead.",
+            )
+        elif school and not data.get("another_team") and services.school_registered(school, self.season):
             # A warning the user can acknowledge: schools may field several teams.
             self.fields["another_team"].widget = forms.CheckboxInput()
             self.add_error("school_name", SCHOOL_REGISTERED)
@@ -149,9 +162,18 @@ class MemberForm(forms.Form):
     presentation_role = forms.ModelChoiceField(
         queryset=PresentationRole.objects.all(), required=False, label="Presentation role"
     )
+    is_alternate = forms.BooleanField(label="Alternate", required=False)
+    is_graduate = forms.BooleanField(label="Graduate student", required=False)
 
-    def __init__(self, *args, require=False, questions=None, answers=None, **kwargs):
+    def __init__(self, *args, require=False, questions=None, answers=None,
+                 show_alternate=False, show_graduate=False, **kwargs):
         super().__init__(*args, **kwargs)
+        if not show_alternate:
+            del self.fields["is_alternate"]
+        if not show_graduate:
+            del self.fields["is_graduate"]
+        if not PresentationRole.objects.exists():
+            del self.fields["presentation_role"]
         self.require = require
         if require:
             self.fields["full_name"].required = True
@@ -179,7 +201,11 @@ class MemberForm(forms.Form):
     @property
     def details(self):
         """Name, email and role, for services.add_member / update_member."""
-        return {k: self.cleaned_data.get(k) for k in ("full_name", "email", "presentation_role")}
+        details = {k: self.cleaned_data.get(k) for k in ("full_name", "email", "presentation_role")}
+        for flag in ("is_alternate", "is_graduate"):
+            if flag in self.fields:
+                details[flag] = self.cleaned_data.get(flag, False)
+        return details
 
     @property
     def collected_answers(self):

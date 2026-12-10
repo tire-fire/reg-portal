@@ -1,0 +1,8 @@
+Hello,
+
+The organizers need a new upload of "{{ document.doc_type.name }}"{% if document.member %} for {{ document.member.full_name }}{% endif %} on team {{ team.team_id }} ({{ team.school_name }}).
+{% if document.review_note %}
+Note from the organizers: {{ document.review_note }}
+{% endif %}
+Upload a new PDF here:
+{{ link }}

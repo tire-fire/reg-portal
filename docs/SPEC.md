@@ -19,6 +19,14 @@
 | D11 | Evidence size | A few hundred MB per package. Uploaded through the portal. |
 | D12 | Stack | No existing stack. Proposal in §14. |
 | D13 | Rubric | Editable in the web UI, or uploaded as CSV with columns `Type,Description,Points`. |
+| D14 | Phase 2 focus (2026-12-09) | The portal is also used for CCDC. CIRCUS competitions, mailboxes and grading move later. |
+| D15 | Deadlines | Per region and season: registration opens, registration closes, roster deadline. Region leaders (Organizers scoped to the region) and Administrators set them. |
+| D16 | Roster reopen | Region leaders can reopen a team's roster until a date, or lock it early. This overrides deadlines and state locks. |
+| D17 | Team rules | Configurable per region and season, with portal defaults. CCDC today: 8 competitors + 4 alternates, at most 2 graduate students, 1 team per school. |
+| D18 | Documents | PDFs per person or per team (e.g. resume, media release), configured by admins. Students upload their own through an emailed upload link; captain and coach can upload for anyone. |
+| D19 | Resumes | Collected for regional organizers and administrators (resume book ZIP). Not visible to Viewers by default. |
+| D20 | File storage | Local disk, outside the web root, served only through permission checks. No S3. |
+| D21 | Team ID prefix | "C" stays (read as "competition"). |
 
 ---
 
@@ -356,7 +364,8 @@ There's no existing stack to match (D12). **[DECIDE]** Confirm Django, and where
 | Phase | Scope | Rough goal |
 |---|---|---|
 | **1 — Registration** | Seasons, regions, local auth + SSO, team registration + verification, state machine, admin team list, payment Markdown page, system email | Teams can register for 2026–27 |
-| **2 — Competitions & comms** | Competitions, documents, eligibility, submissions, mailboxes, inbound matching, triage, team timeline | Run a regional |
+| **2 — CCDC registration** | Region deadlines and team rules, roster reopen/lock, documents (resumes, media releases), student upload links, resume book export. See §18. | CCDC teams can register |
+| **2b — Competitions & comms** | Competitions, documents, eligibility, submissions, mailboxes, inbound matching, triage, team timeline | Run a regional |
 | **3 — Grading** | Rubric engine + XLSX import, assignment, blind view + redaction, deposition scoring, reconciliation | Score the regional |
 | **4 — Results** | Ranking, tiebreakers, adjustments, exports, feedback PDFs, release, advancement to Nationals | Close the loop |
 
@@ -386,3 +395,26 @@ Rubrics are now built in the portal (D13), which computes totals from the criter
 6. **Hosting & dates** (§14–15): Confirm Django. Where will it be hosted? When does registration open, and when is the first regional?
 7. **Rubric totals** (§16): What are the intended category maxes? Is the AI penalty cap 25% of the maximum or of the team's earned score?
 8. **Authentik group names**: What are the actual names, to seed the default role mapping?
+
+---
+
+## 18. Phase 2 — CCDC registration
+
+### 18.1 Region schedule and rules
+One **region schedule** per region per season:
+- registration opens and registration closes (new teams can only pick regions that are open)
+- roster deadline (blank means the same as registration closes); after it, teams can't change their roster, answers or documents
+- team rules, each blank meaning the portal default: competitors (min/max), alternates (max), graduate students (max, counted across competitors and alternates), one team per school
+
+Region leaders edit their own regions' schedules in the admin portal; Administrators edit all.
+
+### 18.2 Roster override
+Per team: follow the rules (default), **reopened until <date>**, or **locked**. Set by a region leader with a reason; logged on the timeline and emailed to the coach. The override wins over the deadline and over a state's "roster locked" flag. Staff can always edit.
+
+### 18.3 Documents
+- **Document types** (admin-configured): name, instructions, per person (players, optionally the coach) or per team, required or optional, optional blank template to download, visible to Viewers or not.
+- **Uploads:** PDF only (checked by content, not just the extension), size limit per type (default 10 MB), stored under random names on local disk outside the web root. A new upload replaces the current file; older ones are kept as history.
+- **Who uploads:** the captain or coach for anyone on the team; each student for themselves through an **upload link**, a private link emailed to the student that opens a page with only their own documents, no account needed. Links stop working if the student's email changes.
+- **Review:** staff mark documents Accepted or Rejected (with a note). Missing or rejected required documents show on the team checklist.
+- **Access:** team captain and coach (their team), the student (their own), Organizers for the region, Administrators. Viewers only for types marked visible to Viewers. Every download goes through a permission check.
+- **Exports:** ZIP of selected documents from the admin portal, e.g. a regional resume book.

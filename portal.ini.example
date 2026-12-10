@@ -1,0 +1,53 @@
+; CIRCUS portal settings. Copy to portal.ini (or point PORTAL_CONFIG at a file).
+; Environment variables override anything here. Unknown keys are an error.
+; Keep this file private: it can hold secrets.
+
+[site]
+; debug = false
+; secret_key = change-me
+; allowed_hosts = circus.wccomps.org
+; csrf_trusted_origins = https://circus.wccomps.org
+; url = https://circus.wccomps.org
+; name = CIRCUS Portal
+; time_zone = America/Los_Angeles
+; log_level = INFO
+
+[database]
+; url = postgres://circus:password@localhost:5432/circus
+
+[auth]
+; How staff sign in:
+;   sso   - single sign-on only; roles come from IdP groups
+;   local - email + password accounts created by administrators
+;           (Admin > Users, or: manage.py addstaff); roles come from the
+;           groups an administrator gives them. SSO is off even if configured.
+;   both  - either
+; Default: sso when [sso] is configured, otherwise local.
+staff_login = local
+; The createsuperuser account can always log in with a password unless this is false.
+; break_glass = true
+; session_seconds = 43200
+; max_failures = 5
+; lockout_seconds = 900
+
+[sso]
+; Any OpenID Connect provider. For Authentik:
+; discovery_url = https://auth.example.org/application/o/circus/.well-known/openid-configuration
+; client_id =
+; client_secret =
+; groups_claim = groups
+; scopes = openid email profile
+
+[email]
+; backend = django.core.mail.backends.smtp.EmailBackend
+; host = smtp.example.org
+; port = 587
+; user =
+; password =
+; use_tls = true
+; from = CIRCUS <no-reply@wccomps.org>
+
+[documents]
+; Uploaded resumes and releases. Outside the web root; back it up.
+; storage_dir = /var/lib/circus/private_media
+; link_seconds = 2592000

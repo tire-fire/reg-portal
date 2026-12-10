@@ -20,6 +20,53 @@ cp .env.example .env            # DJANGO_DEBUG=1, console email
 
 In debug mode, emails (verification links, coach invitations) are printed to the server console.
 
+## Configuration
+
+Settings come from environment variables or from an INI file, and environment
+variables win. Copy `portal.ini.example` to `portal.ini`, or point
+`PORTAL_CONFIG` at a file somewhere else, such as `/etc/circus/portal.ini`.
+The file has these sections:
+
+- `[site]`
+- `[database]`
+- `[auth]`
+- `[sso]`
+- `[email]`
+- `[documents]`
+
+A misspelled key stops the portal from starting, rather than being silently
+ignored. Keep the file private: it can hold secrets. `portal.ini` is gitignored.
+
+### Staff login: SSO or local accounts
+
+`[auth] staff_login` takes one of three values:
+
+| Value | Staff sign in with | Roles come from |
+|---|---|---|
+| `sso` | Single sign-on (`[sso]` must be set) | IdP groups |
+| `local` | Email and password | Groups an administrator assigns |
+| `both` | Either | Either |
+
+The default is `sso` when `[sso]` is configured, and `local` otherwise.
+
+To create a **local staff account**, use either:
+
+- **Admin → Users → Add**: enter the email, name and groups. The person gets an
+  email with a link to choose their password.
+- The command line:
+  ```bash
+  .venv/bin/python manage.py addstaff lead@wccomps.org --name "Western lead" --group circus-org-west
+  ```
+  Add `--no-email` to print the link instead of emailing it.
+
+Local accounts use the same **Role mappings** as SSO. For example, a mapping
+from `circus-org-west` to Organizer, limited to Western, makes a region leader.
+Local accounts get the same login throttling and password reset as team
+accounts.
+
+When `staff_login = sso`, local staff accounts can't sign in. The
+`createsuperuser` break-glass account still can, unless `[auth] break_glass = false`.
+
 ```bash
 .venv/bin/python manage.py test
 ```
@@ -48,7 +95,7 @@ season, a payment page) is seeded by `core/migrations/0003_seed_defaults.py` and
 
 Teams only see their own team, on the main site's **Team Info** page (`/team/`).
 
-Roles come from the IdP's groups claim, mapped in **Admin → Role mappings**. A mapping with no regions
+Roles come from groups, mapped in **Admin → Role mappings**: the IdP's groups claim for SSO staff, or the groups an administrator assigns to a local staff account (see Configuration). A mapping with no regions
 covers all regions. Group membership is refreshed at every SSO login; mapping edits apply immediately.
 The defaults are `circus-admins`, `circus-organizers`, `circus-graders` and `circus-viewers`. Rename them
 to match your IdP.
@@ -89,6 +136,46 @@ action produces one row per person, which works as a catering list.
 
 Answers are stored as JSON on the team or member and keyed by the question's key,
 so turning a question off keeps its answers.
+
+## Region schedules, deadlines and team rules
+
+**Admin → Teams → Region schedules** holds one row per region per season. Region
+leaders (Organizers mapped to specific regions) edit their own regions, and
+Administrators edit all of them. Each row sets:
+
+- **Registration opens / closes.** New teams can only pick regions that are open.
+- **Roster deadline.** After it, teams can't change members, answers or documents.
+- **Team rules:** competitors, alternates, graduate students and one team per
+  school. A blank field uses the defaults in Portal settings.
+
+On a team's admin page, the **Roster** card lets a region leader **reopen** the
+roster until a date (for example, after the deadline), **lock** it, or go back to
+following the deadline. Each change is logged on the timeline and emailed to the
+coach and the captain.
+
+## Documents (resumes, media releases)
+
+Administrators set up **Document types** under Season setup. A type is either
+needed from each person (students, and optionally the coach) or once per team.
+It can be required, can include a blank form to download, and can be made
+visible to Viewers.
+
+- **Uploads** are PDF only (checked by content) and have a size limit for each
+  type. Files are stored on local disk in `PRIVATE_MEDIA_ROOT`, which is
+  outside the web root, and are only served through permission-checked
+  downloads. Back that directory up. Never expose it through the web server.
+  Raise your proxy's request size limit (for example nginx
+  `client_max_body_size 12m`).
+- **Who uploads:** the captain and coach can upload for anyone on the team,
+  from Team Info → Documents. They can also **email an upload link** to a
+  student. The link opens a page, with no account needed, where that student
+  uploads only their own documents. It expires after 30 days and stops working
+  if the student's email changes.
+- **Review:** in **Admin → Teams → Documents**, staff accept or reject uploads.
+  A rejection emails the team with your note. Missing or rejected required
+  documents appear on the team checklist.
+- **Resume book:** filter Documents by type *Resume* and by region, select all,
+  and run **Download selected as ZIP**.
 
 ## Styling
 

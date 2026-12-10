@@ -25,7 +25,9 @@ from .forms import (
     TeamDetailsForm,
     check_member_emails,
 )
-from core import custom_fields
+from accounts.roles import is_staff_member
+from core import custom_fields, rules as team_rules_mod
+from documents import services as document_services
 from .models import Team, TeamMember
 from .services import TeamRuleError
 
@@ -48,21 +50,27 @@ def back_to_team(request, team):
 
 def register(request):
     season = Season.current()
-    if season is None or not season.registration_open:
+    open_regions = team_rules_mod.open_regions(season)
+    if not open_regions:
         return render(request, "teams/registration_closed.html", {"season": season})
 
     user = request.user if request.user.is_authenticated else None
-    if user is not None and user.is_sso:
+    if user is not None and (user.is_sso or is_staff_member(user)):
         messages.error(request, "Staff accounts can't register teams.")
         return redirect("home")
 
-    extra = max(PortalSettings.load().max_team_members - 1, 0)
+    all_rules = [rules for _, rules in open_regions]
+    extra = max(max(r.max_students for r in all_rules) - 1, 0)
     MemberFormSet = django_forms.formset_factory(MemberForm, extra=extra, max_num=extra)
-    form = RegistrationForm(request.POST or None, season=season, user=user)
+    form = RegistrationForm(request.POST or None, season=season, user=user, open_regions=open_regions)
     members = MemberFormSet(
         request.POST or None,
         prefix="members",
-        form_kwargs={"questions": custom_fields.person_questions("member")},
+        form_kwargs={
+            "questions": custom_fields.person_questions("member"),
+            "show_alternate": any(r.max_alternates for r in all_rules),
+            "show_graduate": any(r.max_graduates is not None for r in all_rules),
+        },
     )
 
     if (
@@ -84,11 +92,13 @@ def register(request):
             password=data.get("password"),
             members=tuple(
                 (m.cleaned_data["full_name"], m.cleaned_data["email"],
-                 m.cleaned_data.get("presentation_role"), m.collected_answers)
+                 m.cleaned_data.get("presentation_role"), m.collected_answers,
+                 m.cleaned_data.get("is_alternate", False), m.cleaned_data.get("is_graduate", False))
                 for m in members
                 if not m.is_blank
             ),
             team_answers=form.team_answers,
+            captain_is_graduate=data.get("captain_is_graduate", False),
             captain_answers=form.captain_answers,
         )
         try:
@@ -108,7 +118,7 @@ def register(request):
     return render(
         request,
         "teams/register.html",
-        {"form": form, "members": members, "season": season},
+        {"form": form, "members": members, "season": season, "open_regions": open_regions},
     )
 
 
@@ -231,7 +241,7 @@ def invite(request, token):
 def dashboard(request):
     teams = list(services.teams_for_user(request.user))
     if not teams:
-        if request.user.is_sso:
+        if request.user.is_sso or is_staff_member(request.user):
             return redirect("staff:home")
         return render(request, "teams/no_team.html")
     wanted = request.GET.get("team", "").upper()
@@ -239,6 +249,7 @@ def dashboard(request):
     team = load_team(team.team_id)
     team_qs = custom_fields.team_questions()
     attach_answers(team)
+    slots = document_services.slots(team)
     return render(
         request,
         "teams/dashboard.html",
@@ -249,9 +260,12 @@ def dashboard(request):
             "checklist": services.checklist(team),
             "can_edit_roster": services.can_edit_roster(request.user, team),
             "can_change_coach": services.can_change_coach(request.user, team),
-            "max_members": PortalSettings.load().max_team_members,
+            "rules": team_rules_mod.team_rules(team),
+            "roster_open": services.roster_status(team),
             "has_payment_page": PaymentPage.for_team(team) is not None,
             "team_questions": team_qs,
+            "document_slots": slots,
+            "documents_done": sum(1 for s in slots if s.done),
             "team_answers": custom_fields.answer_rows(team_qs, team.answers),
         },
     )
@@ -321,7 +335,7 @@ def _roster_team(request, team_id):
 @login_required
 def member_add(request, team_id):
     team = _roster_team(request, team_id)
-    form = RequiredMemberForm(request.POST or None)
+    form = RequiredMemberForm(request.POST or None, **flag_kwargs(team))
     if request.method == "POST" and form.is_valid():
         try:
             services.add_member(
@@ -335,6 +349,18 @@ def member_add(request, team_id):
     return render(request, "teams/member_form.html", {"team": team, "form": form, "title": "Add member"})
 
 
+def flag_kwargs(team, member=None):
+    """Which roster checkboxes (alternate, graduate) a member form shows for this team."""
+    rules = team_rules_mod.team_rules(team)
+    if member is not None and member.kind == TeamMember.Kind.COACH:
+        return {}
+    captain = member is not None and member.kind == TeamMember.Kind.CAPTAIN
+    return {
+        "show_alternate": bool(rules.max_alternates) and not captain,
+        "show_graduate": rules.max_graduates is not None,
+    }
+
+
 @login_required
 def member_edit(request, team_id, member_id):
     team = _roster_team(request, team_id)
@@ -343,12 +369,15 @@ def member_edit(request, team_id, member_id):
         "full_name": member.full_name,
         "email": member.email,
         "presentation_role": member.presentation_role,
+        "is_alternate": member.is_alternate,
+        "is_graduate": member.is_graduate,
     }
     form = RequiredMemberForm(
         request.POST or None,
         initial=initial,
         questions=custom_fields.person_questions(member.kind),
         answers=member.answers,
+        **flag_kwargs(team, member),
     )
     if member.can_log_in:
         form.fields["email"].disabled = True

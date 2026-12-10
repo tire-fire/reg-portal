@@ -1,4 +1,4 @@
-"""Staff roles computed from IdP groups.
+"""Staff roles computed from groups: IdP groups, or admin-assigned groups for local staff.
 
 Roles are derived on each request from the groups stored at the user's last
 SSO login and the current RoleMapping table, so editing a mapping takes effect
@@ -7,6 +7,7 @@ immediately and removing someone from a group takes effect at next login.
 Each role resolves to a region scope: ALL_REGIONS, or a set of region IDs.
 """
 
+from django.conf import settings
 from django.core.exceptions import PermissionDenied
 
 from .models import RoleMapping
@@ -35,6 +36,15 @@ def _merge(scopes, role, regions):
         scopes.setdefault(role, set()).update(regions)
 
 
+def _groups(user):
+    """SSO groups for SSO users; admin-assigned groups for local staff, if enabled."""
+    if user.is_sso:
+        return user.oidc_groups or []
+    if settings.LOCAL_STAFF_LOGIN:
+        return user.staff_groups or []
+    return []
+
+
 def role_scopes(user):
     """Return {role: ALL_REGIONS | set(region_id)} for a user."""
     if not user or not user.is_authenticated or not user.is_active:
@@ -47,9 +57,9 @@ def role_scopes(user):
     if user.is_superuser:
         for implied in IMPLIES[Role.ADMINISTRATOR]:
             _merge(scopes, implied, ALL_REGIONS)
-    elif user.is_sso and user.oidc_groups:
+    elif _groups(user):
         mappings = RoleMapping.objects.filter(
-            group_name__in=user.oidc_groups
+            group_name__in=_groups(user)
         ).prefetch_related("regions")
         for mapping in mappings:
             region_ids = {r.id for r in mapping.regions.all()} or ALL_REGIONS

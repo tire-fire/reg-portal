@@ -11,7 +11,7 @@ from django.urls import reverse
 from django.utils import timezone
 
 from accounts.roles import ALL_REGIONS, Role, has_role, region_scope
-from core import custom_fields
+from core import custom_fields, rules as team_rules_mod
 from core.emails import absolute_url, send_system_email
 from core.models import CustomField, PortalSettings, TeamState, TeamTransition, log_event
 
@@ -141,8 +141,9 @@ class Registration:
     coach_name: str
     coach_email: str
     password: str | None = None
-    # (full_name, email, presentation_role or None[, answers dict])
+    # (full_name, email, presentation_role or None[, answers dict[, is_alternate, is_graduate]])
     members: tuple = ()
+    captain_is_graduate: bool = False
     team_answers: dict = field(default_factory=dict)
     captain_answers: dict = field(default_factory=dict)
 
@@ -161,9 +162,16 @@ def register_team(season, reg, *, user=None):
 
     if len(set(all_emails)) != len(all_emails):
         raise TeamRuleError("Each person on the team needs a different email address.")
-    max_members = PortalSettings.load().max_team_members
-    if 1 + len(reg.members) > max_members:
-        raise TeamRuleError(f"A team can have at most {max_members} members.")
+    rules = team_rules_mod.rules_for(season, reg.region)
+    if not team_rules_mod.registration_open(rules) or not season.registration_open:
+        raise TeamRuleError(f"Registration for {reg.region} is closed.")
+    check_roster(
+        rules,
+        [(False, reg.captain_is_graduate)]
+        + [(bool(m[4]) if len(m) > 4 else False, bool(m[5]) if len(m) > 5 else False) for m in reg.members],
+    )
+    if rules.one_team_per_school and school_registered(reg.school_name, season):
+        raise TeamRuleError(f"{reg.region} allows one team per school, and this school already has one.")
     for email in all_emails:
         ensure_email_available(email, season)
 
@@ -195,6 +203,7 @@ def register_team(season, reg, *, user=None):
         email=captain_email,
         user=user,
         answers=reg.captain_answers,
+        is_graduate=reg.captain_is_graduate,
         # Already proven if they logged in with a verified account.
         email_verified_at=user.email_verified_at,
     )
@@ -209,6 +218,8 @@ def register_team(season, reg, *, user=None):
             email=email,
             presentation_role=role,
             answers=rest[0] if rest else {},
+            is_alternate=bool(rest[1]) if len(rest) > 1 else False,
+            is_graduate=bool(rest[2]) if len(rest) > 2 else False,
         )
 
     log_event(
@@ -370,10 +381,93 @@ def can_manage_team(user, team):
     return has_role(user, Role.ORGANIZER, team.region)
 
 
+def roster_status(team, now=None, *, for_staff=False):
+    """(open to the team?, explanation) after overrides, the state lock and the deadline."""
+    open_, message = _roster_status(team, now or timezone.now())
+    if for_staff:
+        message = message.replace(" Contact the organizers to change it.", "").replace(
+            "Contact them to change it.", "").replace("your roster", "the roster").strip()
+    return open_, message
+
+
+def _roster_status(team, now):
+    when = lambda dt: timezone.localtime(dt).strftime("%b %-d, %Y %-I:%M %p")  # noqa: E731
+    if team.roster_override == Team.RosterOverride.LOCKED:
+        return False, "The organizers have locked your roster. Contact them to change it."
+    if team.roster_override == Team.RosterOverride.OPEN and (
+        team.roster_open_until is None or now < team.roster_open_until
+    ):
+        until = f" until {when(team.roster_open_until)}" if team.roster_open_until else ""
+        return True, f"The organizers have reopened your roster{until}."
+    if team.state.roster_locked:
+        return False, (
+            f"The roster is locked because the team is {team.state.label_for_team.lower()}. "
+            "Contact the organizers to change it."
+        )
+    deadline = team_rules_mod.team_rules(team).roster_deadline
+    if deadline and now >= deadline:
+        return False, f"The roster deadline passed on {when(deadline)}. Contact the organizers to change it."
+    if deadline:
+        return True, f"You can change the roster until {when(deadline)}."
+    return True, ""
+
+
 def can_edit_roster(user, team):
     if can_manage_team(user, team):
         return True
-    return member_role_for(user, team) is not None and not team.state.roster_locked
+    return member_role_for(user, team) is not None and roster_status(team)[0]
+
+
+@transaction.atomic
+def set_roster_override(team, override, *, until=None, reason="", actor=None):
+    """Region leaders reopen a team's roster until a date, lock it, or clear the override."""
+    team.roster_override = override
+    team.roster_open_until = until if override == Team.RosterOverride.OPEN else None
+    team.save(update_fields=["roster_override", "roster_open_until", "updated_at"])
+    if override == Team.RosterOverride.OPEN:
+        until_text = f" until {timezone.localtime(until):%b %-d, %Y %-I:%M %p}" if until else ""
+        message = f"Roster reopened{until_text}."
+    elif override == Team.RosterOverride.LOCKED:
+        message = "Roster locked."
+    else:
+        message = "Roster override cleared; the deadline applies again."
+    if reason:
+        message += f" Reason: {reason}"
+    log_event("roster.override", message, team=team, actor=actor)
+    recipients = [m.email for m in (team.coach, team.captain) if m]
+    if recipients:
+        send_system_email(
+            recipients,
+            f"Roster update for team {team.team_id}",
+            "roster_override",
+            {
+                "team": team,
+                "message": message,
+                "link": absolute_url(f"{reverse('teams:dashboard')}?team={team.team_id}"),
+            },
+        )
+
+
+def check_roster(rules, students):
+    """Enforce team size rules. `students` is [(is_alternate, is_graduate)], coach excluded."""
+    students = list(students)
+    competitors = sum(1 for alternate, _ in students if not alternate)
+    alternates = len(students) - competitors
+    graduates = sum(1 for _, graduate in students if graduate)
+    if competitors > rules.max_members:
+        raise TeamRuleError(f"A team can have at most {rules.max_members} competitors (members).")
+    if alternates > rules.max_alternates:
+        if rules.max_alternates == 0:
+            raise TeamRuleError("This region doesn't allow alternates.")
+        raise TeamRuleError(f"A team can have at most {rules.max_alternates} alternates.")
+    if rules.max_graduates is not None and graduates > rules.max_graduates:
+        raise TeamRuleError(f"A team can have at most {rules.max_graduates} graduate students.")
+
+
+def roster_flags(team, *, exclude=None, extra=()):
+    flags = [(m.is_alternate, m.is_graduate) for m in team.members.all()
+             if m.kind != TeamMember.Kind.COACH and m.pk != exclude]
+    return flags + list(extra)
 
 
 def can_change_coach(user, team):
@@ -384,16 +478,11 @@ def can_change_coach(user, team):
     return can_edit_roster(user, team) and not (coach and coach.is_verified)
 
 
-def competitor_count(team):
-    return team.members.exclude(kind=TeamMember.Kind.COACH).count()
-
-
 @transaction.atomic
-def add_member(team, *, full_name, email, presentation_role=None, answers=None, actor=None):
+def add_member(team, *, full_name, email, presentation_role=None, answers=None,
+               is_alternate=False, is_graduate=False, actor=None):
     email = email.strip().lower()
-    max_members = PortalSettings.load().max_team_members
-    if competitor_count(team) >= max_members:
-        raise TeamRuleError(f"A team can have at most {max_members} members.")
+    check_roster(team_rules_mod.team_rules(team), roster_flags(team, extra=[(is_alternate, is_graduate)]))
     if team.members.filter(email=email).exists():
         raise TeamRuleError(f"{email} is already on this team.")
     ensure_email_available(email, team.season, exclude_team=team)
@@ -404,15 +493,29 @@ def add_member(team, *, full_name, email, presentation_role=None, answers=None, 
         email=email,
         presentation_role=presentation_role,
         answers=answers or {},
+        is_alternate=is_alternate,
+        is_graduate=is_graduate,
     )
     log_event("roster.added", f"Added {member.full_name} ({email}).", team=team, actor=actor)
     return member
 
 
 @transaction.atomic
-def update_member(member, *, full_name, email, presentation_role=None, answers=None, actor=None):
+def update_member(member, *, full_name, email, presentation_role=None, answers=None,
+                  is_alternate=None, is_graduate=None, actor=None):
     email = email.strip().lower()
     team = member.team
+    if member.kind == TeamMember.Kind.CAPTAIN:
+        is_alternate = False  # the captain always competes
+    is_alternate = member.is_alternate if is_alternate is None else is_alternate
+    is_graduate = member.is_graduate if is_graduate is None else is_graduate
+    if member.kind != TeamMember.Kind.COACH and (
+        is_alternate != member.is_alternate or is_graduate != member.is_graduate
+    ):
+        check_roster(
+            team_rules_mod.team_rules(team),
+            roster_flags(team, exclude=member.pk, extra=[(is_alternate, is_graduate)]),
+        )
     if email != member.email:
         if member.can_log_in:
             raise TeamRuleError(
@@ -429,6 +532,12 @@ def update_member(member, *, full_name, email, presentation_role=None, answers=N
         changes.append(f"email {member.email} → {email}")
     if member.presentation_role != presentation_role:
         changes.append(f"role {member.presentation_role or '—'} → {presentation_role or '—'}")
+    if member.kind != TeamMember.Kind.COACH:
+        if is_alternate != member.is_alternate:
+            changes.append("now an alternate" if is_alternate else "now a competitor")
+        if is_graduate != member.is_graduate:
+            changes.append("graduate student" if is_graduate else "not a graduate student")
+        member.is_alternate, member.is_graduate = is_alternate, is_graduate
     if answers is not None and answers != member.answers:
         # Labels only: answers may be sensitive and the timeline is visible to Viewers.
         changed = changed_labels(member.answers, answers, custom_fields.person_questions())
@@ -513,14 +622,14 @@ def change_coach(team, *, full_name, email, actor=None):
 
 
 def checklist(team):
-    portal = PortalSettings.load()
+    rules = team_rules_mod.team_rules(team)
     captain, coach = team.captain, team.coach
-    count = len(team.roster)
+    count = sum(1 for m in team.roster if not m.is_alternate)
     items = [
         ("Captain email verified", bool(captain and captain.is_verified)),
         ("Coach email verified", bool(coach and coach.is_verified)),
-        (f"Roster has at least {portal.min_team_members} member(s) ({count} now)",
-         count >= portal.min_team_members),
+        (f"Roster has at least {rules.min_members} competitor(s) ({count} now)",
+         count >= rules.min_members),
         (f"Payment received ({team.get_payment_status_display()})", team.is_paid),
     ]
     if CustomField.objects.filter(active=True, required=True).exists():
@@ -529,6 +638,16 @@ def checklist(team):
         if missing:
             label += f" ({len(missing)} missing: {', '.join(missing[:3])}{'…' if len(missing) > 3 else ''})"
         items.insert(3, (label, not missing))
+    from documents.services import missing_required  # documents builds on teams
+
+    from documents.models import DocumentType
+    if DocumentType.objects.filter(active=True, required=True).exists():
+        missing_docs = missing_required(team)
+        label = "Required documents uploaded"
+        if missing_docs:
+            names = ", ".join(s.label for s in missing_docs[:3])
+            label += f" ({len(missing_docs)} missing or rejected: {names}{'…' if len(missing_docs) > 3 else ''})"
+        items.insert(len(items) - 1, (label, not missing_docs))
     return items
 
 
@@ -538,7 +657,8 @@ def transition_warnings(team, transition):
         warnings.append("The captain and coach haven't both verified their emails.")
     if transition.check_payment and not team.is_paid:
         warnings.append(f"Payment is {team.get_payment_status_display()}, not Paid or Waived.")
-    if transition.check_roster and len(team.roster) < PortalSettings.load().min_team_members:
+    competitors = sum(1 for m in team.roster if not m.is_alternate)
+    if transition.check_roster and competitors < team_rules_mod.team_rules(team).min_members:
         warnings.append("The roster is below the minimum size.")
     return warnings
 

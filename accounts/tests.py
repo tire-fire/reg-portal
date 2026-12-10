@@ -1,5 +1,6 @@
 from django.core.exceptions import SuspiciousOperation
 from django.test import TestCase, override_settings
+from django.urls import reverse
 
 from core.models import Region
 
@@ -119,3 +120,103 @@ class RoleScopeTests(TestCase):
         user = User(email="root@wccomps.org", is_superuser=True)
         self.assertTrue(has_role(user, Role.ADMINISTRATOR))
         self.assertFalse(has_role(user, Role.GRADER))
+
+
+class PortalConfigTests(TestCase):
+    def write(self, text):
+        import tempfile
+        from pathlib import Path
+
+        handle = tempfile.NamedTemporaryFile("w", suffix=".ini", delete=False)
+        handle.write(text)
+        handle.close()
+        self.addCleanup(Path(handle.name).unlink)
+        return handle.name
+
+    def test_reads_sections_by_setting_name(self):
+        from circus.config import Config
+
+        config = Config(self.write("[auth]\nstaff_login = local\n[email]\npassword = p%ss\n"))
+        self.assertEqual(config.get("STAFF_LOGIN"), "local")
+        self.assertEqual(config.get("EMAIL_HOST_PASSWORD"), "p%ss")
+        self.assertIsNone(config.get("OIDC_RP_CLIENT_ID"))
+
+    def test_unknown_key_is_an_error(self):
+        from circus.config import Config
+
+        with self.assertRaisesMessage(RuntimeError, "[auth] staff_logn"):
+            Config(self.write("[auth]\nstaff_logn = local\n"))
+
+    def test_missing_file_is_fine(self):
+        from circus.config import Config
+
+        self.assertFalse(Config("/nonexistent/portal.ini").loaded)
+
+
+class LocalStaffTests(TestCase):
+    PASSWORD = "correct-horse-battery-staple"
+
+    def setUp(self):
+        from django.core.cache import cache
+
+        cache.clear()
+        from core.models import Region
+
+        self.west = Region.objects.get(code="western")
+        mapping = RoleMapping.objects.create(group_name="circus-org-west", role="organizer")
+        mapping.regions.add(self.west)
+        self.user = User.objects.create_user(email="lead@wccomps.org", password=self.PASSWORD)
+        self.user.staff_groups = ["circus-org-west"]
+        self.user.save()
+
+    def login(self):
+        return self.client.post(reverse("accounts:login"), {"username": "lead@wccomps.org", "password": self.PASSWORD})
+
+    @override_settings(LOCAL_STAFF_LOGIN=True)
+    def test_local_staff_gets_roles_from_groups(self):
+        from accounts.roles import Role, has_role
+
+        self.assertTrue(has_role(self.user, Role.ORGANIZER, self.west))
+        self.assertFalse(has_role(self.user, Role.ADMINISTRATOR))
+        response = self.login()
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(self.client.get("/admin/").status_code, 200)
+
+    @override_settings(LOCAL_STAFF_LOGIN=False)
+    def test_sso_only_refuses_local_staff(self):
+        from accounts.roles import Role, has_role
+
+        self.assertFalse(has_role(User.objects.get(pk=self.user.pk), Role.ORGANIZER))
+        self.assertEqual(self.login().status_code, 200)  # form redisplayed with an error
+
+    @override_settings(BREAK_GLASS_LOGIN=False)
+    def test_break_glass_can_be_disabled(self):
+        User.objects.create_superuser(email="root@localhost.test", password=self.PASSWORD)
+        response = self.client.post(reverse("accounts:login"),
+                                    {"username": "root@localhost.test", "password": self.PASSWORD})
+        self.assertEqual(response.status_code, 200)
+
+    @override_settings(LOCAL_STAFF_LOGIN=True)
+    def test_admin_creates_staff_and_emails_link(self):
+        from django.core import mail
+
+        admin = User.objects.create_superuser(email="root@localhost.test", password=self.PASSWORD)
+        self.client.force_login(admin)
+        response = self.client.post(reverse("admin:accounts_user_add"), {
+            "email": "new@wccomps.org", "full_name": "New Lead", "staff_groups": ["circus-org-west"],
+        })
+        self.assertEqual(response.status_code, 302)
+        new = User.objects.get(email="new@wccomps.org")
+        self.assertEqual(new.staff_groups, ["circus-org-west"])
+        self.assertFalse(new.has_usable_password())
+        self.assertIn("/password/reset/", mail.outbox[-1].body)
+
+    def test_addstaff_command(self):
+        from io import StringIO
+
+        from django.core.management import call_command
+
+        out = StringIO()
+        call_command("addstaff", "cmd@wccomps.org", "--group", "circus-org-west", "--no-email", stdout=out, stderr=StringIO())
+        self.assertIn("/password/reset/", out.getvalue())
+        self.assertEqual(User.objects.get(email="cmd@wccomps.org").staff_groups, ["circus-org-west"])

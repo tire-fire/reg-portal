@@ -1,4 +1,6 @@
 from django.contrib import admin
+
+from accounts.roles import ALL_REGIONS, Role, has_role, region_scope
 from unfold.admin import ModelAdmin, TabularInline
 
 from .models import (
@@ -10,6 +12,7 @@ from .models import (
     PortalSettings,
     PresentationRole,
     Region,
+    RegionSchedule,
     Season,
     TeamState,
     TeamTransition,
@@ -77,6 +80,54 @@ class CustomFieldAdmin(ModelAdmin):
         return ["key"] if obj else []
 
 
+@admin.register(RegionSchedule)
+class RegionScheduleAdmin(ModelAdmin):
+    """Deadlines and team rules per region. Region leaders edit their own regions."""
+
+    list_display = ["region", "season", "registration_opens", "registration_closes", "roster_deadline", "rules"]
+    list_filter = ["season", "region"]
+    fieldsets = [
+        (None, {"fields": ["season", "region"]}),
+        ("Deadlines", {"fields": ["registration_opens", "registration_closes", "roster_deadline"]}),
+        ("Team rules", {
+            "description": "Leave blank to use the portal defaults (Portal settings).",
+            "fields": ["min_members", "max_members", "max_alternates", "max_graduates", "one_team_per_school"],
+        }),
+    ]
+
+    @admin.display(description="Team rules")
+    def rules(self, obj):
+        from .rules import rules_for
+
+        return rules_for(obj.season, obj.region, schedule=obj).summary()
+
+    def _scope(self, request):
+        return region_scope(request.user, Role.ORGANIZER)
+
+    def get_queryset(self, request):
+        qs = super().get_queryset(request).select_related("season", "region")
+        scope = self._scope(request)
+        return qs if scope is ALL_REGIONS else qs.filter(region_id__in=scope)
+
+    def formfield_for_foreignkey(self, db_field, request, **kwargs):
+        if db_field.name == "region":
+            scope = self._scope(request)
+            regions = Region.objects.filter(active=True)
+            kwargs["queryset"] = regions if scope is ALL_REGIONS else regions.filter(id__in=scope)
+        if db_field.name == "season" and "initial" not in kwargs:
+            kwargs["initial"] = Season.current()
+        return super().formfield_for_foreignkey(db_field, request, **kwargs)
+
+    def _allowed(self, request, obj):
+        return obj is None or has_role(request.user, Role.ORGANIZER, obj.region)
+
+    def has_change_permission(self, request, obj=None):
+        return super().has_change_permission(request, obj) and self._allowed(request, obj)
+
+    def has_delete_permission(self, request, obj=None):
+        return super().has_delete_permission(request, obj) and self._allowed(request, obj)
+
+
 @admin.register(PaymentPage)
 class PaymentPageAdmin(ModelAdmin):
     list_display = ["season", "region", "amount"]
@@ -85,6 +136,15 @@ class PaymentPageAdmin(ModelAdmin):
 
 @admin.register(PortalSettings)
 class PortalSettingsAdmin(ModelAdmin):
+    fieldsets = [
+        ("Default team rules", {
+            "description": "Every region uses these unless its region schedule says otherwise.",
+            "fields": ["min_team_members", "max_team_members", "max_alternates", "max_graduates", "one_team_per_school"],
+        }),
+        ("Notifications", {"fields": ["staff_notification_email"]}),
+        ("Events page", {"fields": ["events_page_title", "events_intro", "home_events_count"]}),
+    ]
+
     def has_add_permission(self, request):
         return not PortalSettings.objects.exists() and super().has_add_permission(request)
 

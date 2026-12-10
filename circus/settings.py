@@ -2,7 +2,8 @@
 Django settings for the CIRCUS portal.
 
 Everything deployment-specific comes from environment variables (see
-.env.example). Defaults are safe for local development only.
+.env.example) or the INI file portal.ini (see portal.ini.example); environment
+variables win. Defaults are safe for local development only.
 """
 
 import logging
@@ -10,6 +11,8 @@ import os
 from pathlib import Path
 
 import dj_database_url
+
+from . import config as portal_config
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 logger = logging.getLogger(__name__)
@@ -28,17 +31,22 @@ def _load_dotenv(path):
 
 
 _load_dotenv(BASE_DIR / ".env")
+CONFIG = portal_config.load(BASE_DIR)
 
 
 def env(name, default=None):
-    return os.environ.get(name, default)
+    """Environment variable, else portal.ini, else the default."""
+    value = os.environ.get(name)
+    if value is None:
+        value = CONFIG.get(name)
+    return default if value in (None, "") else value
 
 
 def env_bool(name, default=False):
-    value = os.environ.get(name)
+    value = env(name)
     if value is None:
         return default
-    return value.strip().lower() in {"1", "true", "yes", "on"}
+    return str(value).strip().lower() in {"1", "true", "yes", "on"}
 
 
 def env_list(name, default=""):
@@ -76,6 +84,7 @@ INSTALLED_APPS = [
     "accounts",
     "core",
     "teams",
+    "documents",
 ]
 
 MIDDLEWARE = [
@@ -109,8 +118,8 @@ TEMPLATES = [
 WSGI_APPLICATION = "circus.wsgi.application"
 
 DATABASES = {
-    "default": dj_database_url.config(
-        default=f"sqlite:///{BASE_DIR / 'db.sqlite3'}",
+    "default": dj_database_url.parse(
+        env("DATABASE_URL", f"sqlite:///{BASE_DIR / 'db.sqlite3'}"),
         conn_max_age=600,
     )
 }
@@ -207,12 +216,29 @@ if OIDC_RP_CLIENT_ID and OIDC_DISCOVERY_URL and not OIDC_OP_TOKEN_ENDPOINT:
             "end_session_endpoint"
         )
 
-OIDC_ENABLED = bool(
+OIDC_CONFIGURED = bool(
     OIDC_RP_CLIENT_ID
     and OIDC_OP_AUTHORIZATION_ENDPOINT
     and OIDC_OP_TOKEN_ENDPOINT
     and OIDC_OP_USER_ENDPOINT
 )
+
+# How staff sign in:
+#   sso   - single sign-on only (roles from IdP groups)
+#   local - email + password accounts managed in the portal (roles from the
+#           groups an administrator gives them); SSO is off even if configured
+#   both  - either
+# Default: sso when SSO is configured, otherwise local.
+STAFF_LOGIN = (env("STAFF_LOGIN") or ("sso" if OIDC_CONFIGURED else "local")).strip().lower()
+if STAFF_LOGIN not in {"sso", "local", "both"}:
+    raise RuntimeError(f"STAFF_LOGIN / [auth] staff_login must be sso, local or both, not {STAFF_LOGIN!r}.")
+if STAFF_LOGIN in {"sso", "both"} and not OIDC_CONFIGURED:
+    logger.warning("Staff login is %r but SSO isn't configured; staff SSO is unavailable.", STAFF_LOGIN)
+OIDC_ENABLED = OIDC_CONFIGURED and STAFF_LOGIN in {"sso", "both"}
+LOCAL_STAFF_LOGIN = STAFF_LOGIN in {"local", "both"}
+# The break-glass superuser (createsuperuser) can always use a password unless
+# this is turned off. Turn it off once SSO is proven, if policy requires.
+BREAK_GLASS_LOGIN = env_bool("BREAK_GLASS_LOGIN", True)
 if OIDC_ENABLED:
     # mozilla-django-oidc's backend refuses to load without its settings, so it
     # is only registered once SSO is configured.
@@ -238,6 +264,7 @@ def _static(path):
 
 # Sidebar links only administrators see. Team pages are open to every portal role.
 ADMIN_ONLY = "circus.admin_site.is_administrator"
+ORGANIZERS = "circus.admin_site.is_organizer"
 
 UNFOLD = {
     "SITE_TITLE": "CIRCUS admin",
@@ -275,6 +302,8 @@ UNFOLD = {
                 "title": "Teams",
                 "items": [
                     {"title": "Teams", "icon": "groups", "link": _admin_link("teams_team")},
+                    {"title": "Documents", "icon": "description", "link": _admin_link("documents_document")},
+                    {"title": "Region schedules", "icon": "event_upcoming", "link": _admin_link("core_regionschedule"), "permission": ORGANIZERS},
                     {"title": "Audit log", "icon": "history", "link": _admin_link("core_auditevent"), "permission": ADMIN_ONLY},
                 ],
             },
@@ -292,6 +321,7 @@ UNFOLD = {
                     {"title": "Regions", "icon": "map", "link": _admin_link("core_region"), "permission": ADMIN_ONLY},
                     {"title": "Team states", "icon": "flag", "link": _admin_link("core_teamstate"), "permission": ADMIN_ONLY},
                     {"title": "Status changes", "icon": "alt_route", "link": _admin_link("core_teamtransition"), "permission": ADMIN_ONLY},
+                    {"title": "Document types", "icon": "upload_file", "link": _admin_link("documents_documenttype"), "permission": ADMIN_ONLY},
                     {"title": "Registration questions", "icon": "dynamic_form", "link": _admin_link("core_customfield"), "permission": ADMIN_ONLY},
                     {"title": "Presentation roles", "icon": "badge", "link": _admin_link("core_presentationrole"), "permission": ADMIN_ONLY},
                     {"title": "Payment pages", "icon": "payments", "link": _admin_link("core_paymentpage"), "permission": ADMIN_ONLY},
@@ -323,6 +353,13 @@ USE_TZ = True
 STATIC_URL = "static/"
 STATICFILES_DIRS = [BASE_DIR / "static"]
 STATIC_ROOT = BASE_DIR / "staticfiles"
+
+
+# Uploaded documents (resumes, media releases). Kept outside the web root and
+# only ever served through the portal's permission-checked download view, so
+# never point a web server alias at this directory.
+PRIVATE_MEDIA_ROOT = Path(env("PRIVATE_MEDIA_ROOT", BASE_DIR / "private_media"))
+DOCUMENT_LINK_MAX_AGE = int(env("DOCUMENT_LINK_MAX_AGE", 30 * 24 * 60 * 60))  # upload links: 30 days
 
 
 # System email (verification, invitations, notifications). Correspondence

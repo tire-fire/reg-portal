@@ -6,8 +6,9 @@
   {% if oidc_enabled %}
     <p>Administrators, organizers, graders and viewers sign in with the organization's single sign-on.</p>
     <a href="{% url 'oidc_authentication_init' %}?next={{ next|urlencode }}" role="button">Sign in with SSO</a>
-  {% else %}
-    <a href="{% url 'accounts:login' %}?next={{ next|urlencode }}" role="button">Login with Password</a>
+  {% endif %}
+  {% if local_staff %}
+    <a href="{% url 'accounts:login' %}?next={{ next|urlencode }}" role="button"{% if oidc_enabled %} class="secondary"{% endif %}>Login with Password</a>
   {% endif %}
 </article>
 {% endblock %}

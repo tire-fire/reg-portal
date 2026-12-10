@@ -1,0 +1,41 @@
+{# One row per document owed. Needs: slots, can_upload, and either token (upload link) or team. #}
+<div class="overflow-auto">
+<table>
+  <thead><tr><th>Document</th>{% if not token %}<th>For</th>{% endif %}<th>Status</th><th></th></tr></thead>
+  <tbody>
+  {% for slot in slots %}
+    <tr>
+      <td>
+        <strong>{{ slot.doc_type.name }}</strong>{% if slot.doc_type.required %} <small>(required)</small>{% endif %}
+        {% if slot.doc_type.instructions %}<br><small>{{ slot.doc_type.instructions|linebreaksbr }}</small>{% endif %}
+        {% if slot.doc_type.template %}<br><small><a href="{% url 'documents:template' slot.doc_type.pk %}">Download the blank form</a></small>{% endif %}
+      </td>
+      {% if not token %}<td>{% if slot.member %}{{ slot.member.full_name }}{% if slot.member.is_alternate %} <small>(alternate)</small>{% endif %}{% else %}Team{% endif %}</td>{% endif %}
+      <td>
+        {% with d=slot.document %}
+        {% if not d %}Not uploaded
+        {% else %}
+          {% if d.status == "accepted" %}✓ Accepted{% elif d.status == "rejected" %}✗ Needs a new upload{% else %}Uploaded{% endif %}
+          <br><small>{% if token %}<a href="{% url 'documents:link_download' token d.pk %}">{{ d.original_name }}</a>{% else %}<a href="{% url 'documents:download' d.pk %}">{{ d.original_name }}</a>{% endif %} · {{ d.uploaded_at|date:"M j, Y" }}</small>
+          {% if d.status == "rejected" and d.review_note %}<br><small>{{ d.review_note }}</small>{% endif %}
+        {% endif %}
+        {% endwith %}
+      </td>
+      <td>
+        {% if can_upload %}
+        <form method="post" enctype="multipart/form-data">{% csrf_token %}
+          <input type="hidden" name="doc_type" value="{{ slot.doc_type.pk }}">
+          {% if slot.member and not token %}<input type="hidden" name="member" value="{{ slot.member.pk }}">{% endif %}
+          <input type="file" name="file" accept="application/pdf,.pdf" required aria-label="PDF for {{ slot.label }}">
+          <input type="submit" class="secondary" value="{% if slot.document %}Replace{% else %}Upload{% endif %}">
+        </form>
+        {% endif %}
+      </td>
+    </tr>
+  {% empty %}
+    <tr><td colspan="4">No documents are needed right now.</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+<p><small>PDF files only.</small></p>
