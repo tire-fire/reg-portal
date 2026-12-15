@@ -19,6 +19,12 @@ class PrivateStorage(LazyObject):
 private_storage = PrivateStorage()
 
 
+def get_private_storage():
+    """Passed to FileFields as a callable, so migrations record this function
+    rather than the storage's absolute path (which differs per machine)."""
+    return private_storage
+
+
 def document_path(instance, filename):
     team = instance.team
     return f"documents/{team.season.code}/{team.team_id}/{uuid.uuid4().hex}.pdf"
@@ -44,7 +50,7 @@ class DocumentType(models.Model):
         default=False, help_text="Missing or rejected documents show on the team's checklist."
     )
     template = models.FileField(
-        storage=private_storage,
+        storage=get_private_storage,
         upload_to=template_path,
         blank=True,
         help_text="Optional blank form to download, fill in or sign, and upload (PDF).",
@@ -92,7 +98,7 @@ class Document(models.Model):
         "teams.TeamMember", on_delete=models.CASCADE, null=True, blank=True, related_name="documents",
         verbose_name="person",
     )
-    file = models.FileField(storage=private_storage, upload_to=document_path)
+    file = models.FileField(storage=get_private_storage, upload_to=document_path)
     original_name = models.CharField(max_length=255)
     size = models.PositiveIntegerField()
     sha256 = models.CharField(max_length=64)
