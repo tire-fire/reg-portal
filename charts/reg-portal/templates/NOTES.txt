@@ -1,0 +1,17 @@
+The portal is starting{{ if .Values.migrations.enabled }}; migrations run first in an init container{{ end }}.
+
+{{- if .Values.ingress.enabled }}
+Open: https://{{ .Values.ingress.host }}
+{{- else }}
+Try it locally:
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "reg-portal.fullname" . }} 8000:{{ .Values.service.port }}
+{{- end }}
+
+Create the first staff account (emails a set-password link):
+  kubectl -n {{ .Release.Namespace }} exec deploy/{{ include "reg-portal.fullname" . }} -- \
+    python manage.py addstaff you@example.org --name "Your Name" --group circus-admins
+
+{{- if not .Values.postgres.url }}
+
+Using SQLite on the data volume. Set postgres.url for production.
+{{- end }}

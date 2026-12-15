@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "reg-portal.fullname" . }}
+  labels:
+    {{- include "reg-portal.labels" . | nindent 4 }}
+data:
+  {{- range $key, $value := .Values.config }}
+  {{- if ne (toString $value) "" }}
+  {{ $key }}: {{ $value | toString | quote }}
+  {{- end }}
+  {{- end }}
+  GUNICORN_WORKERS: {{ .Values.gunicorn.workers | toString | quote }}
+  GUNICORN_TIMEOUT: {{ .Values.gunicorn.timeout | toString | quote }}
+  PRIVATE_MEDIA_ROOT: /data/private_media

@@ -26,6 +26,7 @@ KEYS = {
     "SITE_LOGO": ("site", "logo"),
     "TIME_ZONE": ("site", "time_zone"),
     "LOG_LEVEL": ("site", "log_level"),
+    "BEHIND_PROXY": ("site", "behind_proxy"),
     "DATABASE_URL": ("database", "url"),
     # [auth]
     "STAFF_LOGIN": ("auth", "staff_login"),

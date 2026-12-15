@@ -13,6 +13,8 @@
 ; logo = img/logo-512.png
 ; time_zone = America/Los_Angeles
 ; log_level = INFO
+; Set when a proxy or ingress terminates TLS and sends X-Forwarded-Proto.
+; behind_proxy = false
 
 [database]
 ; url = postgres://circus:password@localhost:5432/circus

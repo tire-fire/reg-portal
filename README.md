@@ -252,6 +252,32 @@ visible to Viewers.
 
 - Set `DJANGO_SECRET_KEY`, `DJANGO_ALLOWED_HOSTS`, `DJANGO_CSRF_TRUSTED_ORIGINS`, `SITE_URL`,
   `DATABASE_URL` (Postgres), and the `EMAIL_*` settings. See `.env.example`.
-- Run `manage.py collectstatic` and serve with gunicorn behind a TLS proxy.
+- Run `manage.py collectstatic` and serve with gunicorn behind a TLS proxy. Whitenoise serves the
+  static files. Set `BEHIND_PROXY=true` when the proxy sends `X-Forwarded-Proto`.
+- `/healthz` returns 200 when the app and its database answer. Any Host header is accepted, so
+  load balancers and Kubernetes probes can use it.
+
+### Container image and Helm chart
+
+GitHub Actions (`.github/workflows/build.yml`) runs on every push:
+
+- runs the tests
+- lints the chart
+- builds the image for amd64 and arm64
+- pushes the image to `ghcr.io/wccomps/reg-portal`, tagged with the branch name and short
+  commit hash (plus the version on `v*` tags). Pushes to the branch named in `LATEST_BRANCH`
+  (currently `phase2`) also tag `:latest`.
+
+Pull requests build the image without pushing it. A `v*` tag also publishes the chart to
+`oci://ghcr.io/wccomps/charts/reg-portal`.
+
+```bash
+docker build -t reg-portal .
+docker run --rm -p 8000:8000 -e DJANGO_SECRET_KEY=change-me -e DJANGO_ALLOWED_HOSTS=localhost \
+  -e RUN_MIGRATIONS=true -v portal-data:/data reg-portal
+```
+
+The image keeps uploads and the default SQLite database in `/data`. To run a management
+command, pass it as `manage.py …`. For Kubernetes, see [charts/reg-portal](charts/reg-portal/README.md).
 - Login throttling uses Django's cache. Configure a shared cache (Redis or database) when running more
   than one process.

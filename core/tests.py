@@ -190,3 +190,10 @@ class RegionRegistrationLinkTests(TestCase):
         self.assertEqual(page.context["form"].initial, {})
         page = self.client.get(reverse("teams:register_region", args=["00000000-0000-0000-0000-000000000000"]))
         self.assertEqual(page.context["form"].initial, {})
+
+
+class HealthCheckTests(TestCase):
+    def test_healthz_answers_any_host(self):
+        response = self.client.get("/healthz", HTTP_HOST="10.1.2.3:8000")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"status": "ok"})

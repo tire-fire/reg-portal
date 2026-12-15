@@ -1,0 +1,123 @@
+name: Build
+
+# Tests, lints the Helm chart, and builds the container image.
+# Pushes the image to ghcr.io/<owner>/<repo> on pushes (not pull requests).
+# A v* tag also publishes the Helm chart to oci://ghcr.io/<owner>/charts.
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+  # Pushes to this branch also publish the image as :latest.
+  LATEST_BRANCH: phase2
+  CHART_DIR: charts/reg-portal
+
+# This repository uses SHA-256 object IDs. `git clone` detects that from the
+# remote, so each job clones directly rather than using actions/checkout.
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - &checkout
+        name: Check out
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+          git -c http.extraheader="AUTHORIZATION: basic $auth" clone --no-checkout --filter=blob:none \
+            "https://github.com/${GITHUB_REPOSITORY}.git" .
+          git -c http.extraheader="AUTHORIZATION: basic $auth" fetch --depth 1 origin "$GITHUB_SHA"
+          git checkout --detach "$GITHUB_SHA"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Django checks and tests
+        env:
+          DJANGO_SECRET_KEY: ci-only
+        run: |
+          python manage.py check
+          python manage.py makemigrations --check --dry-run
+          python manage.py test
+
+  chart:
+    runs-on: ubuntu-latest
+    steps:
+      - *checkout
+      - uses: azure/setup-helm@v4
+      - run: |
+          helm lint "$CHART_DIR"
+          helm template test "$CHART_DIR" > /dev/null
+          helm template test "$CHART_DIR" --set ingress.enabled=true --set ingress.host=portal.example.org \
+            --set postgres.url=postgres://u:p@db/portal > /dev/null
+
+  image:
+    needs: [test, chart]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - *checkout
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        if: github.event_name != 'pull_request'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=ref,event=branch
+            type=ref,event=pr
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,format=short
+            type=raw,value=latest,enable=${{ github.ref == format('refs/heads/{0}', env.LATEST_BRANCH) }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: VERSION=${{ steps.meta.outputs.version }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  publish-chart:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [image]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - *checkout
+      - uses: azure/setup-helm@v4
+      - name: Package and push the chart
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          echo "$TOKEN" | helm registry login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          helm package "$CHART_DIR" --version "$version" --app-version "$version"
+          helm push "reg-portal-$version.tgz" "oci://ghcr.io/$owner/charts"

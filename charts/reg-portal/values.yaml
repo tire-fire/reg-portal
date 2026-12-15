@@ -1,0 +1,108 @@
+# Default values for reg-portal.
+
+image:
+  repository: ghcr.io/wccomps/reg-portal
+  # Defaults to the chart's appVersion. Branch builds are tagged by branch name (e.g. phase2).
+  tag: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+# One replica by default: uploaded documents (and SQLite, if used) live on a
+# ReadWriteOnce volume, and login throttling uses a per-process cache.
+replicaCount: 1
+
+# Public settings, passed to the app as environment variables. Any setting
+# from .env.example / portal.ini.example can go here by its variable name.
+config:
+  SITE_URL: "https://portal.example.org"
+  DJANGO_ALLOWED_HOSTS: "portal.example.org"
+  DJANGO_CSRF_TRUSTED_ORIGINS: "https://portal.example.org"
+  SITE_NAME: "CCDC Portal"
+  TIME_ZONE: "America/Los_Angeles"
+  LOG_LEVEL: "INFO"
+  # sso, local or both (default: sso if OIDC is configured, else local).
+  STAFF_LOGIN: ""
+  BEHIND_PROXY: "true"
+  # OIDC_DISCOVERY_URL: https://auth.example.org/application/o/portal/.well-known/openid-configuration
+  # OIDC_RP_CLIENT_ID: portal
+  # EMAIL_HOST: smtp.example.org
+  # EMAIL_PORT: "587"
+  # DEFAULT_FROM_EMAIL: "CCDC Portal <no-reply@example.org>"
+
+# Secret settings. Either list them here (the chart creates a Secret) or name
+# an existing Secret whose keys are the variable names, e.g. DJANGO_SECRET_KEY,
+# DATABASE_URL, EMAIL_HOST_PASSWORD, OIDC_RP_CLIENT_SECRET.
+secrets:
+  existingSecret: ""
+  # Generated on install (and kept on upgrade) if left empty.
+  DJANGO_SECRET_KEY: ""
+  values: {}
+    # EMAIL_HOST_PASSWORD: ""
+    # OIDC_RP_CLIENT_SECRET: ""
+
+# Postgres connection. Empty: SQLite on the data volume (fine for one replica).
+postgres:
+  url: ""
+
+# Run database migrations in an init container before the app starts.
+migrations:
+  enabled: true
+
+# Volume for uploaded documents (resumes, media releases) and SQLite.
+persistence:
+  enabled: true
+  existingClaim: ""
+  storageClass: ""
+  accessModes: [ReadWriteOnce]
+  size: 5Gi
+
+gunicorn:
+  workers: 3
+  timeout: 60
+
+service:
+  type: ClusterIP
+  port: 80
+
+ingress:
+  enabled: false
+  className: ""
+  host: portal.example.org
+  annotations: {}
+    # cert-manager.io/cluster-issuer: letsencrypt
+  tls:
+    enabled: true
+    secretName: ""  # defaults to <release>-tls
+  # Uploads are capped at the app level; give the proxy some headroom.
+  # For ingress-nginx: nginx.ingress.kubernetes.io/proxy-body-size: 25m
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 256Mi
+  limits:
+    memory: 512Mi
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: [ALL]
+
+podAnnotations: {}
+podLabels: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+extraEnv: []
