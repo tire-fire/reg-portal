@@ -1,7 +1,8 @@
 name: Build
 
 # Every push: tests, lints the Helm chart, builds the image and pushes it to
-# ghcr.io/<owner>/<repo> tagged with the branch name and short commit hash.
+# ghcr.io/<owner>/<repo> tagged only with the short commit hash (sha-abc1234),
+# which never changes. Branch names aren't used as tags: they would move.
 # Pull requests build without pushing.
 #
 # Releases: a vX.Y.Z tag pushes the image as X.Y.Z, X.Y and latest, then
@@ -90,12 +91,14 @@ jobs:
         with:
           images: ${{ env.IMAGE }}
           tags: |
-            type=ref,event=branch
             type=ref,event=pr
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=sha,format=short
-          # latest=auto: :latest follows the newest vX.Y.Z release tag.
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
+          # latest only from the explicit rule above (release tags), never from branches.
+          flavor: |
+            latest=false
       - uses: docker/build-push-action@v6
         with:
           context: .

@@ -33,7 +33,7 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 
 {{- define "reg-portal.pullPolicy" -}}
 {{- $tag := .Values.image.tag | default .Chart.AppVersion }}
-{{- .Values.image.pullPolicy | default (regexMatch "^v?[0-9]+\\.[0-9]+\\.[0-9]+" $tag | ternary "IfNotPresent" "Always") }}
+{{- .Values.image.pullPolicy | default (eq $tag "latest" | ternary "Always" "IfNotPresent") }}
 {{- end }}
 
 {{- define "reg-portal.secretName" -}}

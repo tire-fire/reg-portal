@@ -29,8 +29,8 @@ helm install portal oci://ghcr.io/wccomps/charts/reg-portal --version 0.1.0 -n p
 - **One replica:** the default is one, because the volume is ReadWriteOnce and login throttling
   uses a per-process cache.
 - **Images:** they're published to `ghcr.io/wccomps/reg-portal`. Releases are tagged with
-  their version and `latest`; branch builds with the branch name (e.g. `phase2`) and the
-  short commit hash. To run a branch build from this directory, use
-  `helm install portal charts/reg-portal --set image.tag=phase2 …`.
-- **Pull policy:** version tags pull only when missing. Moving tags (`latest`, branch names)
-  pull on every pod start. To override, set `image.pullPolicy`.
+  their version and `latest`. Every other push is tagged only with its short commit hash
+  (e.g. `sha-6168900`), which never changes. To run an unreleased build from this directory,
+  use `helm install portal charts/reg-portal --set image.tag=sha-6168900 …`.
+- **Pull policy:** `latest` is pulled on every pod start. Version and `sha-` tags are pulled
+  only when missing, because they never change. To override, set `image.pullPolicy`.

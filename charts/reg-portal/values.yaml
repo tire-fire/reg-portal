@@ -3,9 +3,9 @@
 image:
   repository: ghcr.io/wccomps/reg-portal
   # Defaults to the chart's appVersion, which a release sets to its own image
-  # version. To run a branch build instead, set e.g. tag: phase2.
+  # version. To run an unreleased build instead, set its commit tag, e.g. tag: sha-6168900.
   tag: ""
-  # Empty: Always for moving tags (latest or a branch name), else IfNotPresent.
+  # Empty: Always for latest, else IfNotPresent (version and sha- tags never change).
   pullPolicy: ""
 
 imagePullSecrets: []

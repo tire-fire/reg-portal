@@ -282,8 +282,8 @@ GitHub Actions (`.github/workflows/build.yml`) runs on every push:
 - runs the tests
 - lints the chart
 - builds the image for amd64 and arm64
-- pushes the image to `ghcr.io/wccomps/reg-portal`, tagged with the branch name (e.g.
-  `:phase2`) and the short commit hash
+- pushes the image to `ghcr.io/wccomps/reg-portal`, tagged only with the short commit hash
+  (e.g. `:sha-6168900`). Branch names aren't used as tags, because they would move.
 
 Pull requests build the image without pushing it.
 
