@@ -4,9 +4,10 @@ Deploys the registration portal: one Deployment (gunicorn, static files built
 into the image), a Service, an optional Ingress, and a volume for uploaded
 documents.
 
+Install a release (chart `X.Y.Z` runs image `X.Y.Z`):
+
 ```bash
-helm install portal charts/reg-portal -n portal --create-namespace \
-  --set image.tag=phase2 \
+helm install portal oci://ghcr.io/wccomps/charts/reg-portal --version 0.1.0 -n portal --create-namespace \
   --set ingress.enabled=true --set ingress.host=ccdc.wccomps.org \
   --set config.SITE_URL=https://ccdc.wccomps.org \
   --set config.DJANGO_ALLOWED_HOSTS=ccdc.wccomps.org \
@@ -27,5 +28,9 @@ helm install portal charts/reg-portal -n portal --create-namespace \
   release is uninstalled.
 - **One replica:** the default is one, because the volume is ReadWriteOnce and login throttling
   uses a per-process cache.
-- **Images:** they're published to `ghcr.io/wccomps/reg-portal`, tagged with the branch name
-  (e.g. `phase2`), the short commit hash, and the version on `v*` tags.
+- **Images:** they're published to `ghcr.io/wccomps/reg-portal`. Releases are tagged with
+  their version and `latest`; branch builds with the branch name (e.g. `phase2`) and the
+  short commit hash. To run a branch build from this directory, use
+  `helm install portal charts/reg-portal --set image.tag=phase2 …`.
+- **Pull policy:** version tags pull only when missing. Moving tags (`latest`, branch names)
+  pull on every pod start. To override, set `image.pullPolicy`.

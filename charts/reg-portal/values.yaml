@@ -2,9 +2,11 @@
 
 image:
   repository: ghcr.io/wccomps/reg-portal
-  # Defaults to the chart's appVersion. Branch builds are tagged by branch name (e.g. phase2).
+  # Defaults to the chart's appVersion, which a release sets to its own image
+  # version. To run a branch build instead, set e.g. tag: phase2.
   tag: ""
-  pullPolicy: IfNotPresent
+  # Empty: Always for moving tags (latest or a branch name), else IfNotPresent.
+  pullPolicy: ""
 
 imagePullSecrets: []
 nameOverride: ""

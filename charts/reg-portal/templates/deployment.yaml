@@ -36,7 +36,7 @@ spec:
       initContainers:
         - name: migrate
           image: {{ include "reg-portal.image" . }}
-          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          imagePullPolicy: {{ include "reg-portal.pullPolicy" . }}
           args: ["migrate"]
           {{- include "reg-portal.env" . | nindent 10 }}
           securityContext:
@@ -50,7 +50,7 @@ spec:
       containers:
         - name: portal
           image: {{ include "reg-portal.image" . }}
-          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          imagePullPolicy: {{ include "reg-portal.pullPolicy" . }}
           args: ["gunicorn"]
           {{- include "reg-portal.env" . | nindent 10 }}
           ports:

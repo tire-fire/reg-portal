@@ -264,12 +264,20 @@ GitHub Actions (`.github/workflows/build.yml`) runs on every push:
 - runs the tests
 - lints the chart
 - builds the image for amd64 and arm64
-- pushes the image to `ghcr.io/wccomps/reg-portal`, tagged with the branch name and short
-  commit hash (plus the version on `v*` tags). Pushes to the branch named in `LATEST_BRANCH`
-  (currently `phase2`) also tag `:latest`.
+- pushes the image to `ghcr.io/wccomps/reg-portal`, tagged with the branch name (e.g.
+  `:phase2`) and the short commit hash
 
-Pull requests build the image without pushing it. A `v*` tag also publishes the chart to
-`oci://ghcr.io/wccomps/charts/reg-portal`.
+Pull requests build the image without pushing it.
+
+**Releases.** Push a tag like `v0.1.0`:
+
+```bash
+git tag v0.1.0 && git push origin v0.1.0
+```
+
+The workflow tags the image `:0.1.0`, `:0.1` and `:latest`, then publishes chart `0.1.0` to
+`oci://ghcr.io/wccomps/charts/reg-portal`. That chart installs exactly image `0.1.0`. The chart is
+only published once its image has been pushed, so each chart version has a matching image.
 
 ```bash
 docker build -t reg-portal .

@@ -1,8 +1,13 @@
 name: Build
 
-# Tests, lints the Helm chart, and builds the container image.
-# Pushes the image to ghcr.io/<owner>/<repo> on pushes (not pull requests).
-# A v* tag also publishes the Helm chart to oci://ghcr.io/<owner>/charts.
+# Every push: tests, lints the Helm chart, builds the image and pushes it to
+# ghcr.io/<owner>/<repo> tagged with the branch name and short commit hash.
+# Pull requests build without pushing.
+#
+# Releases: a vX.Y.Z tag pushes the image as X.Y.Z, X.Y and latest, then
+# publishes chart X.Y.Z (appVersion X.Y.Z, so it installs that image) to
+# oci://ghcr.io/<owner>/charts/reg-portal. The chart is only published after
+# its image is built and pushed.
 
 on:
   push:
@@ -20,8 +25,6 @@ concurrency:
 
 env:
   IMAGE: ghcr.io/${{ github.repository }}
-  # Pushes to this branch also publish the image as :latest.
-  LATEST_BRANCH: phase2
   CHART_DIR: charts/reg-portal
 
 # This repository uses SHA-256 object IDs. `git clone` detects that from the
@@ -41,7 +44,7 @@ jobs:
           git fetch --depth 1 origin "$GITHUB_SHA"
           git checkout --detach "$GITHUB_SHA"
           git config --global --unset-all http.https://github.com/.extraheader
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.14"
           cache: pip
@@ -58,8 +61,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - *checkout
-      - uses: azure/setup-helm@v4
+      # Helm is preinstalled on GitHub's Ubuntu runners.
       - run: |
+          helm version --short
           helm lint "$CHART_DIR"
           helm template test "$CHART_DIR" > /dev/null
           helm template test "$CHART_DIR" --set ingress.enabled=true --set ingress.host=portal.example.org \
@@ -91,7 +95,7 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=sha,format=short
-            type=raw,value=latest,enable=${{ github.ref == format('refs/heads/{0}', env.LATEST_BRANCH) }}
+          # latest=auto: :latest follows the newest vX.Y.Z release tag.
       - uses: docker/build-push-action@v6
         with:
           context: .
@@ -104,7 +108,7 @@ jobs:
           cache-to: type=gha,mode=max
 
   publish-chart:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
     needs: [image]
     runs-on: ubuntu-latest
     permissions:
@@ -112,13 +116,19 @@ jobs:
       packages: write
     steps:
       - *checkout
-      - uses: azure/setup-helm@v4
       - name: Package and push the chart
         env:
           TOKEN: ${{ github.token }}
         run: |
           version="${GITHUB_REF_NAME#v}"
           owner="${GITHUB_REPOSITORY_OWNER,,}"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Release tags must look like v1.2.3 (got $GITHUB_REF_NAME)"; exit 1
+          fi
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          # The chart pins this image, so make sure it was pushed.
+          docker buildx imagetools inspect "$IMAGE:$version" > /dev/null
           echo "$TOKEN" | helm registry login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           helm package "$CHART_DIR" --version "$version" --app-version "$version"
           helm push "reg-portal-$version.tgz" "oci://ghcr.io/$owner/charts"
+          echo "Published chart $version for image $IMAGE:$version" >> "$GITHUB_STEP_SUMMARY"
