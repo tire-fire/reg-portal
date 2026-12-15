@@ -409,6 +409,8 @@ class CustomField(models.Model):
     def clean(self):
         if self.field_type in self.CHOICE_TYPES and not self.choice_list:
             raise ValidationError({"choices": "List at least one option, one per line."})
+        if self.field_type not in self.CHOICE_TYPES:
+            self.choices = ""  # e.g. left over from switching Pick any to Short text
         if self.applies_to == self.AppliesTo.TEAM and self.ask_coach:
             raise ValidationError({"ask_coach": "Only applies to person questions."})
 

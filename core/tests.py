@@ -304,3 +304,22 @@ class CsvToolTests(TestCase):
         for model in ("region", "regionschedule", "event"):
             response = self.client.get(reverse(f"admin:core_{model}_csv_import") + "?template=1")
             self.assertEqual(response["Content-Type"], "text/csv")
+
+
+class QuestionChoicesTests(TestCase):
+    def test_choices_only_kept_for_choice_types(self):
+        from core.models import CustomField
+
+        q = CustomField(label="Shirt", key="shirt", field_type="multi", choices="S\nM")
+        q.full_clean()
+        self.assertEqual(q.choices, "S\nM")
+        q.field_type = "text"
+        q.full_clean()
+        self.assertEqual(q.choices, "")
+
+    def test_admin_form_loads_the_toggle(self):
+        from accounts.models import User
+
+        self.client.force_login(User.objects.create_superuser(email="root@example.org", password="x" * 20))
+        page = self.client.get(reverse("admin:core_customfield_add")).content.decode()
+        self.assertIn("admin/js/question_choices", page)

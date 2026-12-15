@@ -126,6 +126,9 @@ class CustomFieldAdmin(ModelAdmin):
         ("Visibility", {"fields": ["sensitive", "active", "order"]}),
     ]
 
+    class Media:
+        js = ["admin/js/question_choices.js"]  # Choices only for Pick one / Pick any
+
     def get_readonly_fields(self, request, obj=None):
         # Answers are stored under the key, so it's fixed once created.
         return ["key"] if obj else []
