@@ -1,9 +1,11 @@
-from django.utils.html import format_html
 from django.contrib import admin
+from django.utils.html import format_html
 
 from accounts.roles import ALL_REGIONS, Role, has_role, region_scope
 from unfold.admin import ModelAdmin, TabularInline
 
+from .csv_specs import EventCsv, RegionCsv, RegionScheduleCsv
+from .csv_tools import CsvAdminMixin
 from .models import (
     AuditEvent,
     CustomField,
@@ -44,7 +46,8 @@ def registration_link(region, *, full=False):
 
 
 @admin.register(Region)
-class RegionAdmin(ModelAdmin):
+class RegionAdmin(CsvAdminMixin, ModelAdmin):
+    csv_spec = RegionCsv
     list_display = ["name", "states", "active", "selectable_at_registration", "order", "link", "edit"]
     list_display_links = ["name"]
     list_editable = ["active", "selectable_at_registration", "order"]
@@ -129,9 +132,10 @@ class CustomFieldAdmin(ModelAdmin):
 
 
 @admin.register(RegionSchedule)
-class RegionScheduleAdmin(ModelAdmin):
+class RegionScheduleAdmin(CsvAdminMixin, ModelAdmin):
     """Deadlines and team rules per region. Region leaders edit their own regions."""
 
+    csv_spec = RegionScheduleCsv
     list_display = ["region", "season", "registration_opens", "registration_closes", "roster_deadline", "rules", "competitions", "link"]
     list_filter = ["season", "region"]
     fieldsets = [
@@ -239,7 +243,8 @@ class EventCategoryAdmin(ModelAdmin):
 
 
 @admin.register(Event)
-class EventAdmin(ModelAdmin):
+class EventAdmin(CsvAdminMixin, ModelAdmin):
+    csv_spec = EventCsv
     list_display = ["title", "category", "starts_at", "ends_at", "region_list", "is_published", "is_featured"]
     list_filter = ["is_published", "is_featured", "category", "regions"]
     list_editable = ["is_published", "is_featured"]

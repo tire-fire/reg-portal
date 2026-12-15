@@ -211,6 +211,24 @@ The captain and coach of a team added this way are emailed links to set up their
 switch that off, use **Resend** on the team page later. Registration question answers aren't part
 of the CSV. Teams fill them in on Team Info.
 
+## CSV import and export: regions, schedules and events
+
+**Regions**, **Region schedules** and **Events** each have **Export CSV** and **Import CSV** in
+the list's **⋯** menu. Each import page lists its columns and has a template to download. An
+export is already in the import format, so you can edit it in a spreadsheet and import it again.
+
+- **Matching:** imports update existing records and add new ones. Regions match on `code`,
+  schedules on `season` + `region`, and events on `id` (leave `id` blank to add an event).
+- **Dates:** written like `2027-01-09 23:59`, in the portal's time zone. A date on its own means
+  the start of that day for opening dates and the end of the day for deadlines and end dates.
+- **Preview:** **Check file** previews every row and saves nothing. **Import** then saves the
+  rows that passed and skips the rest.
+- **Event regions:** an event can belong to several regions, but import sets one region per
+  event (the first listed). Add any others in the admin. Re-importing an export leaves an
+  event's regions alone if they haven't changed.
+- **Who can import:** organizers can import schedules for their own regions only. Regions and
+  events are admin-only.
+
 ## Documents (resumes, media releases)
 
 Administrators set up **Document types** under Season setup. A type is either

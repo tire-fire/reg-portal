@@ -1,0 +1,63 @@
+{% extends "admin/base_site.html" %}
+{% load unfold %}
+
+{% block breadcrumbs %}{% endblock %}
+
+{% block content %}
+<div class="flex flex-col gap-6">
+  <div class="max-w-3xl">
+    {% component "unfold/components/card.html" with title=title %}
+      {% component "unfold/components/text.html" %}
+        {{ spec.key_help }} <a href="?template=1" class="text-primary-600">Download the template</a>, or use <strong>Export CSV</strong> to get the current {{ spec.title }} in this format.
+      {% endcomponent %}
+      <table class="w-full text-sm mt-4">
+        <tbody>
+        {% for name, help in spec.columns %}
+          <tr class="border-b border-base-100 align-top"><td class="py-1 pr-4"><code>{{ name }}</code></td><td class="py-1">{{ help }}</td></tr>
+        {% endfor %}
+        </tbody>
+      </table>
+      <form method="post" enctype="multipart/form-data" class="mt-6" novalidate>{% csrf_token %}
+        {% if form.non_field_errors %}<div class="mb-4">{% include "unfold/helpers/messages/error.html" with errors=form.non_field_errors %}</div>{% endif %}
+        {% with field=form.file %}{% include "unfold/helpers/field.html" %}{% endwith %}
+        <input type="hidden" name="step" value="preview">
+        {% component "unfold/components/button.html" with submit=1 %}Check file{% endcomponent %}
+      </form>
+    {% endcomponent %}
+  </div>
+
+  {% if results %}
+  {% component "unfold/components/card.html" with title=committed|yesno:"Import results,Preview: nothing has been saved yet" %}
+    <table class="w-full text-sm">
+      <thead><tr class="text-left border-b border-base-200">
+        <th class="py-2 pr-4">Row</th><th class="py-2 pr-4">Record</th><th class="py-2 pr-4">Result</th></tr></thead>
+      <tbody>
+      {% for r in results %}
+        <tr class="border-b border-base-100 align-top">
+          <td class="py-2 pr-4">{{ r.line }}</td>
+          <td class="py-2 pr-4">{{ r.label|default:"—" }}</td>
+          <td class="py-2 pr-4">
+            {% if r.errors %}<span class="text-red-600">{% for e in r.errors %}{{ e }}{% if not forloop.last %}<br>{% endif %}{% endfor %}</span>
+            {% else %}
+              <span class="text-green-700">{% if committed %}{{ r.action|capfirst }}d{% else %}Will {{ r.action }}{% endif %}</span>
+              {% for w in r.warnings %}<br><span class="text-amber-600">{{ w }}</span>{% endfor %}
+            {% endif %}
+          </td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% if not committed %}
+      <form method="post" class="mt-6">{% csrf_token %}
+        <input type="hidden" name="csv_text" value="{{ csv_text }}">
+        <input type="hidden" name="step" value="import">
+        {% if ok_count %}
+          {% component "unfold/components/button.html" with submit=1 %}Import {{ ok_count }} row{{ ok_count|pluralize }}{% endcomponent %}
+          {% if ok_count != results|length %}<p class="mt-2 text-sm">Rows with errors are skipped. Fix them in the file and import it again.</p>{% endif %}
+        {% else %}<p class="text-sm">No rows are ready. Fix the file and check it again.</p>{% endif %}
+      </form>
+    {% endif %}
+  {% endcomponent %}
+  {% endif %}
+</div>
+{% endblock %}

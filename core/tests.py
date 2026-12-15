@@ -197,3 +197,110 @@ class HealthCheckTests(TestCase):
         response = self.client.get("/healthz", HTTP_HOST="10.1.2.3:8000")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), {"status": "ok"})
+
+
+class CsvToolTests(TestCase):
+    """Import/export CSV for regions, region schedules and events."""
+
+    def setUp(self):
+        from accounts.models import User
+
+        self.admin = User.objects.create_superuser(email="root@example.org", password="x" * 20)
+        self.client.force_login(self.admin)
+
+    def upload(self, model, text, step="preview", csv_text=None):
+        from django.core.files.uploadedfile import SimpleUploadedFile
+
+        url = reverse(f"admin:core_{model}_csv_import")
+        if csv_text is not None:
+            return self.client.post(url, {"step": step, "csv_text": csv_text})
+        return self.client.post(url, {"step": step, "file": SimpleUploadedFile("x.csv", text.encode())})
+
+    def export(self, model):
+        return self.client.get(reverse(f"admin:core_{model}_csv_export")).content.decode()
+
+    def test_region_round_trip_and_upsert(self):
+        text = self.export("region")
+        self.assertIn("pacific-rim,Pacific Rim,\"WA, OR, ID\"", text)
+        text = text.replace("Pacific Rim,", "Pacific Rim CCDC,", 1) + "test-reg,Test Region,\"HI\",50,yes,no,\n"
+        preview = self.upload("region", text)
+        self.assertFalse(Region.objects.filter(code="test-reg").exists())
+        actions = {r.label: r.action for r in preview.context["results"]}
+        self.assertEqual(actions["Test Region"], "create")
+        self.assertEqual(actions["Pacific Rim CCDC"], "update")
+        self.upload("region", "", step="import", csv_text=preview.context["csv_text"])
+        self.assertEqual(Region.objects.get(code="pacific-rim").name, "Pacific Rim CCDC")
+        self.assertFalse(Region.objects.get(code="test-reg").selectable_at_registration)
+
+    def test_region_errors(self):
+        results = self.upload("region", "code,name,states\nx,,\ny,Y,ZZ\n").context["results"]
+        self.assertEqual(results[0].errors, ["name is required."])
+        self.assertIn("ZZ", results[1].errors[0])
+
+    def test_schedule_import_sets_deadlines(self):
+        from core.models import RegionSchedule, Season
+
+        season = Season.current()
+        text = (
+            "season,region,registration_opens,registration_closes,roster_deadline,max_competitors,one_team_per_school\n"
+            f"{season.code},Pacific Rim,2026-12-15,2027-03-19,,10,no\n"
+            f"{season.code},nowhere,,,,,\n"
+        )
+        preview = self.upload("regionschedule", text)
+        self.assertEqual([r.ok for r in preview.context["results"]], [True, False])
+        self.upload("regionschedule", "", step="import", csv_text=preview.context["csv_text"])
+        s = RegionSchedule.objects.get(season=season, region__code="pacific-rim")
+        self.assertEqual(timezone.localtime(s.registration_closes).strftime("%Y-%m-%d %H:%M"), "2027-03-19 23:59")
+        self.assertEqual(timezone.localtime(s.registration_opens).strftime("%H:%M"), "00:00")
+        self.assertEqual((s.max_members, s.one_team_per_school, s.roster_deadline), (10, False, None))
+        self.assertIn("pacific-rim", self.export("regionschedule"))
+
+    def test_organizer_only_edits_own_region_schedule(self):
+        from accounts.models import RoleMapping, User
+        from core.models import Season
+
+        mapping = RoleMapping.objects.create(group_name="org-west", role="organizer")
+        mapping.regions.add(Region.objects.get(code="western"))
+        user = User.objects.create_user(email="w@example.org", password=None)
+        user.auth_source, user.oidc_sub, user.oidc_groups = User.Source.OIDC, "w", ["org-west"]
+        user.save()
+        self.client.force_login(user)
+        code = Season.current().code
+        results = self.upload("regionschedule", f"season,region,max_competitors\n{code},western,9\n{code},southwest,9\n").context["results"]
+        self.assertTrue(results[0].ok)
+        self.assertEqual(results[1].errors, ["You can't edit Southwest's schedule."])
+        exported = self.export("regionschedule")
+        self.assertIn("western", exported)
+        self.assertNotIn("southwest", exported)
+        # Regions and events stay admin-only.
+        self.assertEqual(self.client.get(reverse("admin:core_region_csv_import")).status_code, 403)
+
+    def test_event_import_one_region_and_update_by_id(self):
+        text = (
+            "id,title,category,starts_at,ends_at,region,summary\n"
+            ",Spring Invitational,Invitational,2027-02-13,,western,Practice round\n"
+            ",Shared Invitational,Invitational,2027-02-20,,mid-west; rocky-mountain,\n"
+            ",Bad,Nope,2027-02-20,,,\n"
+        )
+        preview = self.upload("event", text)
+        results = preview.context["results"]
+        self.assertEqual([r.ok for r in results], [True, True, False])
+        self.assertIn("only the first region", results[1].warnings[0])
+        self.upload("event", "", step="import", csv_text=preview.context["csv_text"])
+        spring = Event.objects.get(title="Spring Invitational")
+        self.assertTrue(spring.all_day and spring.is_published)
+        self.assertEqual([r.code for r in spring.regions.all()], ["western"])
+        self.assertEqual([r.code for r in Event.objects.get(title="Shared Invitational").regions.all()], ["mid-west"])
+
+        # Re-import an export: the multi-region seeded events keep all their regions.
+        exported = self.export("event").replace("Spring Invitational", "Spring Invitational (moved)")
+        shared = Event.objects.get(title="MA/MW/RM Invitational 1")
+        self.upload("event", "", step="import", csv_text=exported)
+        self.assertEqual(shared.regions.count(), 3)
+        self.assertEqual(Event.objects.get(pk=spring.pk).title, "Spring Invitational (moved)")
+        self.assertEqual(Event.objects.filter(title__startswith="Spring").count(), 1)
+
+    def test_template_downloads(self):
+        for model in ("region", "regionschedule", "event"):
+            response = self.client.get(reverse(f"admin:core_{model}_csv_import") + "?template=1")
+            self.assertEqual(response["Content-Type"], "text/csv")
