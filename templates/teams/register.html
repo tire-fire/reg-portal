@@ -16,6 +16,7 @@
       <div>{% include "_field.html" with field=form.school_state %}</div>
     </div>
     {% include "_field.html" with field=form.region %}
+    {{ form.state_regions|json_script:"state-regions" }}
     <details>
       <summary><small>Deadlines and team rules by region</small></summary>
       <ul>{% for region, rules in open_regions %}
@@ -79,6 +80,20 @@
 </form>
 
 <script>
+// Suggest the regional from the school's state, unless the user picked one themselves.
+(() => {
+  const map = JSON.parse(document.getElementById("state-regions").textContent);
+  const state = document.getElementById("id_school_state");
+  const region = document.getElementById("id_region");
+  if (!state || !region) return;
+  let chosenByUser = region.value !== "";
+  region.addEventListener("change", () => { chosenByUser = true; });
+  state.addEventListener("change", () => {
+    const suggested = map[state.value];
+    if (suggested && !chosenByUser) region.value = String(suggested);
+  });
+})();
+
 // Live checks: as each field is left, ask the server whether the school or email
 // is already registered this season, and show the answer under the field.
 (() => {

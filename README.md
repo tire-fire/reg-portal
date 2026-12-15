@@ -1,11 +1,50 @@
-# CIRCUS Portal
+# Competition Portal (CCDC)
 
-Competition portal for C.I.R.C.U.S. (https://circus.wccomps.org). Product spec: [docs/SPEC.md](docs/SPEC.md).
+Team registration portal, set up for the **Collegiate Cyber Defense Competition (CCDC)** regionals
+for the 2026–2027 season. It was built for C.I.R.C.U.S. and will serve it again later. Product spec:
+[docs/SPEC.md](docs/SPEC.md).
 
-**Phase 1 (this code):** seasons, regions, team self-registration with captain/coach email
-verification, configurable team states and transitions, staff team list/detail with timeline,
-Markdown payment page, staff SSO (any OIDC provider) with group → role mapping, and the
-break-glass admin.
+**Phase 1:** seasons, regions, team self-registration with captain/coach email verification,
+configurable team states and transitions, admin portal, Markdown payment page, staff SSO (any OIDC
+provider) with group → role mapping, and the break-glass admin.
+
+**Phase 2 (CCDC):** the nine CCDC regionals with the states each covers, per-region deadlines and
+team rules (default 8 competitors + 4 alternates, at most 2 graduate students, one team per school),
+roster reopen/lock for region leaders, documents (resumes, media releases) with student upload
+links, and local staff accounts as an alternative to SSO.
+
+### CCDC regionals
+
+The regionals are seeded by `core/migrations/0009_ccdc_defaults.py`, and each region's states are
+editable in **Admin → Season setup → Regions**. Registration suggests the regional from the school's
+state.
+
+| Regional | States |
+|---|---|
+| At Large | MT, WY, ND, SD, AK, HI |
+| Mid-Atlantic | PA, NJ, DE, MD, DC, VA, WV |
+| Mid-West | MN, WI, IA, MO, IL, IN, MI, OH, KY |
+| Northeast | NY, VT, NH, ME, MA, RI, CT |
+| Pacific Rim | WA, OR, ID |
+| Rocky Mountain | UT, CO, NE, KS |
+| Southeast | TN, NC, SC, GA, FL, AL, MS |
+| Southwest | NM, TX, OK, AR, LA |
+| Western | CA, NV, AZ |
+
+The old Eastern region is turned off. "Nationals" is renamed National CCDC, and teams can't pick
+it at registration.
+
+### Branding
+
+`[site] name` sets the site name (default "CCDC Portal"). `[site] logo` sets an optional square
+logo, as a static path. With no logo, the site and the admin show the name as text. To bring back
+the CIRCUS branding later, set:
+
+```ini
+[site]
+name = CIRCUS Portal
+logo = img/logo-512.png
+```
 
 ## Local development
 
@@ -152,6 +191,25 @@ On a team's admin page, the **Roster** card lets a region leader **reopen** the
 roster until a date (for example, after the deadline), **lock** it, or go back to
 following the deadline. Each change is logged on the timeline and emailed to the
 coach and the captain.
+
+## Adding teams as an organizer
+
+Organizers can add teams in their own regions, and Administrators can add them in any region.
+Registration deadlines don't apply, but the other checks still do: team rules, each person on only
+one active team per season, and one team per school (the Add team page has an override for the
+last).
+
+- **One team:** **Admin → Teams → Teams → +** opens the Add team page, for the school, region,
+  captain and coach. Add players on the team page afterwards.
+- **Many teams:** **Teams → ⋯ → Import CSV**. Use one row per person, with the columns
+  `team, school_name, school_city, school_state, region, role, name, email, graduate`. Rows that
+  share a `team` value form one team. `role` is `captain`, `coach`, `member` or `alternate`.
+  The page has a template to download. **Check file** previews every team and creates nothing.
+  **Import** then creates the teams that passed and skips the rest.
+
+The captain and coach of a team added this way are emailed links to set up their accounts. If you
+switch that off, use **Resend** on the team page later. Registration question answers aren't part
+of the CSV. Teams fill them in on Team Info.
 
 ## Documents (resumes, media releases)
 

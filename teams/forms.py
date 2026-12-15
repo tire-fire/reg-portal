@@ -5,6 +5,7 @@ from django.utils.html import format_html
 
 from core import custom_fields
 from core.models import PresentationRole, Region
+from core.us_states import STATES as US_STATES
 
 from . import services
 from .models import Team
@@ -32,11 +33,11 @@ def email_error(problem):
 class RegistrationForm(forms.Form):
     school_name = forms.CharField(max_length=200)
     school_city = forms.CharField(label="City", max_length=100)
-    school_state = forms.CharField(label="State / province", max_length=100)
+    school_state = forms.ChoiceField(label="State", choices=[("", "Choose a state"), *US_STATES])
     region = forms.ModelChoiceField(
         queryset=Region.objects.none(),
-        label="Home region",
-        help_text="Staff may adjust this when they review your registration.",
+        label="Regional",
+        help_text="Picked from your school's state. Staff may adjust it when they review your registration.",
     )
     captain_name = forms.CharField(label="Your name (team captain)", max_length=200)
     captain_email = forms.EmailField(label="Your email")
@@ -69,6 +70,10 @@ class RegistrationForm(forms.Form):
         self.fields["region"].queryset = Region.objects.filter(
             id__in=[r.id for r in self.region_rules]
         )
+        # State -> region ID, for suggesting the regional on the register page.
+        self.state_regions = {
+            code: region.id for region in self.region_rules for code in region.state_codes
+        }
         if not any(r.max_graduates is not None for r in self.region_rules.values()):
             del self.fields["captain_is_graduate"]
         # Fields the register page checks live as the user leaves them.
@@ -258,13 +263,13 @@ class AcceptInviteForm(forms.Form):
         label="Confirm password", widget=forms.PasswordInput(attrs={"autocomplete": "new-password"})
     )
 
-    def __init__(self, *args, needs_password=True, answers=None, **kwargs):
+    def __init__(self, *args, needs_password=True, answers=None, kind="coach", **kwargs):
         super().__init__(*args, **kwargs)
         self.needs_password = needs_password
         if not needs_password:
             del self.fields["password"]
             del self.fields["password_confirm"]
-        self.questions = custom_fields.person_questions("coach")
+        self.questions = custom_fields.person_questions(kind)
         self.answers = answers or {}
         custom_fields.add_fields(self, self.questions, self.answers, required=True)
 

@@ -1,5 +1,5 @@
 """
-Django settings for the CIRCUS portal.
+Django settings for the competition portal (CCDC for now; CIRCUS later).
 
 Everything deployment-specific comes from environment variables (see
 .env.example) or the INI file portal.ini (see portal.ini.example); environment
@@ -66,7 +66,10 @@ CSRF_TRUSTED_ORIGINS = env_list("DJANGO_CSRF_TRUSTED_ORIGINS")
 
 # Public base URL, used in emailed links (verification, invitations).
 SITE_URL = env("SITE_URL", "http://localhost:8000").rstrip("/")
-SITE_NAME = env("SITE_NAME", "CIRCUS Portal")
+SITE_NAME = env("SITE_NAME", "CCDC Portal")
+# Optional square logo (a static path, e.g. img/logo-512.png for CIRCUS). Without
+# one, the site and admin show the site name as text.
+SITE_LOGO = env("SITE_LOGO", "")
 
 
 INSTALLED_APPS = [
@@ -267,14 +270,14 @@ ADMIN_ONLY = "circus.admin_site.is_administrator"
 ORGANIZERS = "circus.admin_site.is_organizer"
 
 UNFOLD = {
-    "SITE_TITLE": "CIRCUS admin",
-    "SITE_HEADER": "CIRCUS",
+    "SITE_TITLE": f"{SITE_NAME} admin",
+    "SITE_HEADER": SITE_NAME,
     "SITE_SUBHEADER": "Admin portal",
     "SITE_URL": "/",
-    "SITE_ICON": _static("img/favicon-64.png"),
-    "SITE_FAVICONS": [
-        {"rel": "icon", "sizes": "32x32", "type": "image/png", "href": _static("img/favicon-32.png")},
-    ],
+    **({
+        "SITE_ICON": _static(SITE_LOGO),
+        "SITE_FAVICONS": [{"rel": "icon", "href": _static(SITE_LOGO)}],
+    } if SITE_LOGO else {}),
     "ENVIRONMENT": "circus.admin_site.environment_label",
     "DASHBOARD_CALLBACK": "circus.admin_site.dashboard",
     "SHOW_VIEW_ON_SITE": False,
@@ -377,7 +380,7 @@ EMAIL_HOST_USER = env("EMAIL_HOST_USER", "")
 EMAIL_HOST_PASSWORD = env("EMAIL_HOST_PASSWORD", "")
 EMAIL_USE_TLS = env_bool("EMAIL_USE_TLS", True)
 EMAIL_USE_SSL = env_bool("EMAIL_USE_SSL", False)
-DEFAULT_FROM_EMAIL = env("DEFAULT_FROM_EMAIL", "CIRCUS <no-reply@wccomps.org>")
+DEFAULT_FROM_EMAIL = env("DEFAULT_FROM_EMAIL", f"{SITE_NAME} <no-reply@wccomps.org>")
 
 
 LOGGING = {

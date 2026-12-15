@@ -18,6 +18,9 @@ def make_event(title, days, *, length_days=None, **extra):
 
 
 class EventListTests(TestCase):
+    def setUp(self):
+        Event.objects.all().delete()  # start without the seeded CCDC calendar
+
     def test_upcoming_hides_past_drafts_and_finished(self):
         make_event("Western Regional", 10)
         make_event("Last year", -30)
@@ -121,3 +124,69 @@ class EventWhenTests(TestCase):
         self.assertEqual(event_when(all_day), "Mar 14 – 16, 2027")
         deadline = Event(all_day=True, starts_at=self.at(2027, 1, 31))
         self.assertEqual(event_when(deadline), "Sun, Jan 31, 2027")
+
+
+class CcdcCalendarTests(TestCase):
+    def test_2026_27_calendar_is_seeded(self):
+        from core.models import Event
+
+        national = Event.objects.get(title="National CCDC")
+        self.assertEqual((national.starts_at.date().isoformat(), national.ends_at.date().isoformat()),
+                         ("2027-05-07", "2027-05-08"))
+        self.assertIn("Lucas Oil Stadium", national.location)
+        self.assertEqual(national.regions.count(), 0)  # all regions
+        wr = Event.objects.get(title="WRCCDC Regionals")
+        self.assertEqual([r.code for r in wr.regions.all()], ["western"])
+        shared = Event.objects.get(title="MA/MW/RM Invitational 1")
+        self.assertEqual(sorted(r.code for r in shared.regions.all()),
+                         ["mid-atlantic", "mid-west", "rocky-mountain"])
+        self.assertEqual(Event.objects.filter(category__name="Invitational").count(), 11)
+        self.assertEqual(Event.objects.filter(category__name="Qualifier").count(), 7)
+        self.assertEqual(Event.objects.filter(category__name="Regional").count(), 5)
+
+
+class RegionScheduleSeedTests(TestCase):
+    def test_every_ccdc_region_has_a_schedule(self):
+        from core.models import RegionSchedule, Season
+
+        names = sorted(RegionSchedule.objects.filter(season=Season.current()).values_list("region__name", flat=True))
+        self.assertEqual(len(names), 9)
+        self.assertIn("Pacific Rim", names)
+
+    def test_new_season_gets_schedules(self):
+        from core.models import RegionSchedule, Season
+
+        season = Season.objects.create(name="2027–2028", code="27")
+        self.assertEqual(RegionSchedule.objects.filter(season=season).count(), 9)
+
+
+
+class RegionRegistrationLinkTests(TestCase):
+    def test_link_uses_a_code_hashed_from_the_name(self):
+        from core.models import region_code
+
+        west = Region.objects.get(code="western")
+        self.assertEqual(west.registration_code, region_code("Western"))
+        self.assertTrue(west.registration_url().endswith(f"/register/{west.registration_code}/"))
+        self.assertNotIn("western", west.registration_url())
+
+    def test_code_is_kept_when_renamed_and_made_for_new_regions(self):
+        west = Region.objects.get(code="western")
+        before = west.registration_code
+        west.name = "Western CCDC"
+        west.save()
+        self.assertEqual(Region.objects.get(pk=west.pk).registration_code, before)
+        new = Region.objects.create(name="Test Region", code="test-region")
+        self.assertIsNotNone(new.registration_code)
+
+    def test_link_picks_the_region(self):
+        west = Region.objects.get(code="western")
+        page = self.client.get(west.registration_url().removeprefix("http://localhost:8000"))
+        self.assertEqual(page.context["form"].initial["region"], west.pk)
+
+    def test_closed_or_unknown_code_picks_nothing(self):
+        nationals = Region.objects.get(code="nationals")
+        page = self.client.get(reverse("teams:register_region", args=[nationals.registration_code]))
+        self.assertEqual(page.context["form"].initial, {})
+        page = self.client.get(reverse("teams:register_region", args=["00000000-0000-0000-0000-000000000000"]))
+        self.assertEqual(page.context["form"].initial, {})

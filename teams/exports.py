@@ -60,3 +60,29 @@ def people_csv(teams, questions=()):
                 ),
             ])
     return response
+
+
+def roster_csv(teams, filename="teams.csv"):
+    """Everyone on the teams, in the same columns as the CSV import, so a file
+    can be exported, edited in a spreadsheet and used as a template. Status
+    columns after the import columns are ignored on import."""
+    from .csv_import import COLUMNS
+
+    response, writer = _csv_response(filename)
+    writer.writerow([*COLUMNS, "team_id", "status", "email_verified"])
+    for team in teams:
+        people = [p for p in (team.captain, team.coach) if p]
+        people += [m for m in team.roster if m.kind == m.Kind.MEMBER]
+        for person in people:
+            if person.kind == person.Kind.MEMBER:
+                role = "alternate" if person.is_alternate else "member"
+            else:
+                role = person.kind
+            writer.writerow([
+                team.team_id, team.school_name, team.school_city, team.school_state,
+                team.region.name, role, person.full_name, person.email,
+                "yes" if person.is_graduate else "",
+                team.team_id, team.state.name,
+                ("yes" if person.is_verified else "no") if person.kind != person.Kind.MEMBER else "",
+            ])
+    return response

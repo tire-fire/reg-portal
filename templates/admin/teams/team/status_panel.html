@@ -29,7 +29,11 @@
             {% if roster_open.1 %}{% component "unfold/components/text.html" %}{{ roster_open.1 }}{% endcomponent %}{% endif %}
             {% component "unfold/components/text.html" %}Rules for {{ team.region }}: {{ rules.summary }}.{% endcomponent %}
             {% url 'documents:team' team.team_id as documents_url %}
-            <div>{% component "unfold/components/button.html" with href=documents_url variant="default" size="sm" %}Documents{% endcomponent %}</div>
+            {% url 'admin:teams_team_roster_csv' team.pk as roster_csv_url %}
+            <div class="flex flex-row gap-2">
+                {% component "unfold/components/button.html" with href=documents_url variant="default" size="sm" %}Documents{% endcomponent %}
+                {% component "unfold/components/button.html" with href=roster_csv_url variant="default" size="sm" %}Export roster{% endcomponent %}
+            </div>
             {% if can_manage %}
                 {% url 'admin:teams_team_roster' team.pk as roster_url %}
                 <div>{% component "unfold/components/button.html" with href=roster_url variant="default" size="sm" %}{% if roster_open.0 %}Lock or change roster{% else %}Reopen roster{% endif %}{% endcomponent %}</div>

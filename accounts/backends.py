@@ -37,6 +37,7 @@ class LocalBackend(ModelBackend):
 # applied per team by TeamAdmin, not here.
 ROLE_PERMISSIONS = {
     Role.ORGANIZER: {
+        "teams.add_team",
         "teams.view_team",
         "teams.change_team",
         "teams.view_teammember",

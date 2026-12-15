@@ -1,6 +1,7 @@
 from django.conf import settings
 from django.contrib import admin
 from django.urls import include, path
+from django.views.generic import RedirectView
 
 from core import views as core_views
 
@@ -12,6 +13,8 @@ urlpatterns = [
     path("", include("teams.urls")),
     path("", include("documents.urls")),
     path("staff/", include("teams.staff_urls")),
+    # The Teams app has one page that matters, so skip Django's app index.
+    path("admin/teams/", RedirectView.as_view(pattern_name="admin:teams_team_changelist", query_string=True)),
     path("admin/", admin.site.urls),
 ]
 

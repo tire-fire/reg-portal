@@ -48,7 +48,7 @@ def back_to_team(request, team):
 # Registration ----------------------------------------------------------------
 
 
-def register(request):
+def register(request, code=None):
     season = Season.current()
     open_regions = team_rules_mod.open_regions(season)
     if not open_regions:
@@ -62,7 +62,11 @@ def register(request):
     all_rules = [rules for _, rules in open_regions]
     extra = max(max(r.max_students for r in all_rules) - 1, 0)
     MemberFormSet = django_forms.formset_factory(MemberForm, extra=extra, max_num=extra)
-    form = RegistrationForm(request.POST or None, season=season, user=user, open_regions=open_regions)
+    # A region's registration link (/register/<code>/) picks the region in advance.
+    initial = {"region": r.pk for r, _ in open_regions if code and r.registration_code == code}
+    form = RegistrationForm(
+        request.POST or None, season=season, user=user, open_regions=open_regions, initial=initial
+    )
     members = MemberFormSet(
         request.POST or None,
         prefix="members",
@@ -187,9 +191,12 @@ def verify(request, token):
 
 
 def invite(request, token):
+    """Coach invitation, or a captain's for a team the organizers created."""
     coach = services.member_from_token(token)
-    if coach is None or coach.kind != TeamMember.Kind.COACH:
+    is_captain = coach is not None and coach.kind == TeamMember.Kind.CAPTAIN
+    if coach is None or coach.kind not in (TeamMember.Kind.COACH, TeamMember.Kind.CAPTAIN):
         return render(request, "teams/link_invalid.html", status=400)
+    role = "captain" if is_captain else "coach"
     team = coach.team
     if coach.is_verified:
         messages.info(request, "You've already accepted this invitation.")
@@ -201,11 +208,12 @@ def invite(request, token):
         needs_password=existing is None,
         initial={"full_name": coach.full_name},
         answers=coach.answers,
+        kind="member" if is_captain else "coach",
     )
     if request.method == "POST":
         action = request.POST.get("action")
         try:
-            if action == "decline":
+            if action == "decline" and not is_captain:
                 services.decline_coach_invite(coach)
                 return render(request, "teams/invite_declined.html", {"team": team})
             if action == "accept" and form.is_valid():
@@ -218,10 +226,10 @@ def invite(request, token):
                 )
                 if existing is None:
                     login(request, user, backend="accounts.backends.LocalBackend")
-                    messages.success(request, f"Welcome! You're now the coach for {team.team_id}.")
+                    messages.success(request, f"Welcome! You're now the {role} for {team.team_id}.")
                     return redirect(f"{reverse('teams:dashboard')}?team={team.team_id}")
                 messages.success(
-                    request, f"You're now the coach for {team.team_id}. Log in to see the team."
+                    request, f"You're now the {role} for {team.team_id}. Log in to see the team."
                 )
                 return redirect("accounts:login")
         except TeamRuleError as exc:
@@ -230,7 +238,7 @@ def invite(request, token):
     return render(
         request,
         "teams/invite.html",
-        {"coach": coach, "team": team, "form": form, "existing": existing},
+        {"coach": coach, "team": team, "form": form, "existing": existing, "is_captain": is_captain},
     )
 
 

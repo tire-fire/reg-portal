@@ -46,12 +46,18 @@ def west():
     return Region.objects.get(code="western")
 
 
+def set_schedule(season, region, **fields):
+    """Fill in the region's seeded schedule (every CCDC region has one)."""
+    schedule, _ = RegionSchedule.objects.update_or_create(season=season, region=region, defaults=fields)
+    return schedule
+
+
 class RegionRulesTests(TestCase):
     def setUp(self):
         cache.clear()
         self.season = Season.current()
-        self.schedule = RegionSchedule.objects.create(
-            season=self.season, region=west(), max_members=8, max_alternates=4,
+        self.schedule = set_schedule(
+            self.season, west(), max_members=8, max_alternates=4,
             max_graduates=2, one_team_per_school=True,
         )
 
@@ -108,8 +114,8 @@ class RosterOverrideTests(TestCase):
         self.season = Season.current()
         self.team = team_services.register_team(self.season, registration())
         self.captain = self.team.captain.user
-        self.schedule = RegionSchedule.objects.create(
-            season=self.season, region=west(), roster_deadline=timezone.now() - timedelta(hours=1)
+        self.schedule = set_schedule(
+            self.season, west(), roster_deadline=timezone.now() - timedelta(hours=1)
         )
 
     def test_deadline_locks_and_reopen_unlocks(self):
@@ -206,8 +212,8 @@ class DocumentTests(PrivateMediaMixin, TestCase):
         self.assertEqual(self.client.get(link).status_code, 400)
 
     def test_link_respects_roster_deadline(self):
-        RegionSchedule.objects.create(season=self.season, region=west(),
-                                      roster_deadline=timezone.now() - timedelta(hours=1))
+        set_schedule(self.season, west(),
+                     roster_deadline=timezone.now() - timedelta(hours=1))
         token = services.make_link_token(self.ana)
         self.client.logout()
         self.client.post(reverse("documents:link", args=[token]), {"doc_type": self.release.pk, "file": pdf()})

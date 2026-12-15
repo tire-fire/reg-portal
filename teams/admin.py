@@ -13,6 +13,7 @@ from django.contrib import admin, messages
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db.models import Count, Q
 from django.forms.models import BaseInlineFormSet
+from django.http import HttpResponse
 from django.shortcuts import get_object_or_404, redirect
 from django.template.response import TemplateResponse
 from django.urls import path, reverse
@@ -25,15 +26,20 @@ from unfold.widgets import (
     UnfoldAdminSplitDateTimeWidget,
     UnfoldAdminTextareaWidget,
     UnfoldAdminTextInputWidget,
+    UnfoldAdminFileFieldWidget,
+    UnfoldAdminSelectWidget,
+    UnfoldBooleanSwitchWidget,
     UnfoldBooleanWidget,
 )
 
 from accounts.roles import ALL_REGIONS, Role, has_role, region_scope
 from core import custom_fields, rules as team_rules_mod
-from core.models import PortalSettings, Region, TeamTransition, log_event
+from core.models import PortalSettings, Region, Season, TeamTransition, log_event
+from core.us_states import STATES as US_STATES
 
 from . import services
-from .exports import people_csv, teams_csv
+from . import csv_import
+from .exports import people_csv, roster_csv, teams_csv
 from .models import Team, TeamMember
 from .services import TeamRuleError
 
@@ -181,6 +187,7 @@ class TeamAdmin(ModelAdmin):
     search_fields = ["team_id", "school_name", "members__email", "members__full_name"]
     list_per_page = 50
     actions = ["export_csv", "export_people_csv"]
+    actions_list = ["export_all_csv", "import_csv"]
     readonly_fields = ["team_id", "season", "state", "created_at"]
     fieldsets = [
         (None, {"fields": ["team_id", "season", "state", "created_at"]}),
@@ -265,8 +272,108 @@ class TeamAdmin(ModelAdmin):
     # Permissions -------------------------------------------------------------
 
     def has_add_permission(self, request):
-        # Teams register themselves, which runs verification and invitations.
-        return False
+        # Organizers add teams through add_view below, which runs the same
+        # checks as self-registration and emails the captain and coach.
+        scope = region_scope(request.user, Role.ORGANIZER)
+        return super().has_add_permission(request) and (scope is ALL_REGIONS or bool(scope))
+
+    def _organizer_regions(self, request):
+        scope = region_scope(request.user, Role.ORGANIZER)
+        regions = Region.objects.filter(active=True)
+        return regions if scope is ALL_REGIONS else regions.filter(id__in=scope)
+
+    def _admin_page(self, request, template, title, **context):
+        return TemplateResponse(request, template, {
+            **self.admin_site.each_context(request),
+            "title": title,
+            "opts": self.model._meta,
+            "change_url": reverse("admin:teams_team_changelist"),
+            **context,
+        })
+
+    def add_view(self, request, form_url="", extra_context=None):
+        if not self.has_add_permission(request):
+            raise PermissionDenied
+        season = Season.current()
+        form = StaffTeamForm(request.POST or None, regions=self._organizer_regions(request))
+        if request.method == "POST" and form.is_valid():
+            data = form.cleaned_data
+            reg = services.Registration(
+                school_name=data["school_name"], school_city=data["school_city"],
+                school_state=data["school_state"], region=data["region"],
+                captain_name=data["captain_name"], captain_email=data["captain_email"],
+                captain_is_graduate=data["captain_is_graduate"],
+                coach_name=data["coach_name"], coach_email=data["coach_email"],
+            )
+            try:
+                team = services.register_team(
+                    season, reg, staff=request.user,
+                    send_invites=data["send_invites"], allow_same_school=data["allow_same_school"],
+                )
+            except TeamRuleError as exc:
+                form.add_error(None, str(exc))
+            else:
+                messages.success(request, f"Created {team.team_id}. Add the rest of the roster below.")
+                return redirect("admin:teams_team_change", team.pk)
+        return self._admin_page(
+            request, "admin/teams/team/add.html", "Add team", form=form, season=season,
+        )
+
+    @action(description="Export CSV", url_path="export-csv", icon="download", permissions=["view"])
+    def export_all_csv(self, request):
+        """Every team this user can see in the current season, in the import's format."""
+        season = Season.current()
+        teams = self.get_queryset(request).filter(season=season).prefetch_related("members")
+        return roster_csv(teams.order_by("region__order", "school_name"), f"teams-{season.code}.csv")
+
+    def roster_csv_view(self, request, team_pk):
+        team = get_object_or_404(self.get_queryset(request), pk=team_pk)
+        if not self.has_view_permission(request, team):
+            raise PermissionDenied
+        return roster_csv([team], f"{team.team_id}-roster.csv")
+
+    @action(description="Import CSV", url_path="import-csv", icon="upload", permissions=["add"])
+    def import_csv(self, request):
+        season = Season.current()
+        if request.GET.get("template"):
+            response = HttpResponse(csv_import.TEMPLATE, content_type="text/csv")
+            response["Content-Disposition"] = 'attachment; filename="teams-template.csv"'
+            return response
+        form = ImportForm(request.POST or None, request.FILES or None)
+        results = text = None
+        if request.method == "POST" and form.is_valid():
+            text = form.cleaned_data["csv_text"]
+            commit = request.POST.get("step") == "import"
+            try:
+                results = csv_import.run(
+                    season, text, staff=request.user, commit=commit,
+                    send_invites=form.cleaned_data["send_invites"],
+                )
+            except csv_import.ImportFileError as exc:
+                form.add_error("file", str(exc))
+            else:
+                if commit:
+                    created = [r for r in results if r.team]
+                    skipped = len(results) - len(created)
+                    messages.success(
+                        request,
+                        f"Imported {len(created)} team{'s' * (len(created) != 1)}"
+                        + (f"; skipped {skipped} with errors." if skipped else "."),
+                    )
+                    log_event(
+                        "teams.imported",
+                        f"Imported {len(created)} teams from CSV ({skipped} skipped).",
+                        actor=request.user,
+                    )
+                    if not skipped:
+                        return redirect("admin:teams_team_changelist")
+        ok = [r for r in results or [] if r.ok]
+        return self._admin_page(
+            request, "admin/teams/team/import.html", "Import teams from CSV",
+            form=form, results=results, ok_count=len(ok), csv_text=text,
+            committed=request.POST.get("step") == "import",
+            columns=csv_import.COLUMNS, season=season,
+        )
 
     def has_view_permission(self, request, obj=None):
         allowed = super().has_view_permission(request, obj)
@@ -363,6 +470,7 @@ class TeamAdmin(ModelAdmin):
             ),
             path("<int:team_pk>/coach/", view(self.coach_view), name="teams_team_coach"),
             path("<int:team_pk>/roster/", view(self.roster_view), name="teams_team_roster"),
+            path("<int:team_pk>/roster.csv", view(self.roster_csv_view), name="teams_team_roster_csv"),
         ] + super().get_urls()
 
     def _managed_team(self, request, team_pk):
@@ -504,6 +612,66 @@ class TransitionForm(forms.Form):
             self.fields["override"].required = True
         else:
             del self.fields["override"]
+
+
+class StaffTeamForm(forms.Form):
+    school_name = forms.CharField(max_length=200, widget=UnfoldAdminTextInputWidget)
+    school_city = forms.CharField(label="City", max_length=100, required=False, widget=UnfoldAdminTextInputWidget)
+    school_state = forms.ChoiceField(
+        label="State", required=False, choices=[("", "—"), *US_STATES], widget=UnfoldAdminSelectWidget
+    )
+    region = forms.ModelChoiceField(queryset=Region.objects.none(), widget=UnfoldAdminSelectWidget)
+    captain_name = forms.CharField(max_length=200, widget=UnfoldAdminTextInputWidget)
+    captain_email = forms.EmailField(widget=UnfoldAdminEmailInputWidget)
+    captain_is_graduate = forms.BooleanField(
+        label="Captain is a graduate student", required=False, widget=UnfoldBooleanSwitchWidget
+    )
+    coach_name = forms.CharField(max_length=200, widget=UnfoldAdminTextInputWidget)
+    coach_email = forms.EmailField(widget=UnfoldAdminEmailInputWidget)
+    send_invites = forms.BooleanField(
+        label="Email the captain and coach now",
+        required=False,
+        initial=True,
+        widget=UnfoldBooleanSwitchWidget,
+        help_text="They get links to set up their accounts. If off, use Resend on the team page later.",
+    )
+    allow_same_school = forms.BooleanField(
+        label="Allow another team from this school",
+        required=False,
+        widget=UnfoldBooleanSwitchWidget,
+        help_text="Overrides the region's one-team-per-school rule.",
+    )
+
+    def __init__(self, *args, regions, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields["region"].queryset = regions
+
+
+class ImportForm(forms.Form):
+    file = forms.FileField(
+        label="CSV file", required=False, widget=UnfoldAdminFileFieldWidget(attrs={"accept": ".csv,text/csv"})
+    )
+    csv_text = forms.CharField(required=False, widget=forms.HiddenInput)
+    send_invites = forms.BooleanField(
+        label="Email captains and coaches when importing",
+        required=False,
+        initial=True,
+        widget=UnfoldBooleanSwitchWidget,
+    )
+
+    def clean(self):
+        data = super().clean()
+        upload = data.get("file")
+        if upload:
+            if upload.size > 2 * 1024 * 1024:
+                raise ValidationError({"file": "Keep the file under 2 MB."})
+            try:
+                data["csv_text"] = upload.read().decode("utf-8-sig")
+            except UnicodeDecodeError:
+                raise ValidationError({"file": "Save the file as CSV (UTF-8)."})
+        if not data.get("csv_text"):
+            raise ValidationError({"file": "Choose a CSV file."})
+        return data
 
 
 class CoachForm(forms.Form):

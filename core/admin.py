@@ -1,3 +1,4 @@
+from django.utils.html import format_html
 from django.contrib import admin
 
 from accounts.roles import ALL_REGIONS, Role, has_role, region_scope
@@ -25,11 +26,58 @@ class SeasonAdmin(ModelAdmin):
     list_editable = ["is_current", "registration_open"]
 
 
+def registration_link(region, *, full=False):
+    if not region.pk:
+        return "Save the region to get its link."
+    if not (region.active and region.selectable_at_registration):
+        return "None: teams can't pick this region."
+    url = region.registration_url()
+    if not full:
+        return format_html('<a href="{}" target="_blank" rel="noopener">Open</a>', url)
+    return format_html(
+        '<code>{0}</code><br><a href="{0}" target="_blank" rel="noopener">Open</a> · '
+        '<a href="#" onclick="navigator.clipboard.writeText(\'{0}\');this.textContent=\'Copied\';return false;">Copy</a>'
+        "<br><small>Opens team registration with this region already picked. Share it with "
+        "the region's schools.</small>",
+        url,
+    )
+
+
 @admin.register(Region)
 class RegionAdmin(ModelAdmin):
-    list_display = ["name", "code", "order", "active", "selectable_at_registration"]
-    list_editable = ["order", "active", "selectable_at_registration"]
+    list_display = ["name", "states", "active", "selectable_at_registration", "order", "link", "edit"]
+    list_display_links = ["name"]
+    list_editable = ["active", "selectable_at_registration", "order"]
     prepopulated_fields = {"code": ["name"]}
+    readonly_fields = ["full_link"]
+    fieldsets = [
+        (None, {"fields": ["full_link", "name", "code", "states"]}),
+        ("Registration", {"fields": ["active", "selectable_at_registration", "order"]}),
+    ]
+
+    def get_fieldsets(self, request, obj=None):
+        fieldsets = super().get_fieldsets(request, obj)
+        if obj is None:  # adding: no link yet
+            fieldsets = [(None, {"fields": ["name", "code", "states"]}), *fieldsets[1:]]
+        return fieldsets
+
+    @admin.display(description="Registration link")
+    def link(self, obj):
+        return registration_link(obj)
+
+    @admin.display(description="Registration link")
+    def full_link(self, obj):
+        return registration_link(obj, full=True)
+
+    @admin.display(description="")
+    def edit(self, obj):
+        from django.urls import reverse
+
+        return format_html(
+            '<a href="{}" class="border border-base-200 rounded-default px-3 py-1.5 font-medium '
+            'text-primary-600 hover:bg-base-50 whitespace-nowrap">Edit</a>',
+            reverse("admin:core_region_change", args=[obj.pk]),
+        )
 
 
 class TransitionInline(TabularInline):
@@ -84,7 +132,7 @@ class CustomFieldAdmin(ModelAdmin):
 class RegionScheduleAdmin(ModelAdmin):
     """Deadlines and team rules per region. Region leaders edit their own regions."""
 
-    list_display = ["region", "season", "registration_opens", "registration_closes", "roster_deadline", "rules"]
+    list_display = ["region", "season", "registration_opens", "registration_closes", "roster_deadline", "rules", "competitions", "link"]
     list_filter = ["season", "region"]
     fieldsets = [
         (None, {"fields": ["season", "region"]}),
@@ -100,6 +148,20 @@ class RegionScheduleAdmin(ModelAdmin):
         from .rules import rules_for
 
         return rules_for(obj.season, obj.region, schedule=obj).summary()
+
+    @admin.display(description="Registration link")
+    def link(self, obj):
+        return registration_link(obj.region)
+
+    @admin.display(description="Qualifiers & regionals")
+    def competitions(self, obj):
+        """This region's qualifier and regional dates from the events calendar."""
+        from .templatetags.events import event_when
+
+        events = Event.objects.filter(
+            regions=obj.region, category__name__in=["Qualifier", "Regional"]
+        ).select_related("category")
+        return "; ".join(f"{e.category.name} {event_when(e)}" for e in events) or "—"
 
     def _scope(self, request):
         return region_scope(request.user, Role.ORGANIZER)
@@ -190,7 +252,6 @@ class EventAdmin(ModelAdmin):
         ("Link", {"fields": ["link_url", "link_label"]}),
         ("Visibility", {"fields": ["is_published", "is_featured"]}),
     ]
-
     @admin.display(description="Regions")
     def region_list(self, obj):
         return ", ".join(r.name for r in obj.regions.all()) or "All"

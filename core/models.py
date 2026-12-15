@@ -38,6 +38,17 @@ class Season(models.Model):
         return cls.objects.filter(is_current=True).first()
 
 
+def region_code(name):
+    """A UUID hashed from the region's name (UUIDv5), salted with the site's
+    secret key so the links can't be worked out from the region names."""
+    import uuid
+
+    from django.conf import settings
+
+    namespace = uuid.uuid5(uuid.NAMESPACE_URL, "region-registration:" + settings.SECRET_KEY)
+    return uuid.uuid5(namespace, name.strip().lower())
+
+
 class Region(models.Model):
     name = models.CharField(max_length=100, unique=True)
     code = models.SlugField(max_length=30, unique=True)
@@ -47,12 +58,51 @@ class Region(models.Model):
         default=True,
         help_text="Teams can pick this as their home region. Turn off for Nationals.",
     )
+    states = models.CharField(
+        max_length=200,
+        blank=True,
+        help_text="Two-letter state codes whose schools belong here, e.g. WA, OR, ID. "
+        "Registration suggests the region from the school's state.",
+    )
+    registration_code = models.UUIDField(
+        unique=True,
+        null=True,
+        editable=False,
+        help_text="Opaque code in the region's registration link. Made from the region's name "
+        "when the region is created, and kept if the region is renamed.",
+    )
 
     class Meta:
         ordering = ["order", "name"]
 
     def __str__(self):
         return self.name
+
+    def save(self, *args, **kwargs):
+        if self.registration_code is None:
+            self.registration_code = region_code(self.name)
+        super().save(*args, **kwargs)
+
+    def clean(self):
+        from .us_states import CODES, parse_codes
+
+        unknown = [c for c in parse_codes(self.states) if c not in CODES]
+        if unknown:
+            raise ValidationError({"states": f"Not US state codes: {', '.join(unknown)}."})
+        self.states = ", ".join(parse_codes(self.states))
+
+    def registration_url(self):
+        """Shareable link to team registration with this region already picked."""
+        from django.conf import settings
+        from django.urls import reverse
+
+        return settings.SITE_URL + reverse("teams:register_region", args=[self.registration_code])
+
+    @property
+    def state_codes(self):
+        from .us_states import parse_codes
+
+        return parse_codes(self.states)
 
 
 class TeamState(models.Model):
@@ -415,20 +465,21 @@ class PortalSettings(models.Model):
 
     # Team rules. Defaults for every region; a region schedule can override them.
     max_team_members = models.PositiveIntegerField(
-        "Max competitors", default=6, help_text="Including the captain; not the coach or alternates."
+        "Max competitors", default=8, help_text="Including the captain; not the coach or alternates."
     )
     min_team_members = models.PositiveIntegerField(
         "Min competitors", default=1, help_text="Used by the roster check on transitions."
     )
-    max_alternates = models.PositiveIntegerField(default=0, help_text="0 means no alternates.")
+    max_alternates = models.PositiveIntegerField(default=4, help_text="0 means no alternates.")
     max_graduates = models.PositiveIntegerField(
         "Max graduate students",
+        default=2,
         null=True,
         blank=True,
         help_text="Across competitors and alternates. Blank means no limit (and no graduate checkbox).",
     )
     one_team_per_school = models.BooleanField(
-        default=False, help_text="Otherwise a school can register more teams after a warning."
+        default=True, help_text="Otherwise a school can register more teams after a warning."
     )
     staff_notification_email = models.EmailField(
         blank=True, help_text="Gets an email when a team is ready for review."

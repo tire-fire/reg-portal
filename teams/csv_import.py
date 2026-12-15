@@ -1,0 +1,196 @@
+"""Bulk team import from a CSV file, for organizers.
+
+One row per person. Rows with the same `team` value make up one team (blank
+`team` falls back to the school name). School and region only need to be on
+one of a team's rows.
+"""
+
+import csv
+import io
+from dataclasses import dataclass, field
+
+from django.core.exceptions import ValidationError
+from django.core.validators import validate_email
+from django.db import transaction
+from django.db.models import Q
+
+from accounts.roles import Role, has_role
+from core.models import Region
+from core.us_states import CODES, STATES
+
+from . import services
+from .services import Registration, TeamRuleError
+
+COLUMNS = ["team", "school_name", "school_city", "school_state", "region", "role", "name", "email", "graduate"]
+REQUIRED = {"role", "name", "email"}
+ROLES = {"captain", "coach", "member", "alternate"}
+YES = {"yes", "y", "true", "1", "x"}
+STATE_BY_NAME = {name.lower(): code for code, name in STATES}
+MAX_ROWS = 5000
+
+TEMPLATE = (
+    ",".join(COLUMNS) + "\n"
+    "lincoln,Lincoln University,Portland,OR,Pacific Rim,captain,Robin Lee,robin@lincoln.edu,no\n"
+    "lincoln,,,,,coach,Dr. Sam Park,spark@lincoln.edu,\n"
+    "lincoln,,,,,member,Ana Ruiz,ana@lincoln.edu,yes\n"
+    "lincoln,,,,,alternate,Ben Ito,ben@lincoln.edu,\n"
+)
+
+
+class ImportFileError(Exception):
+    """The file as a whole can't be read."""
+
+
+@dataclass
+class TeamResult:
+    key: str
+    lines: list = field(default_factory=list)
+    school: str = ""
+    region: object = None
+    people: int = 0
+    errors: list = field(default_factory=list)
+    team: object = None
+
+    @property
+    def ok(self):
+        return not self.errors
+
+
+def read(text):
+    """CSV text -> {team key: [(line number, row dict)]}, in file order."""
+    text = text.lstrip("﻿")
+    reader = csv.DictReader(io.StringIO(text))
+    if not reader.fieldnames:
+        raise ImportFileError("The file is empty.")
+    reader.fieldnames = [(h or "").strip().lower().replace(" ", "_") for h in reader.fieldnames]
+    missing = REQUIRED - set(reader.fieldnames)
+    if missing:
+        raise ImportFileError(f"Missing columns: {', '.join(sorted(missing))}. Download the template for the format.")
+    groups = {}
+    for line, row in enumerate(reader, start=2):
+        if line > MAX_ROWS + 1:
+            raise ImportFileError(f"The file has more than {MAX_ROWS} rows. Split it up.")
+        row = {k: (v or "").strip() for k, v in row.items() if k}
+        if not any(row.values()):
+            continue
+        key = row.get("team") or row.get("school_name") or f"(row {line})"
+        groups.setdefault(key, []).append((line, row))
+    if not groups:
+        raise ImportFileError("The file has no rows.")
+    return groups
+
+
+def _first(rows, column):
+    return next((row.get(column, "") for _, row in rows if row.get(column)), "")
+
+
+def _region(value):
+    if not value:
+        return None
+    return Region.objects.filter(Q(code__iexact=value) | Q(name__iexact=value), active=True).first()
+
+
+def _state(value):
+    value = value.strip()
+    if value.upper() in CODES:
+        return value.upper()
+    return STATE_BY_NAME.get(value.lower())
+
+
+def build(key, rows):
+    """One team's rows -> (TeamResult, Registration or None)."""
+    result = TeamResult(key=key, lines=[line for line, _ in rows], people=len(rows))
+    errors = result.errors
+    result.school = _first(rows, "school_name")
+    if not result.school:
+        errors.append("No school_name.")
+    city = _first(rows, "school_city")
+    state_value = _first(rows, "school_state")
+    state = _state(state_value) if state_value else ""
+    if state is None:
+        errors.append(f"Unknown state {state_value!r}; use a two-letter code like OR.")
+    region_value = _first(rows, "region")
+    result.region = _region(region_value)
+    if result.region is None:
+        errors.append(f"Unknown region {region_value!r}." if region_value else "No region.")
+
+    captain = coach = None
+    members = []
+    for line, row in rows:
+        role = row.get("role", "").lower()
+        name, email = row.get("name", ""), row.get("email", "").lower()
+        if role not in ROLES:
+            errors.append(f"Row {line}: role must be captain, coach, member or alternate.")
+            continue
+        if not name:
+            errors.append(f"Row {line}: no name.")
+        try:
+            validate_email(email)
+        except ValidationError:
+            errors.append(f"Row {line}: {email or 'blank'} isn't an email address.")
+        graduate = row.get("graduate", "").lower() in YES
+        if role == "captain":
+            if captain:
+                errors.append(f"Row {line}: a second captain.")
+            captain = (name, email, graduate)
+        elif role == "coach":
+            if coach:
+                errors.append(f"Row {line}: a second coach.")
+            coach = (name, email)
+        else:
+            members.append((name, email, None, {}, role == "alternate", graduate))
+    if captain is None:
+        errors.append("No captain.")
+    if coach is None:
+        errors.append("No coach.")
+    if errors:
+        return result, None
+    return result, Registration(
+        school_name=result.school,
+        school_city=city,
+        school_state=state or "",
+        region=result.region,
+        captain_name=captain[0],
+        captain_email=captain[1],
+        captain_is_graduate=captain[2],
+        coach_name=coach[0],
+        coach_email=coach[1],
+        members=tuple(members),
+    )
+
+
+class _Preview(Exception):
+    pass
+
+
+def run(season, text, *, staff, commit=False, send_invites=True):
+    """Check (and with `commit`, create) every team in the file.
+
+    Teams with errors are skipped; the others are created. A preview runs the
+    same checks, including clashes between teams in the file, then rolls back.
+    """
+    groups = read(text)
+    results = []
+    try:
+        with transaction.atomic():
+            for key, rows in groups.items():
+                result, reg = build(key, rows)
+                results.append(result)
+                if result.region and not has_role(staff, Role.ORGANIZER, result.region):
+                    result.errors.insert(0, f"You can't add teams to {result.region}.")
+                    continue
+                if reg is None:
+                    continue
+                try:
+                    with transaction.atomic():
+                        result.team = services.register_team(
+                            season, reg, staff=staff, send_invites=commit and send_invites
+                        )
+                except TeamRuleError as exc:
+                    result.errors.append(str(exc))
+            if not commit:
+                raise _Preview
+    except _Preview:
+        for result in results:
+            result.team = None
+    return results

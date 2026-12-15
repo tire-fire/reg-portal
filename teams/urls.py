@@ -6,6 +6,7 @@ app_name = "teams"
 
 urlpatterns = [
     path("register/", views.register, name="register"),
+    path("register/<uuid:code>/", views.register, name="register_region"),
     path("register/check/", views.register_check, name="register_check"),
     path("verify/<str:token>/", views.verify, name="verify"),
     path("invite/<str:token>/", views.invite, name="invite"),

@@ -2,10 +2,10 @@
 {% load static %}
 {% block content %}
 <section>
-  <img src="{% static 'img/logo.webp' %}" alt="C.I.R.C.U.S. logo" width="240" height="240">
+  {% if site_logo %}<img src="{% static site_logo %}" alt="{{ portal_name }} logo" width="240" height="240">{% endif %}
   <hgroup>
-    <h1>Competition portal</h1>
-    <p>{% if season %}The {{ season.name }} season{% else %}C.I.R.C.U.S.{% endif %}</p>
+    <h1>{{ portal_name }}</h1>
+    <p>Team registration for the Collegiate Cyber Defense Competition regionals{% if season %}, {{ season.name }} season{% endif %}.</p>
   </hgroup>
   {% if season and season.registration_open %}
     <p><a href="{% url 'teams:register' %}" role="button">Register a team</a>
@@ -14,7 +14,7 @@
     <p>Team registration is currently closed.</p>
     <p><a href="{% url 'accounts:login' %}" role="button" class="secondary outline">Log in</a></p>
   {% endif %}
-  <p><small>Staff, organizers and graders also <a href="{% url 'accounts:login' %}">log in here</a> with SSO.</small></p>
+  <p><small>Staff and region leaders also <a href="{% url 'accounts:login' %}">log in here</a>.</small></p>
 </section>
 {% if events %}
 <section>

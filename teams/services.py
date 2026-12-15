@@ -149,11 +149,15 @@ class Registration:
 
 
 @transaction.atomic
-def register_team(season, reg, *, user=None):
+def register_team(season, reg, *, user=None, staff=None, send_invites=True, allow_same_school=False):
     """Create a Pending team with its captain, coach and optional members.
 
     `user` is the logged-in captain if they already have an account (e.g.
     from an archived team last season); otherwise one is created.
+
+    `staff` is the organizer creating the team on the team's behalf. Then the
+    registration window doesn't apply, no password is needed, and the captain
+    is emailed an invitation to set up their account (like the coach).
     """
     captain_email = (user.email if user else reg.captain_email).strip().lower()
     coach_email = reg.coach_email.strip().lower()
@@ -163,19 +167,25 @@ def register_team(season, reg, *, user=None):
     if len(set(all_emails)) != len(all_emails):
         raise TeamRuleError("Each person on the team needs a different email address.")
     rules = team_rules_mod.rules_for(season, reg.region)
-    if not team_rules_mod.registration_open(rules) or not season.registration_open:
+    if staff is None and (not team_rules_mod.registration_open(rules) or not season.registration_open):
         raise TeamRuleError(f"Registration for {reg.region} is closed.")
+    if staff is not None and not has_role(staff, Role.ORGANIZER, reg.region):
+        raise TeamRuleError(f"You can't add teams to {reg.region}.")
     check_roster(
         rules,
         [(False, reg.captain_is_graduate)]
         + [(bool(m[4]) if len(m) > 4 else False, bool(m[5]) if len(m) > 5 else False) for m in reg.members],
     )
-    if rules.one_team_per_school and school_registered(reg.school_name, season):
-        raise TeamRuleError(f"{reg.region} allows one team per school, and this school already has one.")
     for email in all_emails:
         ensure_email_available(email, season)
+    if rules.one_team_per_school and not allow_same_school and school_registered(reg.school_name, season):
+        raise TeamRuleError(f"{reg.region} allows one team per school, and this school already has one.")
 
-    if user is None:
+    if staff is not None:
+        # Link an existing account (e.g. last season's); otherwise the captain
+        # creates one from their invitation.
+        user = User.objects.filter(email=captain_email).first()
+    elif user is None:
         if User.objects.filter(email=captain_email).exists():
             raise TeamRuleError(
                 "An account already exists for the captain's email. Log in first, "
@@ -205,7 +215,7 @@ def register_team(season, reg, *, user=None):
         answers=reg.captain_answers,
         is_graduate=reg.captain_is_graduate,
         # Already proven if they logged in with a verified account.
-        email_verified_at=user.email_verified_at,
+        email_verified_at=user.email_verified_at if user and staff is None else None,
     )
     coach = TeamMember.objects.create(
         team=team, kind=TeamMember.Kind.COACH, full_name=reg.coach_name.strip(), email=coach_email
@@ -222,6 +232,13 @@ def register_team(season, reg, *, user=None):
             is_graduate=bool(rest[2]) if len(rest) > 2 else False,
         )
 
+    if staff is not None:
+        log_event("team.created", f"Team created by organizer {staff.email}.", team=team, actor=staff)
+        if send_invites:
+            send_captain_invite(captain, actor=staff)
+            send_coach_invite(coach, actor=staff, sent_at=now)
+        return team
+
     log_event(
         "team.registered",
         f"Team registered by {captain.full_name} ({captain.email}).",
@@ -232,6 +249,21 @@ def register_team(season, reg, *, user=None):
         send_verification(captain, actor=user)
     send_coach_invite(coach, actor=user, sent_at=now)
     return team
+
+
+def send_captain_invite(captain, *, actor=None):
+    """For a team the organizers created: the captain confirms and sets up their account."""
+    team = captain.team
+    link = absolute_url(reverse("teams:invite", args=[make_member_token(captain)]))
+    send_system_email(
+        captain.email,
+        f"Your team {team.team_id} is registered: set up your account",
+        "captain_invite",
+        {"captain": captain, "team": team, "link": link},
+    )
+    captain.invited_at = timezone.now()
+    captain.save(update_fields=["invited_at"])
+    log_event("captain.invited", f"Captain invitation sent to {captain.email}.", team=team, actor=actor)
 
 
 def send_verification(member, *, actor=None):
@@ -274,7 +306,10 @@ def resend(member, *, actor=None):
         member.save(update_fields=["declined_at"])
         send_coach_invite(member, actor=actor)
     elif member.kind == TeamMember.Kind.CAPTAIN:
-        send_verification(member, actor=actor)
+        if member.user is None:  # created by organizers, no account yet
+            send_captain_invite(member, actor=actor)
+        else:
+            send_verification(member, actor=actor)
     else:
         raise TeamRuleError("Only the captain and coach verify their emails.")
 

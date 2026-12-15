@@ -1,0 +1,61 @@
+{% extends "admin/base_site.html" %}
+{% load unfold %}
+
+{% block breadcrumbs %}{% endblock %}
+
+{% block content %}
+<div class="flex flex-col gap-6">
+  <div class="max-w-3xl">
+    {% component "unfold/components/card.html" with title="Import teams from CSV" %}
+      {% component "unfold/components/text.html" %}
+        One row per person; rows with the same <code>team</code> value make one team. Each team needs a <code>captain</code> and a <code>coach</code>; everyone else is a <code>member</code> or <code>alternate</code>. School and region only need to be on one of a team's rows. Region is a name or code (e.g. <code>Pacific Rim</code>), state a two-letter code, and <code>graduate</code> is yes or blank.
+        <br>Columns: <code>{{ columns|join:", " }}</code> ·
+        <a href="?template=1" class="text-primary-600">Download the template</a>
+      {% endcomponent %}
+      <form method="post" enctype="multipart/form-data" class="mt-6" novalidate>{% csrf_token %}
+        {% if form.non_field_errors %}<div class="mb-4">{% include "unfold/helpers/messages/error.html" with errors=form.non_field_errors %}</div>{% endif %}
+        {% with field=form.file %}{% include "unfold/helpers/field.html" %}{% endwith %}
+        {% with field=form.send_invites %}{% include "unfold/helpers/field.html" %}{% endwith %}
+        <input type="hidden" name="step" value="preview">
+        {% component "unfold/components/button.html" with submit=1 %}Check file{% endcomponent %}
+      </form>
+    {% endcomponent %}
+  </div>
+
+  {% if results %}
+  {% component "unfold/components/card.html" with title=committed|yesno:"Import results,Preview: nothing has been created yet" %}
+    <table class="w-full text-sm">
+      <thead><tr class="text-left border-b border-base-200">
+        <th class="py-2 pr-4">Team</th><th class="py-2 pr-4">School</th><th class="py-2 pr-4">Region</th>
+        <th class="py-2 pr-4">People</th><th class="py-2 pr-4">Result</th></tr></thead>
+      <tbody>
+      {% for r in results %}
+        <tr class="border-b border-base-100 align-top">
+          <td class="py-2 pr-4">{{ r.key }}<br><small class="text-base-400">row{{ r.lines|length|pluralize }} {{ r.lines|join:", " }}</small></td>
+          <td class="py-2 pr-4">{{ r.school|default:"—" }}</td>
+          <td class="py-2 pr-4">{{ r.region|default:"—" }}</td>
+          <td class="py-2 pr-4">{{ r.people }}</td>
+          <td class="py-2 pr-4">
+            {% if r.errors %}<span class="text-red-600">{% for e in r.errors %}{{ e }}{% if not forloop.last %}<br>{% endif %}{% endfor %}</span>
+            {% elif r.team %}<a href="{% url 'admin:teams_team_change' r.team.pk %}" class="text-primary-600">Created {{ r.team.team_id }}</a>
+            {% else %}<span class="text-green-700">Ready</span>{% endif %}
+          </td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% if not committed %}
+      <form method="post" class="mt-6">{% csrf_token %}
+        <input type="hidden" name="csv_text" value="{{ csv_text }}">
+        <input type="hidden" name="step" value="import">
+        {% if form.cleaned_data.send_invites %}<input type="hidden" name="send_invites" value="on">{% endif %}
+        {% if ok_count %}
+          {% component "unfold/components/button.html" with submit=1 %}Import {{ ok_count }} team{{ ok_count|pluralize }}{% endcomponent %}
+          {% if ok_count != results|length %}<p class="mt-2 text-sm">Teams with errors are skipped. Fix them in the file and import it again.</p>{% endif %}
+        {% else %}<p class="text-sm">No teams are ready. Fix the file and check it again.</p>{% endif %}
+      </form>
+    {% endif %}
+  {% endcomponent %}
+  {% endif %}
+</div>
+{% endblock %}

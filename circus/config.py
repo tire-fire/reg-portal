@@ -23,6 +23,7 @@ KEYS = {
     "DJANGO_CSRF_TRUSTED_ORIGINS": ("site", "csrf_trusted_origins"),
     "SITE_URL": ("site", "url"),
     "SITE_NAME": ("site", "name"),
+    "SITE_LOGO": ("site", "logo"),
     "TIME_ZONE": ("site", "time_zone"),
     "LOG_LEVEL": ("site", "log_level"),
     "DATABASE_URL": ("database", "url"),

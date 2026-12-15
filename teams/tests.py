@@ -102,8 +102,9 @@ class RegistrationTests(TestCase):
         self.assertEqual(second.coach.email, "coach@example.edu")
 
     def test_member_limit(self):
-        members = tuple((f"M{i}", f"m{i}@example.edu", None) for i in range(6))
-        with self.assertRaisesMessage(TeamRuleError, "at most 6"):
+        # CCDC default: 8 competitors including the captain.
+        members = tuple((f"M{i}", f"m{i}@example.edu", None) for i in range(8))
+        with self.assertRaisesMessage(TeamRuleError, "at most 8"):
             services.register_team(self.season, registration(members=members))
 
     def test_duplicate_emails_within_team(self):
@@ -186,7 +187,7 @@ class RosterTests(TestCase):
     def test_other_teams_cannot_edit(self):
         other = services.register_team(
             Season.current(),
-            registration(captain_email="x@example.edu", coach_email="y@example.edu"),
+            registration(school_name="Other College", captain_email="x@example.edu", coach_email="y@example.edu"),
         )
         self.client.force_login(other.captain.user)
         response = self.client.post(
@@ -389,9 +390,9 @@ class AdminPortalTeamTests(TestCase):
         self.assertRedirects(response, self.change_url(self.west))
         self.assertEqual(Team.objects.get(pk=self.west.pk).coach.email, "newcoach@example.edu")
 
-    def test_no_adding_teams_in_portal(self):
+    def test_admins_add_teams_through_the_staff_form(self):
         self.client.force_login(staff_user("admin@wccomps.org", "circus-admins"))
-        self.assertEqual(self.client.get(reverse("admin:teams_team_add")).status_code, 403)
+        self.assertContains(self.client.get(reverse("admin:teams_team_add")), "Create team")
 
     def test_dashboard_cards(self):
         self.client.force_login(staff_user("admin@wccomps.org", "circus-admins"))
@@ -522,6 +523,10 @@ class RegistrationValidationTests(TestCase):
         self.assertIn("different email", response.context["form"].errors["coach_email"][0])
 
     def test_same_school_warns_then_allows_confirmed_second_team(self):
+        # Regions that allow several teams per school (CCDC's default is one).
+        from core.models import PortalSettings
+
+        PortalSettings.objects.filter(pk=1).update(one_team_per_school=False)
         response = self.post(school_name="the lincoln university.")
         self.assertEqual(response.context["form"].errors["school_name"], [SCHOOL_REGISTERED])
         self.assertContains(response, "our school is registering another team")
@@ -694,3 +699,215 @@ class CustomFieldTests(TestCase):
         body = response.content.decode()
         self.assertIn("Dietary restrictions,Medical conditions", body)
         self.assertIn("Mo,Member,mo@example.edu,,\"Vegetarian, Gluten-free\",Peanut allergy", body)
+
+
+class OneTeamPerSchoolTests(TestCase):
+    def setUp(self):
+        cache.clear()
+        services.register_team(Season.current(), registration())
+
+    def test_second_team_from_school_is_refused_on_the_form(self):
+        response = self.client.post(reverse("teams:register"), {
+            "school_name": "Lincoln University", "school_city": "Portland", "school_state": "OR",
+            "region": Region.objects.get(code="western").id,
+            "captain_name": "Robin", "captain_email": "robin@example.edu",
+            "password": PASSWORD, "password_confirm": PASSWORD,
+            "coach_name": "Sam", "coach_email": "sam@example.edu",
+            "members-TOTAL_FORMS": "0", "members-INITIAL_FORMS": "0",
+            "another_team": "on",
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("one team per school", " ".join(response.context["form"].errors["school_name"]))
+
+
+class CcdcRegionTests(TestCase):
+    def test_nine_regionals_cover_every_state_once(self):
+        from core.us_states import CODES
+
+        regions = Region.objects.filter(active=True, selectable_at_registration=True)
+        self.assertEqual(
+            sorted(r.name for r in regions),
+            ["At Large", "Mid-Atlantic", "Mid-West", "Northeast", "Pacific Rim",
+             "Rocky Mountain", "Southeast", "Southwest", "Western"],
+        )
+        codes = [c for r in regions for c in r.state_codes]
+        self.assertEqual(len(codes), len(set(codes)))
+        self.assertEqual(set(codes), CODES)
+
+    def test_register_page_maps_states_to_regions(self):
+        page = self.client.get(reverse("teams:register"))
+        self.assertEqual(page.context["form"].state_regions["TX"], Region.objects.get(code="southwest").id)
+        self.assertContains(page, 'id="state-regions"')
+
+
+def west_organizer():
+    mapping, _ = RoleMapping.objects.get_or_create(group_name="circus-org-west", role="organizer")
+    mapping.regions.add(Region.objects.get(code="western"))
+    return staff_user("west@wccomps.org", "circus-org-west")
+
+
+CSV = (
+    "team,school_name,school_city,school_state,region,role,name,email,graduate\n"
+    "a,Alpha College,Fresno,CA,Western,captain,Ann Cap,ann@alpha.edu,\n"
+    "a,,,,,coach,Al Coach,al@alpha.edu,\n"
+    "a,,,,,member,Amy M,amy@alpha.edu,yes\n"
+    "a,,,,,alternate,Abe Alt,abe@alpha.edu,\n"
+    "b,Beta University,Reno,Nevada,western,captain,Bo Cap,bo@beta.edu,\n"
+    "b,,,,,coach,Bea Coach,bea@beta.edu,\n"
+    "c,Gamma Tech,Austin,TX,Southwest,captain,Gus,gus@gamma.edu,\n"
+    "d,Delta College,Mesa,AZ,Western,captain,Dee,dee@delta.edu,\n"
+)
+
+
+class StaffCreateTeamTests(TestCase):
+    def setUp(self):
+        self.organizer = west_organizer()
+        self.client.force_login(self.organizer)
+        # Registration closed: staff can still add teams.
+        Season.objects.filter(pk=Season.current().pk).update(registration_open=False)
+
+    def post_add(self, **overrides):
+        data = {
+            "school_name": "Lincoln University", "school_city": "Portland", "school_state": "CA",
+            "region": Region.objects.get(code="western").pk,
+            "captain_name": "Casey Captain", "captain_email": "captain@example.edu",
+            "coach_name": "Cory Coach", "coach_email": "coach@example.edu", "send_invites": "on",
+        }
+        data.update(overrides)
+        return self.client.post(reverse("admin:teams_team_add"), data)
+
+    def test_organizer_creates_team_and_captain_sets_up_account(self):
+        response = self.post_add()
+        team = Team.objects.get()
+        self.assertRedirects(response, reverse("admin:teams_team_change", args=[team.pk]))
+        self.assertEqual(team.state.slug, "pending")
+        self.assertIsNone(team.captain.user)
+        self.assertEqual(sorted(m.to[0] for m in mail.outbox), ["captain@example.edu", "coach@example.edu"])
+        self.assertTrue(AuditEvent.objects.filter(team=team, kind="team.created").exists())
+
+        captain_mail = next(m for m in mail.outbox if m.to == ["captain@example.edu"])
+        self.client.logout()
+        link = path_of(links_in(captain_mail)[0])
+        page = self.client.get(link)
+        self.assertContains(page, "Captain invitation")
+        self.assertNotContains(page, "decline")
+        self.client.post(link, {"action": "accept", "full_name": "Casey Captain",
+                                "password": PASSWORD, "password_confirm": PASSWORD})
+        captain = Team.objects.get().captain
+        self.assertTrue(captain.is_verified)
+        self.assertEqual(captain.user.email, "captain@example.edu")
+
+    def test_other_region_is_refused(self):
+        response = self.post_add(region=Region.objects.get(code="southwest").pk)
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(Team.objects.exists())
+
+    def test_no_emails_when_switched_off(self):
+        self.post_add(send_invites="")
+        self.assertEqual(len(mail.outbox), 0)
+
+    def test_viewer_cannot_add(self):
+        RoleMapping.objects.create(group_name="circus-viewers-x", role="viewer")
+        self.client.force_login(staff_user("v@wccomps.org", "circus-viewers-x"))
+        self.assertEqual(self.client.get(reverse("admin:teams_team_add")).status_code, 403)
+
+
+class CsvImportTests(TestCase):
+    def setUp(self):
+        self.organizer = west_organizer()
+        self.client.force_login(self.organizer)
+        self.url = reverse("admin:teams_team_import_csv")
+
+    def upload(self, text, step="preview", invites=True):
+        from django.core.files.uploadedfile import SimpleUploadedFile
+
+        data = {"step": step, "file": SimpleUploadedFile("teams.csv", text.encode())}
+        if invites:
+            data["send_invites"] = "on"
+        return self.client.post(self.url, data)
+
+    def test_template_download(self):
+        response = self.client.get(self.url + "?template=1")
+        self.assertEqual(response["Content-Type"], "text/csv")
+        self.assertIn(b"role,name,email", response.content)
+
+    def test_preview_creates_nothing_and_reports_errors(self):
+        response = self.upload(CSV)
+        self.assertEqual(Team.objects.count(), 0)
+        self.assertEqual(len(mail.outbox), 0)
+        results = {r.key: r for r in response.context["results"]}
+        self.assertTrue(results["a"].ok)
+        self.assertTrue(results["b"].ok)  # state name and region code accepted
+        self.assertIn("You can't add teams to Southwest.", results["c"].errors)
+        self.assertIn("No coach.", results["d"].errors)
+        self.assertEqual(response.context["ok_count"], 2)
+
+    def test_import_creates_valid_teams(self):
+        preview = self.upload(CSV)
+        response = self.client.post(self.url, {
+            "step": "import", "csv_text": preview.context["csv_text"], "send_invites": "on",
+        })
+        self.assertEqual(response.status_code, 200)  # stays on the page: some were skipped
+        alpha = Team.objects.get(school_name="Alpha College")
+        self.assertEqual(alpha.school_state, "CA")
+        roster = {m.email: m for m in alpha.members.all()}
+        self.assertTrue(roster["amy@alpha.edu"].is_graduate)
+        self.assertTrue(roster["abe@alpha.edu"].is_alternate)
+        self.assertEqual(Team.objects.get(school_name="Beta University").school_state, "NV")
+        self.assertEqual(Team.objects.count(), 2)
+        self.assertEqual(len(mail.outbox), 4)
+
+    def test_same_person_on_two_teams_in_one_file(self):
+        text = CSV.replace("bea@beta.edu", "al@alpha.edu")
+        results = {r.key: r for r in self.upload(text).context["results"]}
+        self.assertTrue(any("already on a team" in e for e in results["b"].errors))
+
+    def test_missing_columns(self):
+        response = self.upload("school,person\nx,y\n")
+        self.assertIn("Missing columns", str(response.context["form"].errors))
+
+
+class AdminAddTeamTests(TestCase):
+    def test_all_region_admin_can_add_and_import(self):
+        admin = User.objects.create_superuser(email="root@example.org", password=PASSWORD)
+        self.client.force_login(admin)
+        self.assertEqual(self.client.get(reverse("admin:teams_team_add")).status_code, 200)
+        listing = self.client.get(reverse("admin:teams_team_changelist"))
+        self.assertContains(listing, reverse("admin:teams_team_import_csv"))
+
+
+class ExportTests(TestCase):
+    def setUp(self):
+        self.organizer = west_organizer()
+        self.client.force_login(self.organizer)
+        self.team = services.register_team(Season.current(), registration(members=(
+            ("Ana", "ana@example.edu", None, {}, False, True),
+            ("Ben", "ben@example.edu", None, {}, True, False),
+        )))
+
+    def test_app_index_goes_to_team_list(self):
+        self.assertRedirects(self.client.get("/admin/teams/"), reverse("admin:teams_team_changelist"))
+
+    def test_roster_export_round_trips_through_import(self):
+        from . import csv_import
+
+        response = self.client.get(reverse("admin:teams_team_roster_csv", args=[self.team.pk]))
+        text = response.content.decode()
+        self.assertIn(f'{self.team.team_id}-roster.csv', response["Content-Disposition"])
+        self.assertIn("captain,Casey Captain,captain@example.edu", text)
+        self.assertIn("member,Ana,ana@example.edu,yes", text)
+        self.assertIn("alternate,Ben,ben@example.edu", text)
+        # The same file imports as a team (here it clashes, as the people are already registered).
+        result, reg = csv_import.build(self.team.team_id, list(csv_import.read(text).values())[0])
+        self.assertTrue(result.ok, result.errors)
+        self.assertEqual(reg.coach_email, "coach@example.edu")
+        self.assertEqual([m[4] for m in reg.members], [False, True])
+
+    def test_export_all_is_region_scoped(self):
+        services.register_team(Season.current(), registration(
+            school_name="Texas Tech", region=Region.objects.get(code="southwest"),
+            captain_email="tx@example.edu", coach_email="txc@example.edu"))
+        text = self.client.get(reverse("admin:teams_team_export_all_csv")).content.decode()
+        self.assertIn("Lincoln University", text)
+        self.assertNotIn("Texas Tech", text)
+        self.assertEqual(text.splitlines()[0].split(",")[:3], ["team", "school_name", "school_city"])

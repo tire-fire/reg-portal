@@ -1,0 +1,9 @@
+Hello {{ captain.full_name }},
+
+The {{ site_name }} organizers registered team {{ team.team_id }} for {{ team.school_name }} ({{ team.region }}) and listed you as the team's captain.
+
+As captain you manage the team's roster, details and documents. To confirm and set up your account, open:
+
+{{ link }}
+
+This link expires in 7 days. If this isn't you, reply to let the organizers know.

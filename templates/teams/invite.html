@@ -3,17 +3,22 @@
 <article>
   <header>
     <hgroup>
+      {% if is_captain %}
+      <h1>Captain invitation</h1>
+      <p>The organizers registered team <code>{{ team.team_id }}</code>, <strong>{{ team.school_name }}</strong>, with you as captain.</p>
+      {% else %}
       <h1>Coach invitation</h1>
-      <p><strong>{{ team.captain.full_name }}</strong> listed you as the coach for team <code>{{ team.team_id }}</code>, <strong>{{ team.school_name }}</strong>.</p>
+      <p><strong>{{ team.captain.full_name }}</strong> is captain of team <code>{{ team.team_id }}</code>, <strong>{{ team.school_name }}</strong>, which lists you as coach.</p>
+      {% endif %}
     </hgroup>
   </header>
-  <p>The coach is the team's point of contact with the organizers.</p>
+  <p>{% if is_captain %}As captain you manage the team's roster, details and documents.{% else %}The coach is the team's point of contact with the organizers.{% endif %}</p>
   <form method="post">{% csrf_token %}
     {% if existing %}<p><small>You already have an account as {{ coach.email }}. Accepting links it to this team.</small></p>{% endif %}
     {% include "form_fields.html" %}
     <div role="group">
-      <button type="submit" name="action" value="accept">Accept and become coach</button>
-      <button type="submit" name="action" value="decline" class="secondary outline" formnovalidate>This isn't me / decline</button>
+      <button type="submit" name="action" value="accept">Accept and become {% if is_captain %}captain{% else %}coach{% endif %}</button>
+      {% if not is_captain %}<button type="submit" name="action" value="decline" class="secondary outline" formnovalidate>This isn't me / decline</button>{% endif %}
     </div>
   </form>
 </article>

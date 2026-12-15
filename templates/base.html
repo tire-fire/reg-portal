@@ -6,14 +6,13 @@
   <meta name="color-scheme" content="light dark">
   <title>{% block title %}{{ portal_name }}{% endblock %}</title>
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@picocss/pico@2.1.1/css/pico.red.min.css">
-  <link rel="icon" type="image/png" sizes="32x32" href="{% static 'img/favicon-32.png' %}">
-  <link rel="icon" type="image/png" sizes="64x64" href="{% static 'img/favicon-64.png' %}">
-  <link rel="apple-touch-icon" href="{% static 'img/apple-touch-icon.png' %}">
+  {% if site_logo %}<link rel="icon" href="{% static site_logo %}">
+  <link rel="apple-touch-icon" href="{% static site_logo %}">{% endif %}
 </head>
 <body>
 <header class="container">
   <nav>
-    <ul><li><a href="{% url 'home' %}"><img src="{% static 'img/favicon-64.png' %}" alt="C.I.R.C.U.S. home" width="44" height="44"></a></li></ul>
+    <ul><li><a href="{% url 'home' %}">{% if site_logo %}<img src="{% static site_logo %}" alt="{{ portal_name }} home" width="44" height="44">{% else %}<strong>{{ portal_name }}</strong>{% endif %}</a></li></ul>
     <ul>
       <li><a href="{% url 'event_list' %}">Events</a></li>
       {% if user.is_authenticated %}
