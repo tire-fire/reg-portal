@@ -76,8 +76,8 @@ class UserAdmin(ModelAdmin):
             if not settings.LOCAL_STAFF_LOGIN:
                 messages.warning(
                     request,
-                    "Staff login is set to SSO only, so this account can't sign in until "
-                    "[auth] staff_login is local or both.",
+                    "Staff login is set to SSO only, so this account can't sign in until staff "
+                    "login is local or both (STAFF_LOGIN, or [auth] staff_login in portal.ini).",
                 )
 
     @admin.action(description="Email a set-password link")

@@ -1,5 +1,7 @@
 import logging
 
+import requests
+
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.contrib.auth.backends import BaseBackend, ModelBackend
@@ -94,6 +96,15 @@ def extract_groups(claims):
 
 class StaffOIDCBackend(OIDCAuthenticationBackend):
     """Generic OIDC login for staff, keyed on the (issuer, sub) pair."""
+
+    def authenticate(self, request, **kwargs):
+        try:
+            return super().authenticate(request, **kwargs)
+        except requests.RequestException as exc:
+            # e.g. a wrong client secret (invalid_client) or the provider being down: send the
+            # user to the "staff login failed" page instead of a 500, and log why.
+            logger.error("OIDC login failed talking to the provider: %s", exc)
+            return None
 
     def get_userinfo(self, access_token, id_token, payload):
         # Userinfo lacks `iss`, and some providers only put groups in the ID

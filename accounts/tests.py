@@ -220,3 +220,18 @@ class LocalStaffTests(TestCase):
         call_command("addstaff", "cmd@wccomps.org", "--group", "circus-org-west", "--no-email", stdout=out, stderr=StringIO())
         self.assertIn("/password/reset/", out.getvalue())
         self.assertEqual(User.objects.get(email="cmd@wccomps.org").staff_groups, ["circus-org-west"])
+
+
+@override_settings(**OIDC_SETTINGS, OIDC_OP_AUTHORIZATION_ENDPOINT="https://idp.test/authorize")
+class OIDCProviderErrorTests(TestCase):
+    def test_token_error_shows_failed_page_not_500(self):
+        from unittest import mock
+
+        import requests
+
+        backend = StaffOIDCBackend()
+        error = requests.HTTPError("Get Token Error (status: 400, body: invalid_client)")
+        with mock.patch("mozilla_django_oidc.auth.OIDCAuthenticationBackend.authenticate", side_effect=error), \
+                self.assertLogs("accounts.backends", "ERROR") as logs:
+            self.assertIsNone(backend.authenticate(None, code="x", state="y"))
+        self.assertIn("invalid_client", logs.output[0])
