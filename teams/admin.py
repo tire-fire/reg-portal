@@ -581,11 +581,11 @@ class TeamAdmin(ModelAdmin):
         # A team's members, documents and submissions are part of the team: whoever may delete
         # the team may delete them with it (their files go too), even without permission to
         # delete them one by one. Audit events aren't deleted at all; they outlive the team.
-        from competitions.models import Submission
+        from competitions.models import CompetitionEntry, Submission
         from documents.models import Document
 
         deleted, counts, perms_needed, protected = super().get_deleted_objects(objs, request)
-        owned = {str(model._meta.verbose_name) for model in (TeamMember, Document, Submission)}
+        owned = {str(model._meta.verbose_name) for model in (TeamMember, Document, Submission, CompetitionEntry)}
         return deleted, counts, perms_needed - owned, protected
 
     @transaction.atomic

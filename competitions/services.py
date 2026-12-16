@@ -1,4 +1,4 @@
-"""Competition rules: who takes part, who can submit, file checks and storing uploads."""
+"""Competition rules: who takes part, who manages what, the calendar, file checks and uploads."""
 
 import hashlib
 import zipfile
@@ -6,16 +6,15 @@ from dataclasses import dataclass
 
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
-from django.db.models import Q
 from django.urls import reverse
 
 from accounts.roles import ALL_REGIONS, Role, has_role, region_scope
 from core.emails import absolute_url
-from core.models import TeamState, log_event
+from core.models import Event, TeamState, log_event
 from teams import services as team_services
 from teams.models import Team
 
-from .models import FILE_TYPES, Competition, Submission, SubmissionSlot
+from .models import FILE_TYPES, Competition, CompetitionEntry, Submission, SubmissionSlot
 
 DEFAULT_STATES = ("registered", "playing")
 
@@ -50,9 +49,10 @@ def _eligible_state_ids(competition):
 
 
 def eligible_teams(competition):
+    """Entered teams in a state that takes part."""
     return (
-        Team.objects.filter(season=competition.season, state_id__in=_eligible_state_ids(competition))
-        .filter(Q(region__in=competition.regions.all()) | Q(pk__in=competition.extra_teams.all()))
+        Team.objects.filter(competition_entries__competition=competition,
+                            state_id__in=_eligible_state_ids(competition))
         .select_related("region", "state")
         .distinct()
         .order_by("region__name", "school_name")
@@ -64,28 +64,141 @@ def is_eligible(competition, team):
 
 
 def competitions_for_team(team):
-    """Competitions the team can see: published or archived, and the team takes part."""
+    """Competitions the team can see: published or archived, and the team is entered."""
     candidates = Competition.objects.filter(
-        season=team.season, status__in=[Competition.Status.PUBLISHED, Competition.Status.ARCHIVED],
-    ).filter(Q(regions=team.region) | Q(extra_teams=team)).distinct()
+        entries__team=team, status__in=[Competition.Status.PUBLISHED, Competition.Status.ARCHIVED],
+    ).distinct()
     return [c for c in candidates if team.state_id in _eligible_state_ids(c)]
+
+
+def teams_to_enter(competition):
+    """Teams from the competition's regions, in a state that takes part, not entered yet."""
+    return (
+        Team.objects.filter(season=competition.season, region__in=competition.regions.all(),
+                            state_id__in=_eligible_state_ids(competition))
+        .exclude(competition_entries__competition=competition)
+        .select_related("region", "state")
+        .distinct()
+        .order_by("region__name", "school_name")
+    )
+
+
+@transaction.atomic
+def enter_teams(competition, teams, *, actor, advanced_from=None):
+    """Enter teams (skipping any already entered). Returns the new entries."""
+    entries = []
+    for team in teams:
+        entry = CompetitionEntry(competition=competition, team=team, advanced_from=advanced_from, added_by=actor)
+        entry.full_clean(exclude=["added_by", "advanced_from"], validate_unique=False, validate_constraints=False)
+        saved, created = CompetitionEntry.objects.get_or_create(
+            competition=competition, team=team,
+            defaults={"advanced_from": advanced_from, "added_by": actor},
+        )
+        if created:
+            entries.append(saved)
+            how = f" (advanced from {advanced_from})" if advanced_from else ""
+            log_event("competition.entered", f"Entered in {competition}{how}.", team=team, actor=actor,
+                      competition=competition.pk)
+    return entries
+
+
+def advance_plan(child, teams):
+    """[(team, region to move it to or None, problem or "")] for advancing teams into child's parent."""
+    parent = child.parent
+    regions = list(parent.regions.all()) if parent else []
+    plan = []
+    for team in teams:
+        if parent is None:
+            plan.append((team, None, "This competition isn't part of another one."))
+        elif CompetitionEntry.objects.filter(competition=parent, team=team).exists():
+            plan.append((team, None, f"Already entered in {parent}."))
+        elif any(r.pk == team.region_id for r in regions):
+            plan.append((team, None, ""))
+        elif len(regions) == 1:
+            plan.append((team, regions[0], ""))  # e.g. Nationals: the team moves to that region
+        else:
+            plan.append((team, None, f"{parent} isn't for {team.region}, and it has "
+                                     f"{'no regions' if not regions else 'several'}: move the team first."))
+    return plan
+
+
+@transaction.atomic
+def advance(child, teams, *, actor):
+    """Enter teams from `child` in its parent, moving them to the parent's region if needed."""
+    parent = child.parent
+    plan = advance_plan(child, teams)
+    if any(problem for _, _, problem in plan):
+        raise ValidationError([f"{team.team_id}: {problem}" for team, _, problem in plan if problem])
+    for team, region, _ in plan:
+        if region is not None:
+            team_services.move_team(team, region, actor=actor, note=f"Advanced from {child} to {parent}")
+            team.refresh_from_db()
+    return enter_teams(parent, [team for team, _, _ in plan], actor=actor, advanced_from=child)
+
+
+# The public calendar ---------------------------------------------------------------------
+
+
+def sync_calendar(competition, *, create=False):
+    """Copy name, dates, type and regions onto the competition's calendar entry.
+
+    create=True makes an (unpublished) entry if it has none and it has a start date.
+    """
+    event = competition.calendar_event
+    if event is None:
+        if not (create and competition.starts_at):
+            return None
+        event = Event(is_published=False, all_day=True)
+    event.title = competition.name
+    event.category = competition.category
+    if competition.starts_at:  # without one, the entry keeps the dates it has
+        event.starts_at = competition.starts_at
+        event.ends_at = competition.ends_at
+    event.save()
+    event.regions.set(competition.regions.all())
+    if competition.calendar_event_id != event.pk:
+        competition.calendar_event = event
+        Competition.objects.filter(pk=competition.pk).update(calendar_event=event)
+    return event
 
 
 # Access ------------------------------------------------------------------------------
 
 
-def can_manage(user, competition):
-    """Organizers for every region the competition covers (or all regions), and Administrators."""
-    scope = region_scope(user, Role.ORGANIZER)
-    if scope is ALL_REGIONS:
-        return True
+def _manages_directly(scope, competition):
     regions = set(competition.regions.values_list("pk", flat=True)) if competition.pk else set()
     return bool(regions) and regions <= set(scope)
 
 
+def can_manage(user, competition):
+    """Organizers for every region the competition covers, or for one it's part of
+    (managing National CCDC means managing everything under it). Also all-region organizers."""
+    scope = region_scope(user, Role.ORGANIZER)
+    if scope is ALL_REGIONS:
+        return True
+    return any(_manages_directly(scope, c) for c in [competition, *competition.ancestors()])
+
+
+def manageable_ids(user, competitions=None):
+    """Ids of the competitions the user manages (all of them, or of `competitions`)."""
+    scope = region_scope(user, Role.ORGANIZER)
+    every = list((competitions if competitions is not None else Competition.objects.all())
+                 .prefetch_related("regions"))
+    if scope is ALL_REGIONS:
+        return {c.pk for c in every}
+    scope = set(scope)
+    direct = [c for c in Competition.objects.prefetch_related("regions")
+              if {r.pk for r in c.regions.all()} and {r.pk for r in c.regions.all()} <= scope]
+    prefixes = [c.tree_path for c in direct]
+    return {c.pk for c in every
+            if any(c.tree_path == p or c.tree_path.startswith(p + "/") for p in prefixes)}
+
+
 def can_view_submissions(user, competition, team):
-    """The team's captain and coaches, and Organizers for the team's region."""
-    return bool(team_services.member_role_for(user, team)) or has_role(user, Role.ORGANIZER, team.region)
+    """The team's captain and coaches, Organizers for the team's region, and whoever manages the
+    competition (so a Regionals' organizers keep its uploads after a team advances to Nationals)."""
+    return (bool(team_services.member_role_for(user, team)) or has_role(user, Role.ORGANIZER, team.region)
+            or (competition is not None and can_manage(user, competition)))
 
 
 def can_submit(user, competition, team):

@@ -1,0 +1,11 @@
+{% extends "admin/teams/team/_action_page.html" %}
+{% load unfold %}
+{% block intro %}
+    <div class="mb-6 flex flex-col gap-2">
+        {% component "unfold/components/text.html" %}Pick the teams that advance from <strong>{{ competition }}</strong> to <strong>{{ parent }}</strong>. They stay entered here too.{% endcomponent %}
+        {% for team, region, problem in plan %}{% if region or problem %}
+            {% component "unfold/components/text.html" %}{{ team.team_id }} – {{ team.school_name }}: {% if problem %}<strong>{{ problem }}</strong>{% else %}moves from {{ team.region }} to <strong>{{ region }}</strong> (Administrators only; it's saved on the team's timeline).{% endif %}{% endcomponent %}
+        {% endif %}{% endfor %}
+    </div>
+{% endblock %}
+{% block submit_label %}Advance teams{% endblock %}

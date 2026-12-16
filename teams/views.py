@@ -9,6 +9,8 @@ from django.core.cache import cache
 from django.http import Http404, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
+
+from core.emails import absolute_url
 from django.views.decorators.http import require_GET, require_POST
 
 from core.markdown import render_markdown
@@ -336,7 +338,8 @@ def roster_context(request, team):
         "coach_rows": services.coach_rows(request.user, team),
         "can_add_coach": services.can_add_coach(request.user, team),
         "join_url": (
-            request.build_absolute_uri(reverse("teams:join", args=[team.join_code]))
+            # The configured Base URL, like every emailed link, whichever hostname the coach is using.
+            absolute_url(reverse("teams:join", args=[team.join_code]))
             if can_edit and team.join_code else None
         ),
     }

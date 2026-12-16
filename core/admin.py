@@ -3,6 +3,7 @@ from django.contrib import admin
 from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.db.models import Count, Q
+from django.urls import reverse
 from django.utils.html import format_html
 from unfold.admin import ModelAdmin, TabularInline
 
@@ -329,6 +330,10 @@ class PortalSettingsAdmin(ModelAdmin):
             "description": "Every region uses these unless its region schedule says otherwise.",
             "fields": ["min_team_members", "max_team_members", "max_alternates", "max_graduates", "one_team_per_school", "min_coaches", "max_coaches"],
         }),
+        ("Links", {
+            "description": "The address used in every link the portal generates: emails, registration and join links.",
+            "fields": ["base_url"],
+        }),
         ("Notifications", {"fields": ["staff_notification_email"]}),
         ("Home page", {"fields": ["home_intro", "home_events_count"]}),
         ("Privacy", {
@@ -387,15 +392,16 @@ class AuditEventAdmin(ModelAdmin):
 
 @admin.register(EventCategory)
 class EventCategoryAdmin(ModelAdmin):
-    list_display = ["name", "color", "order"]
-    list_editable = ["order"]
+    list_display = ["name", "color", "is_competition_type", "order"]
+    list_editable = ["is_competition_type", "order"]
 
 
 @admin.register(Event)
 class EventAdmin(CsvAdminMixin, ModelAdmin):
     csv_spec = EventCsv
-    list_display = ["title", "category", "starts_at", "ends_at", "region_list", "is_published", "is_featured"]
-    list_filter = ["is_published", "is_featured", "category", "regions"]
+    list_display = ["title", "category", "starts_at", "ends_at", "region_list", "competition_link",
+                    "is_published", "is_featured"]
+    list_filter = ["is_published", "is_featured", "category", "regions", ("competition", admin.EmptyFieldListFilter)]
     list_editable = ["is_published", "is_featured"]
     search_fields = ["title", "summary", "location"]
     date_hierarchy = "starts_at"
@@ -409,3 +415,41 @@ class EventAdmin(CsvAdminMixin, ModelAdmin):
     @admin.display(description="Regions")
     def region_list(self, obj):
         return ", ".join(r.name for r in obj.regions.all()) or "All"
+
+    # A competition's calendar entry takes these from the competition.
+    COMPETITION_FIELDS = ["title", "category", "starts_at", "ends_at", "regions"]
+
+    def get_queryset(self, request):
+        return super().get_queryset(request).select_related("category", "competition").prefetch_related("regions")
+
+    def get_readonly_fields(self, request, obj=None):
+        fields = list(super().get_readonly_fields(request, obj))
+        if obj is not None and obj.linked_competition is not None:
+            fields += [*self.COMPETITION_FIELDS, "competition_link"]
+        return fields
+
+    def get_fieldsets(self, request, obj=None):
+        fieldsets = super().get_fieldsets(request, obj)
+        if obj is not None and obj.linked_competition is not None:
+            fieldsets = [("Competition", {
+                "description": "This is a competition's calendar entry. Change its name, dates, type and "
+                               "regions on the competition; the public text, link and visibility are set here.",
+                "fields": ["competition_link"],
+            }), *fieldsets]
+        return fieldsets
+
+    @admin.display(description="Competition")
+    def competition_link(self, obj):
+        competition = obj.linked_competition
+        if competition is None:
+            return "–"
+        return format_html('<a class="text-primary-600" href="{}">{}</a>',
+                           reverse("admin:competitions_competition_change", args=[competition.pk]), competition)
+
+    def save_related(self, request, form, formsets, change):
+        super().save_related(request, form, formsets, change)
+        competition = form.instance.linked_competition
+        if competition is not None:
+            from competitions.services import sync_calendar
+
+            sync_calendar(competition)

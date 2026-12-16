@@ -218,6 +218,16 @@ class EventCsv(CsvSpec):
         event.full_clean()
         event.save()
 
+        competition = event.linked_competition
+        if competition is not None:
+            # Title, dates, category and regions belong to the competition: put them back.
+            from competitions.services import sync_calendar
+
+            sync_calendar(competition)
+            warnings.append(f"This is {competition}'s calendar entry: its title, dates, category and regions "
+                            "come from the competition, so only the other columns were used.")
+            return event, created, warnings
+
         codes = [c.strip() for c in row.get("region", "").replace(",", ";").split(";") if c.strip()]
         regions = [find_region(c) for c in codes]
         if not created and {r.pk for r in regions} == set(event.regions.values_list("pk", flat=True)):

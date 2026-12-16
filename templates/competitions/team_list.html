@@ -8,7 +8,7 @@
 {% for competition, window, done, total in rows %}
 <article>
   <header><h2><a href="{% url 'competitions:team_detail' team.team_id competition.pk %}">{{ competition.name }}</a></h2></header>
-  <p>{{ competition.get_kind_display }}{% if competition.deadline %} · Deadline {{ competition.deadline|date:"M j, Y g:i A T" }}{% endif %}</p>
+  <p>{{ competition.category|default:"Competition" }}{% if competition.deadline %} · Deadline {{ competition.deadline|date:"M j, Y g:i A T" }}{% endif %}</p>
   <p>{{ done }} of {{ total }} uploaded. {% if window.0 %}{{ window.1|default:"Submissions are open." }}{% else %}{{ window.1 }}{% endif %}</p>
 </article>
 {% empty %}

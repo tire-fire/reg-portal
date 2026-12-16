@@ -214,15 +214,45 @@ class CcdcCalendarTests(TestCase):
         self.assertEqual((national.starts_at.date().isoformat(), national.ends_at.date().isoformat()),
                          ("2027-05-07", "2027-05-08"))
         self.assertIn("Lucas Oil Stadium", national.location)
-        self.assertEqual(national.regions.count(), 0)  # all regions
+        # Now National CCDC's calendar entry: in the Nationals region (every region's view still lists it).
+        self.assertEqual([r.code for r in national.regions.all()], ["nationals"])
         wr = Event.objects.get(title="WRCCDC Regionals")
         self.assertEqual([r.code for r in wr.regions.all()], ["western"])
         shared = Event.objects.get(title="MA/MW/RM Invitational 1")
         self.assertEqual(sorted(r.code for r in shared.regions.all()),
                          ["mid-atlantic", "mid-west", "rocky-mountain"])
         self.assertEqual(Event.objects.filter(category__name="Invitational").count(), 11)
-        self.assertEqual(Event.objects.filter(category__name="Qualifier").count(), 7)
+        self.assertEqual(Event.objects.filter(category__name="Qualifier").count(), 6)
+        self.assertEqual(Event.objects.filter(category__name="Wildcard").count(), 1)  # MWCCDC Wildcard
         self.assertEqual(Event.objects.filter(category__name="Regional").count(), 5)
+
+    def test_calendar_competitions_become_a_tree(self):
+        from competitions.models import Competition
+
+        self.assertEqual(Competition.objects.filter(calendar_event__isnull=False).count(), 24)
+        national = Competition.objects.get(name="National CCDC")
+        self.assertIsNone(national.parent)
+        wr = Competition.objects.get(name="WRCCDC Regionals")
+        self.assertEqual(wr.parent, national)
+        self.assertEqual(Competition.objects.get(name="WRCCDC Invitational 3").parent, wr)
+        self.assertEqual(Competition.objects.get(name="MWCCDC Wildcard").category.name, "Wildcard")
+        # Shared by three regions, so it's part of National CCDC rather than one region's Regionals.
+        self.assertEqual(Competition.objects.get(name="MA/MW/RM Invitational 2").parent, national)
+        self.assertTrue(all(c.status == Competition.Status.DRAFT for c in Competition.objects.all()))
+        self.assertFalse(Competition.objects.filter(entries__isnull=False).exists())
+
+    def test_region_view_lists_what_its_competitions_lead_to(self):
+        from core.models import Event
+
+        listing = self.client.get(reverse("event_list"), {"region": "western"})
+        self.assertContains(listing, "WRCCDC Regionals")
+        self.assertContains(listing, "National CCDC")
+        self.assertNotContains(listing, "PRCCDC Regionals")
+        national = self.client.get(reverse("event_detail", args=[Event.objects.get(title="National CCDC").pk]))
+        self.assertContains(national, "Leading up to it")
+        self.assertContains(national, "WRCCDC Regionals")
+        wr = self.client.get(reverse("event_detail", args=[Event.objects.get(title="WRCCDC Regionals").pk]))
+        self.assertContains(wr, "Part of")
 
 
 class RegionScheduleSeedTests(TestCase):
@@ -544,3 +574,22 @@ class PrivacyRequestTests(TestCase):
 
         with self.assertRaises(CommandError):
             call_command("privacy_purge_season", CoreSeason.current().code, "--yes")
+
+
+class SiteUrlCacheTests(TestCase):
+    def test_links_dont_query_portal_settings_each_time(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        from core.models import PortalSettings, site_url
+
+        site_url()
+        with CaptureQueriesContext(connection) as queries:
+            for _ in range(5):
+                site_url()
+        self.assertFalse([q for q in queries.captured_queries if "portalsettings" in q["sql"]])
+        portal = PortalSettings.load()
+        portal.base_url = "https://example.test"
+        with self.settings(ALLOWED_HOSTS=["example.test"]):
+            portal.save()
+            self.assertEqual(site_url(), "https://example.test")

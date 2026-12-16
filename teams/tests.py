@@ -5,13 +5,13 @@ from unittest.mock import patch
 
 from django.core import mail
 from django.core.cache import cache
-from django.core.exceptions import PermissionDenied
+from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import connections, transaction
-from django.test import TestCase, TransactionTestCase, skipUnlessDBFeature
+from django.test import TestCase, TransactionTestCase, override_settings, skipUnlessDBFeature
 from django.urls import reverse
 
 from accounts.models import RoleMapping, User
-from core.models import AuditEvent, PaymentPage, Region, Season, TeamState, TeamTransition
+from core.models import AuditEvent, PaymentPage, PortalSettings, Region, Season, TeamState, TeamTransition
 
 from . import services, team_ids
 from .forms import SCHOOL_REGISTERED
@@ -1186,6 +1186,36 @@ class JoinLinkTests(TestCase):
         self.client.force_login(self.captain)
         response = self.client.get(reverse("teams:dashboard"))
         self.assertContains(response, self.url)
+
+    @override_settings(SITE_URL="https://registration.ccdc.io", ALLOWED_HOSTS=["reg.wccomps.org"])
+    def test_link_uses_site_url_not_the_visited_host(self):
+        self.client.force_login(self.captain)
+        response = self.client.get(reverse("teams:dashboard"), HTTP_HOST="reg.wccomps.org", secure=True)
+        self.assertContains(response, "https://registration.ccdc.io" + self.url)
+        self.assertNotContains(response, "https://reg.wccomps.org" + self.url)
+
+    @override_settings(SITE_URL="https://reg.wccomps.org", ALLOWED_HOSTS=["reg.wccomps.org", "registration.ccdc.io"])
+    def test_base_url_setting_wins_over_site_url(self):
+        portal = PortalSettings.load()
+        portal.base_url = "https://registration.ccdc.io/"
+        portal.full_clean()
+        portal.save()
+        self.assertEqual(portal.base_url, "https://registration.ccdc.io")
+        self.client.force_login(self.captain)
+        response = self.client.get(reverse("teams:dashboard"), HTTP_HOST="reg.wccomps.org", secure=True)
+        self.assertContains(response, "https://registration.ccdc.io" + self.url)
+        self.assertTrue(Region.objects.first().registration_url().startswith("https://registration.ccdc.io/"))
+        portal.base_url = ""
+        portal.save()
+        self.assertTrue(Region.objects.first().registration_url().startswith("https://reg.wccomps.org/"))
+
+    @override_settings(ALLOWED_HOSTS=["reg.wccomps.org"])
+    def test_base_url_must_be_a_host_the_portal_answers_on(self):
+        portal = PortalSettings.load()
+        for bad in ("https://elsewhere.example", "https://reg.wccomps.org/path"):
+            portal.base_url = bad
+            with self.assertRaises(ValidationError):
+                portal.full_clean()
 
     def test_member_joins_with_their_answers(self):
         response = self.client.get(self.url)
