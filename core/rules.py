@@ -90,7 +90,7 @@ def registration_open(rules, now=None):
 
 def open_regions(season, now=None):
     """[(region, rules)] teams can register into right now, in display order."""
-    if season is None or not season.registration_open:
+    if season is None or not season.can_register:
         return []
     portal = PortalSettings.load()
     schedules = {s.region_id: s for s in RegionSchedule.objects.filter(season=season)}

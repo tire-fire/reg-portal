@@ -1,8 +1,13 @@
 import re
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+from unittest.mock import patch
 
 from django.core import mail
 from django.core.cache import cache
-from django.test import TestCase
+from django.core.exceptions import PermissionDenied
+from django.db import connections, transaction
+from django.test import TestCase, TransactionTestCase, skipUnlessDBFeature
 from django.urls import reverse
 
 from accounts.models import RoleMapping, User
@@ -72,19 +77,79 @@ class TeamIdTests(TestCase):
         self.assertEqual(team_ids.find_in_text(subject), [team_id])
         self.assertEqual(team_ids.find_in_text("C26-22223"), [])  # bad check char
 
+    def test_letter_season_codes(self):
+        for code in ("CD27", "cd27", "AB12CD"):
+            team_id = team_ids.make_team_id(code)
+            self.assertTrue(team_id.startswith(f"C{code.upper()}-"), team_id)
+            self.assertTrue(team_ids.is_valid(team_id), team_id)
+            self.assertEqual(team_ids.find_in_text(f"Re: {team_id} roster"), [team_id])
+
+
+class SeasonCodeTests(TestCase):
+    def test_codes_are_two_to_six_letters_or_numbers(self):
+        from django.core.exceptions import ValidationError
+
+        for code in ("27", "CD27", "C25O", "AB12CD", "WRCCDC"):
+            Season(name=f"Season {code}", code=code).full_clean()
+        for code in ("C", "CD-27", "CD 27", "ABCDEFG", "CD27É"):
+            with self.subTest(code=code), self.assertRaises(ValidationError):
+                Season(name=f"Season {code}", code=code).full_clean()
+
+    def test_letter_code_season_can_register(self):
+        season = Season.current()
+        season.code = "CD27"
+        season.save()
+        self.assertTrue(season.can_register)
+        team = services.register_team(season, registration())
+        self.assertTrue(team.team_id.startswith("CCD27-"))
+
+
+@skipUnlessDBFeature("has_select_for_update")
+class ConcurrentRegistrationTests(TransactionTestCase):
+    serialized_rollback = True
+
+    def test_only_one_team_can_claim_the_same_coach(self):
+        start = Barrier(2)
+
+        def register(n):
+            try:
+                reg = registration(school_name=f"School {n}", captain_email=f"{n}@example.edu")
+                start.wait(timeout=5)
+                services.register_team(Season.current(), reg)
+                return "registered"
+            except TeamRuleError as exc:
+                return str(exc)
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(register, (1, 2)))
+        self.assertEqual(results.count("registered"), 1)
+        self.assertIn("already on a team", " ".join(results))
+        self.assertEqual(TeamMember.objects.filter(email="coach@example.edu").count(), 1)
+
 
 class RegistrationTests(TestCase):
     def setUp(self):
         self.season = Season.current()
 
     def test_registers_pending_team_and_emails_captain_and_coach(self):
-        team = services.register_team(self.season, registration())
+        with self.captureOnCommitCallbacks(execute=True):
+            team = services.register_team(self.season, registration())
+            self.assertFalse(mail.outbox)
+        self.assertIsNotNone(team.coach.invited_at)
         self.assertEqual(team.state.slug, "pending")
         self.assertTrue(team_ids.is_valid(team.team_id))
         self.assertEqual(team.captain.user.email, "captain@example.edu")
         self.assertIsNone(team.coach.user)
         self.assertEqual(sorted(m.to[0] for m in mail.outbox), ["captain@example.edu", "coach@example.edu"])
         self.assertTrue(AuditEvent.objects.filter(team=team, kind="team.registered").exists())
+
+    def test_registration_rollback_sends_no_links(self):
+        with self.captureOnCommitCallbacks(execute=True), transaction.atomic():
+            services.register_team(self.season, registration())
+            transaction.set_rollback(True)
+        self.assertFalse(mail.outbox)
 
     def test_email_used_once_per_season_until_archived(self):
         first = services.register_team(self.season, registration())
@@ -115,7 +180,8 @@ class RegistrationTests(TestCase):
 class VerificationFlowTests(TestCase):
     def setUp(self):
         self.season = Season.current()
-        self.team = services.register_team(self.season, registration())
+        with self.captureOnCommitCallbacks(execute=True):
+            self.team = services.register_team(self.season, registration())
         self.captain_link, self.coach_link = None, None
         for message in mail.outbox:
             link = path_of(links_in(message)[0])
@@ -139,11 +205,12 @@ class VerificationFlowTests(TestCase):
         settings.save()
 
         self.client.get(self.captain_link)
-        response = self.client.post(
-            self.coach_link,
-            {"action": "accept", "full_name": "Cory Coach", "password": PASSWORD,
-             "password_confirm": PASSWORD},
-        )
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.post(
+                self.coach_link,
+                {"action": "accept", "full_name": "Cory Coach", "password": PASSWORD,
+                 "password_confirm": PASSWORD},
+            )
         self.assertRedirects(response, f"/team/?team={self.team.team_id}", fetch_redirect_response=False)
         self.team.refresh_from_db()
         self.assertTrue(self.team.coach.is_verified)
@@ -151,11 +218,35 @@ class VerificationFlowTests(TestCase):
         self.assertIsNotNone(self.team.ready_notified_at)
         self.assertEqual([m.to for m in mail.outbox], [["staff@wccomps.org"]])
 
+    def test_concurrent_account_creation_does_not_sign_in_existing_user(self):
+        accept = services.accept_invite
+
+        def create_account_then_accept(coach, **kwargs):
+            staff_user(coach.email, "circus-organizers")
+            return accept(coach, **kwargs)
+
+        with patch.object(services, "accept_invite", create_account_then_accept):
+            response = self.client.post(self.coach_link, {
+                "action": "accept", "full_name": "Coach", "password": PASSWORD, "password_confirm": PASSWORD,
+            })
+        self.assertRedirects(response, reverse("accounts:login"))
+        self.assertNotIn("_auth_user_id", self.client.session)
+        self.assertTrue(self.team.coach.user.is_sso)
+
     def test_coach_declines_and_captain_is_told(self):
-        self.client.post(self.coach_link, {"action": "decline"})
+        with self.captureOnCommitCallbacks(execute=True):
+            self.client.post(self.coach_link, {"action": "decline"})
         self.team.refresh_from_db()
         self.assertIsNotNone(self.team.coach.declined_at)
         self.assertEqual(mail.outbox[0].to, ["captain@example.edu"])
+
+    def test_resend_cannot_reclaim_email_from_another_team(self):
+        coach = self.team.coach
+        services.decline_coach_invite(coach)
+        services.register_team(self.season, registration(school_name="Other", captain_email="other@example.edu"))
+        with self.assertRaisesMessage(TeamRuleError, "already on a team"):
+            services.resend(coach)
+        self.assertIsNotNone(self.team.coach.declined_at)
 
     def test_changing_coach_invalidates_old_link(self):
         services.change_coach(self.team, full_name="New Coach", email="new@example.edu")
@@ -221,6 +312,17 @@ class TransitionTests(TestCase):
         self.assertEqual(self.team.state.slug, "registered")
         event = AuditEvent.objects.get(team=self.team, kind="team.state_changed")
         self.assertIn("Paying on site", event.message)
+
+    def test_stale_transition_and_roster_are_rechecked(self):
+        stale = Team.objects.select_related("state").get(pk=self.team.pk)
+        TeamTransition.objects.filter(pk=self.approve.pk).update(
+            check_verified=False, check_payment=False, check_roster=False, require_reason=True,
+        )
+        with self.assertRaisesMessage(TeamRuleError, "reason is required"):
+            services.apply_transition(self.team, self.approve, actor=self.organizer, override=True)
+        services.apply_transition(self.team, self.approve, actor=self.organizer, reason="Reviewed")
+        with self.assertRaises(PermissionDenied):
+            services.add_member(stale, full_name="Late", email="late@example.edu", actor=stale.captain.user)
 
     def test_clean_approval(self):
         for member in (self.team.captain, self.team.coach):
@@ -782,7 +884,8 @@ class StaffCreateTeamTests(TestCase):
         return self.client.post(reverse("admin:teams_team_add"), data)
 
     def test_organizer_creates_team_and_captain_sets_up_account(self):
-        response = self.post_add()
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.post_add()
         team = Team.objects.get()
         self.assertRedirects(response, reverse("admin:teams_team_change", args=[team.pk]))
         self.assertEqual(team.state.slug, "pending")
@@ -808,7 +911,8 @@ class StaffCreateTeamTests(TestCase):
         self.assertFalse(Team.objects.exists())
 
     def test_no_emails_when_switched_off(self):
-        self.post_add(send_invites="")
+        with self.captureOnCommitCallbacks(execute=True):
+            self.post_add(send_invites="")
         self.assertEqual(len(mail.outbox), 0)
 
     def test_viewer_cannot_add(self):
@@ -849,9 +953,10 @@ class CsvImportTests(TestCase):
 
     def test_import_creates_valid_teams(self):
         preview = self.upload(CSV)
-        response = self.client.post(self.url, {
-            "step": "import", "csv_text": preview.context["csv_text"], "send_invites": "on",
-        })
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.post(self.url, {
+                "step": "import", "csv_text": preview.context["csv_text"], "send_invites": "on",
+            })
         self.assertEqual(response.status_code, 200)  # stays on the page: some were skipped
         alpha = Team.objects.get(school_name="Alpha College")
         self.assertEqual(alpha.school_state, "CA")
@@ -959,10 +1064,11 @@ class RegisterPageRowsTests(TestCase):
         self.assertContains(response, "members-__prefix__-full_name")
 
     def test_two_coaches_are_both_invited(self):
-        response = self.post(
-            coaches=[("Sam", "sam@example.edu"), ("Pat", "pat@example.edu")],
-            members=[("Ann", "ann@example.edu")],
-        )
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.post(
+                coaches=[("Sam", "sam@example.edu"), ("Pat", "pat@example.edu")],
+                members=[("Ann", "ann@example.edu")],
+            )
         self.assertEqual(response.status_code, 302)
         team = Team.objects.get()
         self.assertEqual([c.email for c in team.coaches], ["sam@example.edu", "pat@example.edu"])
@@ -1003,10 +1109,11 @@ class CoachRulesTests(TestCase):
 
     def test_captain_adds_a_second_coach(self):
         self.client.force_login(self.captain)
-        response = self.client.post(
-            reverse("teams:coach_add", args=[self.team.team_id]),
-            {"full_name": "Second Coach", "email": "second@example.edu"},
-        )
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.post(
+                reverse("teams:coach_add", args=[self.team.team_id]),
+                {"full_name": "Second Coach", "email": "second@example.edu"},
+            )
         self.assertEqual(response.status_code, 302)
         team = Team.objects.get(pk=self.team.pk)
         self.assertEqual(len(team.coaches), 2)

@@ -1,8 +1,14 @@
+from django import forms
 from django.contrib import admin
+from django.core.exceptions import ValidationError
+from django.db import transaction
+from django.db.models import Count, Q
 from django.utils.html import format_html
+from unfold.admin import ModelAdmin, TabularInline
 
 from accounts.roles import ALL_REGIONS, Role, has_role, region_scope
-from unfold.admin import ModelAdmin, TabularInline
+from teams import services
+from teams.models import TeamMember
 
 from .csv_specs import EventCsv, RegionCsv, RegionScheduleCsv
 from .csv_tools import CsvAdminMixin
@@ -22,10 +28,28 @@ from .models import (
 )
 
 
+def _lock_admin_seasons():
+    # Teams can enter a state in any season, so lock before binding either admin form.
+    services.lock_seasons(Season.objects.values_list("pk", flat=True))
+
+
 @admin.register(Season)
 class SeasonAdmin(ModelAdmin):
     list_display = ["name", "code", "is_current", "registration_open"]
     list_editable = ["is_current", "registration_open"]
+
+    def changelist_view(self, request, extra_context=None):
+        if request.method == "POST" and "_save" in request.POST and self.has_change_permission(request):
+            with transaction.atomic():
+                _lock_admin_seasons()
+                return super().changelist_view(request, extra_context)
+        return super().changelist_view(request, extra_context)
+
+    def save_model(self, request, obj, form, change):
+        if change and "code" not in form.fields:
+            obj.save(update_fields=form.changed_data)
+        else:
+            super().save_model(request, obj, form, change)
 
 
 def registration_link(region, *, full=False):
@@ -64,6 +88,14 @@ class RegionAdmin(CsvAdminMixin, ModelAdmin):
             fieldsets = [(None, {"fields": ["name", "code", "states"]}), *fieldsets[1:]]
         return fieldsets
 
+    def get_deleted_objects(self, objs, request):
+        from accounts.models import RoleMapping
+
+        deleted, counts, missing_perms, protected = super().get_deleted_objects(objs, request)
+        mappings = RoleMapping.objects.filter(regions__in=[obj.pk for obj in objs]).distinct()
+        protected.extend(f"Role mapping: {mapping}" for mapping in mappings)
+        return deleted, counts, missing_perms, protected
+
     @admin.display(description="Registration link")
     def link(self, obj):
         return registration_link(obj)
@@ -93,12 +125,47 @@ class TransitionInline(TabularInline):
     ]
 
 
+class TeamStateForm(forms.ModelForm):
+    def clean_blocks_emails(self):
+        blocks_emails = self.cleaned_data["blocks_emails"]
+        if blocks_emails and self.instance.pk and not self.instance.blocks_emails:
+            in_state = Q(team__state_id=self.instance.pk)
+            conflicts = (
+                TeamMember.objects.filter(in_state | Q(team__state__blocks_emails=True))
+                .filter(declined_at__isnull=True)
+                .order_by()
+                .values("team__season_id", "email")
+                .annotate(teams=Count("team_id", distinct=True), in_state=Count("pk", filter=in_state))
+                .filter(teams__gt=1, in_state__gt=0)
+            )
+            if conflicts.exists():
+                raise ValidationError(
+                    "This state cannot block emails while its teams share an email with "
+                    "another active team in the same season."
+                )
+        return blocks_emails
+
+
 @admin.register(TeamState)
 class TeamStateAdmin(ModelAdmin):
+    form = TeamStateForm
     list_display = ["name", "team_label", "order", "is_initial", "blocks_emails", "roster_locked"]
     list_editable = ["order"]
     prepopulated_fields = {"slug": ["name"]}
     inlines = [TransitionInline]
+
+    def changeform_view(self, request, object_id=None, form_url="", extra_context=None):
+        if request.method == "POST" and object_id is not None and self.has_change_permission(request):
+            with transaction.atomic():
+                _lock_admin_seasons()
+                return super().changeform_view(request, object_id, form_url, extra_context)
+        return super().changeform_view(request, object_id, form_url, extra_context)
+
+    def save_model(self, request, obj, form, change):
+        if change and "blocks_emails" not in form.fields:
+            obj.save(update_fields=["order"])
+        else:
+            super().save_model(request, obj, form, change)
 
 
 @admin.register(TeamTransition)

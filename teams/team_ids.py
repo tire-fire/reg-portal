@@ -1,4 +1,4 @@
-"""Team IDs look like C26-7F3KQ: season code, 4 random characters, 1 check character.
+"""Team IDs look like CCD27-7F3KQ: "C", the season code, 4 random characters, 1 check character.
 
 The alphabet leaves out 0/O, 1/I/L so IDs survive being read aloud or typed
 from a printout. The check character catches single typos and most adjacent
@@ -10,7 +10,8 @@ import secrets
 
 ALPHABET = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"
 BODY_LENGTH = 4
-PATTERN = re.compile(r"\bC(\d{2,4})-([" + ALPHABET + r"]{5})\b", re.IGNORECASE)
+# Season codes are 2 to 6 letters or numbers (core.models.Season.has_valid_code).
+PATTERN = re.compile(r"\bC([0-9A-Z]{2,6})-([" + ALPHABET + r"]{5})\b", re.IGNORECASE | re.ASCII)
 
 
 def check_char(body):
@@ -20,7 +21,7 @@ def check_char(body):
 
 def make_team_id(season_code):
     body = "".join(secrets.choice(ALPHABET) for _ in range(BODY_LENGTH))
-    return f"C{season_code}-{body}{check_char(body)}"
+    return f"C{season_code.upper()}-{body}{check_char(body)}"
 
 
 def is_valid(team_id):

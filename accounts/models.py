@@ -2,6 +2,8 @@ from django.contrib.auth.base_user import AbstractBaseUser, BaseUserManager
 from django.contrib.auth.models import PermissionsMixin
 from django.db import models
 from django.db.models import Q
+from django.db.models.signals import pre_delete
+from django.dispatch import receiver
 from django.utils import timezone
 
 
@@ -123,3 +125,12 @@ class RoleMapping(models.Model):
 
     def __str__(self):
         return f"{self.group_name} → {self.get_role_display()}"
+
+
+@receiver(pre_delete, sender="core.Region")
+def protect_role_mapping_regions(sender, instance, using, **kwargs):
+    # Lock against concurrent FK inserts before Django cascades through the join table.
+    sender._base_manager.using(using).select_for_update().filter(pk=instance.pk).exists()
+    mappings = list(RoleMapping.objects.using(using).filter(regions=instance))
+    if mappings:
+        raise models.ProtectedError("This region is used by role mappings.", mappings)

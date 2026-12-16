@@ -143,8 +143,7 @@ def register(request, code=None):
                 login(request, team.captain.user, backend="accounts.backends.LocalBackend")
             messages.success(
                 request,
-                f"Team {team.team_id} registered. Check your email to verify your address."
-                + (" We've also emailed your coaches." if team.coaches else ""),
+                f"Team {team.team_id} registered. Check your email and resend missing links from Team Info.",
             )
             return redirect(f"{reverse('teams:dashboard')}?team={team.team_id}")
 
@@ -176,7 +175,7 @@ def register_check(request):
     make bulk lookups of who is registered impractical.
     """
     season = Season.current()
-    if season is None or not season.registration_open:
+    if season is None or not season.can_register:
         return JsonResponse({"status": "ok"})
 
     key = "register-check:" + request.META.get("REMOTE_ADDR", "")
@@ -220,7 +219,10 @@ def verify(request, token):
     if member.kind == TeamMember.Kind.COACH and member.user is None:
         # A coach without an account needs to set a password first.
         return redirect("teams:invite", token)
-    services.mark_verified(member, member.user)
+    try:
+        services.mark_verified(member, member.user)
+    except TeamRuleError:
+        return render(request, "teams/link_invalid.html", status=400)
     messages.success(request, f"Thanks, {member.email} is verified.")
     if request.user.is_authenticated:
         return redirect(f"{reverse('teams:dashboard')}?team={member.team.team_id}")
@@ -254,14 +256,13 @@ def invite(request, token):
                 services.decline_coach_invite(coach)
                 return render(request, "teams/invite_declined.html", {"team": team})
             if action == "accept" and form.is_valid():
-                user = services.accept_coach_invite(
+                user, created = services.accept_invite(
                     coach,
                     full_name=form.cleaned_data["full_name"],
                     password=form.cleaned_data.get("password"),
-                    user=existing,
                     answers=form.collected_answers,
                 )
-                if existing is None:
+                if created:
                     login(request, user, backend="accounts.backends.LocalBackend")
                     messages.success(request, f"Welcome! You're now the {role} for {team.team_id}.")
                     return redirect(f"{reverse('teams:dashboard')}?team={team.team_id}")
@@ -482,7 +483,7 @@ def member_resend(request, team_id, member_id):
         raise PermissionDenied
     try:
         services.resend(member, actor=request.user)
-        messages.success(request, f"Sent a new link to {member.email}.")
+        messages.success(request, f"Requested a new link for {member.email}.")
     except TeamRuleError as exc:
         messages.error(request, str(exc))
     return back_to_team(request, team)
@@ -501,7 +502,7 @@ def coach_change(request, team_id, member_id):
         except TeamRuleError as exc:
             form.add_error(None, str(exc))
         else:
-            messages.success(request, "Coach changed. We've emailed them an invitation.")
+            messages.success(request, "Coach changed. An invitation was requested.")
             return back_to_team(request, team)
     return render(
         request, "teams/coach_form.html",
@@ -521,7 +522,7 @@ def coach_add(request, team_id):
         except TeamRuleError as exc:
             form.add_error(None, str(exc))
         else:
-            messages.success(request, "Coach added. We've emailed them an invitation.")
+            messages.success(request, "Coach added. An invitation was requested.")
             return back_to_team(request, team)
     return render(request, "teams/coach_form.html", {"team": team, "form": form, "title": "Add coach"})
 
@@ -569,7 +570,7 @@ def join(request, code):
     form = RequiredMemberForm(request.POST or None, **flag_kwargs(team))
     if request.method == "POST" and roster_open and not full and form.is_valid():
         try:
-            member = services.join_team(team, answers=form.collected_answers, **form.details)
+            member = services.add_member(team, via_join_link=True, answers=form.collected_answers, **form.details)
         except TeamRuleError as exc:
             form.add_error(None, str(exc))
         else:

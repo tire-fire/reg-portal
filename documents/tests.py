@@ -120,9 +120,10 @@ class RosterOverrideTests(TestCase):
 
     def test_deadline_locks_and_reopen_unlocks(self):
         self.assertFalse(team_services.can_edit_roster(self.captain, self.team))
-        team_services.set_roster_override(
-            self.team, Team.RosterOverride.OPEN, until=timezone.now() + timedelta(days=2), reason="Late add"
-        )
+        with self.captureOnCommitCallbacks(execute=True):
+            team_services.set_roster_override(
+                self.team, Team.RosterOverride.OPEN, until=timezone.now() + timedelta(days=2), reason="Late add"
+            )
         self.assertTrue(team_services.can_edit_roster(self.captain, self.team))
         self.assertIn("Roster update", mail.outbox[-1].subject)
         self.assertTrue(self.team.events.filter(kind="roster.override", message__contains="Late add").exists())

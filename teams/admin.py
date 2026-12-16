@@ -6,11 +6,13 @@ the same rules as the team-facing pages (teams.services) and is logged to the
 team's timeline.
 """
 
-from django import forms
 from datetime import timedelta
+from itertools import chain
 
+from django import forms
 from django.contrib import admin, messages
 from django.core.exceptions import PermissionDenied, ValidationError
+from django.db import transaction
 from django.db.models import Count, Q
 from django.forms.models import BaseInlineFormSet
 from django.http import HttpResponse
@@ -60,6 +62,8 @@ class AnswersModelForm(forms.ModelForm):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        if isinstance(self.instance, TeamMember) and self.instance.can_log_in and "email" in self.fields:
+            self.fields["email"].disabled = True
         answers = self.instance.answers or {}
         for q in self.questions:
             if q.key in answers:
@@ -95,37 +99,52 @@ class MemberFormSet(BaseInlineFormSet):
 
     def clean(self):
         super().clean()
+        if any(self.errors):
+            return
         team = self.instance
-        emails, flags = set(), []
-        for form in self.forms:
-            if not getattr(form, "cleaned_data", None):
-                continue
-            member = form.instance
-            kind = member.kind if member.pk else TeamMember.Kind.MEMBER
+        # Omitted rows are untouched. Only explicit deletions free a slot or email.
+        current = {member.pk: member for member in team.members.all()}
+        submitted = set()
+        stale_roster = "The roster changed. Reload the team before editing it."
+        for form in self.initial_forms:
+            pk = form.instance.pk
+            if pk not in current or pk in submitted:
+                raise ValidationError(stale_roster)
+            submitted.add(pk)
             if self.can_delete and self._should_delete_form(form):
-                if kind != TeamMember.Kind.MEMBER:
+                if current[pk].can_log_in:
                     raise ValidationError(
                         "The captain and coaches can't be removed here. Use the team's coach pages instead."
                     )
+                del current[pk]
+
+        emails = {member.email for member in current.values()}
+        flags = [
+            (member.is_alternate and not member.can_log_in, member.is_graduate)
+            for member in current.values()
+            if member.pk not in submitted and member.kind != TeamMember.Kind.COACH
+        ]
+        # Keep the same write order as save_formset: deletions, additions, edits.
+        for form in chain(self.extra_forms, self.initial_forms):
+            if not form.cleaned_data or (self.can_delete and self._should_delete_form(form)):
                 continue
-            email = (form.cleaned_data.get("email") or "").strip().lower()
-            if member.pk and kind != TeamMember.Kind.MEMBER and email != member.email:
-                form.add_error(
-                    "email",
-                    "The captain's and coach's emails are their logins. Use Change coach for the coach.",
-                )
-            elif email in emails:
+            member = form.instance
+            previous = current.get(member.pk)
+            if previous is None and form.cleaned_data.get("id") is not None:
+                raise ValidationError(stale_roster)
+            if member.kind != TeamMember.Kind.COACH:
+                flags.append((member.is_alternate and not member.can_log_in, member.is_graduate))
+            email = member.email.strip().lower()
+            if previous is not None and email == previous.email:
+                continue
+            if email in emails:
                 form.add_error("email", "This email is already on this team.")
-            elif (not member.pk or "email" in form.changed_data) and services.email_conflict(
-                email, team.season, exclude_team=team
-            ):
+            elif services.email_conflict(email, team.season, exclude_team=team):
                 form.add_error("email", services.EMAIL_TAKEN)
-            emails.add(email)
-            if kind != TeamMember.Kind.COACH:
-                flags.append((
-                    bool(form.cleaned_data.get("is_alternate")) and kind != TeamMember.Kind.CAPTAIN,
-                    bool(form.cleaned_data.get("is_graduate")),
-                ))
+            else:
+                if previous is not None:
+                    emails.remove(previous.email)
+                emails.add(email)
         try:
             services.check_roster(team_rules_mod.team_rules(team), flags)
         except TeamRuleError as exc:
@@ -507,6 +526,30 @@ class TeamAdmin(ModelAdmin):
         allowed = super().has_change_permission(request, obj)
         return allowed and (obj is None or services.can_manage_team(request.user, obj))
 
+    def has_delete_permission(self, request, obj=None):
+        return super().has_delete_permission(request, obj) and has_role(
+            request.user, Role.ADMINISTRATOR, obj.region_id if obj is not None else None
+        )
+
+    @transaction.atomic
+    def delete_model(self, request, obj):
+        services.lock_seasons([obj.season_id])
+        team = Team.objects.filter(pk=obj.pk).first()
+        if team is not None:
+            if not self.has_delete_permission(request, team):
+                raise PermissionDenied
+            super().delete_model(request, team)
+
+    @transaction.atomic
+    def delete_queryset(self, request, queryset):
+        # Use the exact selection Django logged, even if filters match new rows later.
+        candidates = {team.pk: team.season_id for team in queryset}
+        services.lock_seasons(set(candidates.values()))
+        teams = Team.objects.filter(pk__in=candidates)
+        if any(not self.has_delete_permission(request, team) for team in teams):
+            raise PermissionDenied
+        super().delete_queryset(request, teams)
+
     def formfield_for_foreignkey(self, db_field, request, **kwargs):
         if db_field.name == "region":
             scope = region_scope(request.user, Role.ORGANIZER)
@@ -562,6 +605,15 @@ class TeamAdmin(ModelAdmin):
     # Change page: status, contacts and timeline -------------------------------------
 
     def change_view(self, request, object_id, form_url="", extra_context=None):
+        if request.method == "POST":
+            with transaction.atomic():
+                team = self.get_object(request, object_id)
+                if team is not None:
+                    services.lock_seasons([team.season_id])
+                return self._team_change(request, object_id, form_url, extra_context)
+        return self._team_change(request, object_id, form_url, extra_context)
+
+    def _team_change(self, request, object_id, form_url, extra_context):
         team = self.get_object(request, object_id)
         extra_context = extra_context or {}
         if team is not None:
@@ -638,7 +690,7 @@ class TeamAdmin(ModelAdmin):
             except TeamRuleError as exc:
                 form.add_error(None, str(exc))
             else:
-                messages.success(request, f"{team.team_id} is now {transition.to_state}.")
+                messages.success(request, f"{team.team_id} is now {team.state}.")
                 return redirect("admin:teams_team_change", team.pk)
         return self._page(
             request, "admin/teams/team/transition.html",
@@ -653,7 +705,7 @@ class TeamAdmin(ModelAdmin):
         member = get_object_or_404(TeamMember, team=team, pk=member_pk)
         try:
             services.resend(member, actor=request.user)
-            messages.success(request, f"Sent a new link to {member.email}.")
+            messages.success(request, f"Requested a new link for {member.email}.")
         except TeamRuleError as exc:
             messages.error(request, str(exc))
         return redirect("admin:teams_team_change", team.pk)
@@ -696,7 +748,7 @@ class TeamAdmin(ModelAdmin):
                 form.add_error(None, str(exc))
             else:
                 messages.success(
-                    request, f"Coach {'changed' if old else 'added'}. They've been emailed an invitation."
+                    request, f"Coach {'changed' if old else 'added'}. An invitation was requested."
                 )
                 return redirect("admin:teams_team_change", team.pk)
         title = f"{'Change' if old else 'Add'} coach: {team.school_name}"

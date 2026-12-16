@@ -14,7 +14,7 @@ from .models import CustomField
 PREFIX = "cf_"
 Type = CustomField.Type
 
-YES_NO = [("", "—"), ("yes", "Yes"), ("no", "No")]
+YES_NO = {"": "—", "yes": "Yes", "no": "No"}
 
 
 def questions(applies_to, *, kind=None, hide_sensitive=False):
@@ -154,10 +154,10 @@ def format_answer(question, answers):
     value = (answers or {}).get(question.key)
     if value in (None, "", []):
         return ""
-    if question.field_type == Type.YES_NO:
-        return dict(YES_NO).get(value, value)
     if isinstance(value, list):
-        return ", ".join(value)
+        return ", ".join(str(item) for item in value)
+    if question.field_type == Type.YES_NO and isinstance(value, str):
+        return YES_NO.get(value, value)
     return str(value)
 
 

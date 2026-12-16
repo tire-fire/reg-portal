@@ -135,6 +135,10 @@ DATABASES = {
     )
 }
 
+if DATABASES["default"]["ENGINE"] == "django.db.backends.sqlite3":
+    # SQLite has no SELECT FOR UPDATE: reserve its writer before reading the roster.
+    DATABASES["default"].setdefault("OPTIONS", {})["transaction_mode"] = "IMMEDIATE"
+
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
 
@@ -201,8 +205,7 @@ AUTHENTICATION_BACKENDS = [
 
 
 # Staff SSO: any standards-compliant OpenID Connect provider (Authentik first).
-# Set OIDC_DISCOVERY_URL, or the individual endpoint variables, plus the client
-# credentials. OIDC stays disabled until a client ID is configured.
+# Set OIDC_DISCOVERY_URL, or the issuer and endpoints, plus the client credentials.
 
 OIDC_RP_CLIENT_ID = env("OIDC_RP_CLIENT_ID")
 OIDC_RP_CLIENT_SECRET = env("OIDC_RP_CLIENT_SECRET")
@@ -235,20 +238,22 @@ def _discover_oidc():
         return None
 
 
-if OIDC_RP_CLIENT_ID and OIDC_DISCOVERY_URL and not OIDC_OP_TOKEN_ENDPOINT:
+if OIDC_RP_CLIENT_ID and OIDC_DISCOVERY_URL and not (OIDC_OP_TOKEN_ENDPOINT and OIDC_OP_ISSUER):
     _discovery = _discover_oidc()
     if _discovery:
         OIDC_OP_ISSUER = OIDC_OP_ISSUER or _discovery.get("issuer")
-        OIDC_OP_AUTHORIZATION_ENDPOINT = _discovery.get("authorization_endpoint")
-        OIDC_OP_TOKEN_ENDPOINT = _discovery.get("token_endpoint")
-        OIDC_OP_USER_ENDPOINT = _discovery.get("userinfo_endpoint")
-        OIDC_OP_JWKS_ENDPOINT = _discovery.get("jwks_uri")
+        OIDC_OP_AUTHORIZATION_ENDPOINT = OIDC_OP_AUTHORIZATION_ENDPOINT or _discovery.get("authorization_endpoint")
+        OIDC_OP_TOKEN_ENDPOINT = OIDC_OP_TOKEN_ENDPOINT or _discovery.get("token_endpoint")
+        OIDC_OP_USER_ENDPOINT = OIDC_OP_USER_ENDPOINT or _discovery.get("userinfo_endpoint")
+        OIDC_OP_JWKS_ENDPOINT = OIDC_OP_JWKS_ENDPOINT or _discovery.get("jwks_uri")
         OIDC_OP_LOGOUT_ENDPOINT = OIDC_OP_LOGOUT_ENDPOINT or _discovery.get(
             "end_session_endpoint"
         )
 
 OIDC_CONFIGURED = bool(
     OIDC_RP_CLIENT_ID
+    and isinstance(OIDC_OP_ISSUER, str)
+    and OIDC_OP_ISSUER
     and OIDC_OP_AUTHORIZATION_ENDPOINT
     and OIDC_OP_TOKEN_ENDPOINT
     and OIDC_OP_USER_ENDPOINT
@@ -408,6 +413,7 @@ EMAIL_BACKEND = env(
 )
 EMAIL_HOST = env("EMAIL_HOST", "localhost")
 EMAIL_PORT = int(env("EMAIL_PORT", 587))
+EMAIL_TIMEOUT = int(env("EMAIL_TIMEOUT", 15))
 EMAIL_HOST_USER = env("EMAIL_HOST_USER", "")
 EMAIL_HOST_PASSWORD = env("EMAIL_HOST_PASSWORD", "")
 EMAIL_USE_TLS = env_bool("EMAIL_USE_TLS", True)
