@@ -1,0 +1,8 @@
+Hello,
+
+Team {{ team.team_id }} ({{ team.school_name }}) has moved from {{ old_region }} to {{ region }}.{% if region.code == "nationals" %} Congratulations on advancing!{% endif %}
+{% if note %}
+Note from the organizers: {{ note }}
+{% endif %}
+{{ region }}'s deadlines, rules and organizers now apply to your team. See your team:
+{{ link }}

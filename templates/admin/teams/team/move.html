@@ -1,0 +1,9 @@
+{% extends "admin/teams/team/_action_page.html" %}
+{% load unfold %}
+{% block intro %}
+    <div class="mb-6 flex flex-col gap-2">
+        {% component "unfold/components/text.html" %}Now in <strong>{{ team.region }}</strong>. For a regional winner, pick National CCDC.{% endcomponent %}
+        {% component "unfold/components/text.html" %}After the move, the new region's organizers, deadlines and team rules apply. Organizers of {{ team.region }} who don't cover the new region won't see the team any more. The move is saved on the team's timeline.{% endcomponent %}
+    </div>
+{% endblock %}
+{% block submit_label %}Move team{% endblock %}
