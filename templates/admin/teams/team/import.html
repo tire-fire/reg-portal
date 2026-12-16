@@ -8,7 +8,7 @@
   <div class="max-w-3xl">
     {% component "unfold/components/card.html" with title="Import teams from CSV" %}
       {% component "unfold/components/text.html" %}
-        One row per person; rows with the same <code>team</code> value make one team. Each team needs a <code>captain</code> and a <code>coach</code>; everyone else is a <code>member</code> or <code>alternate</code>. School and region only need to be on one of a team's rows. Region is a name or code (e.g. <code>Pacific Rim</code>), state a two-letter code, and <code>graduate</code> is yes or blank.
+        One row per person; rows with the same <code>team</code> value make one team. Each team needs a <code>captain</code>, and as many <code>coach</code> rows as its region requires; everyone else is a <code>member</code> or <code>alternate</code>. School and region only need to be on one of a team's rows. Region is a name or code (e.g. <code>Pacific Rim</code>), state a two-letter code, and <code>graduate</code> is yes or blank.
         <br>Columns: <code>{{ columns|join:", " }}</code> ·
         <a href="?template=1" class="text-primary-600">Download the template</a>
       {% endcomponent %}

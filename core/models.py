@@ -444,6 +444,10 @@ class RegionSchedule(models.Model):
         "Max graduate students", null=True, blank=True, help_text="Across competitors and alternates."
     )
     one_team_per_school = models.BooleanField(null=True, blank=True)
+    min_coaches = models.PositiveIntegerField(
+        null=True, blank=True, help_text="0 makes coaches optional."
+    )
+    max_coaches = models.PositiveIntegerField(null=True, blank=True)
 
     class Meta:
         ordering = ["season", "region__order", "region__name"]
@@ -460,6 +464,9 @@ class RegionSchedule(models.Model):
             raise ValidationError({"registration_closes": "Must be after registration opens."})
         if self.min_members and self.max_members and self.min_members > self.max_members:
             raise ValidationError({"min_members": "Can't be more than the maximum."})
+        if (self.min_coaches is not None and self.max_coaches is not None
+                and self.min_coaches > self.max_coaches):
+            raise ValidationError({"min_coaches": "Can't be more than the maximum."})
 
 
 class PortalSettings(models.Model):
@@ -483,6 +490,8 @@ class PortalSettings(models.Model):
     one_team_per_school = models.BooleanField(
         default=True, help_text="Otherwise a school can register more teams after a warning."
     )
+    min_coaches = models.PositiveIntegerField(default=1, help_text="0 makes coaches optional.")
+    max_coaches = models.PositiveIntegerField(default=2)
     staff_notification_email = models.EmailField(
         blank=True, help_text="Gets an email when a team is ready for review."
     )

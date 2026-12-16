@@ -52,7 +52,7 @@ def slots(team, *, member=None, types=None):
     """Every (type, person) the team owes, with the current upload if any."""
     types = list(DocumentType.objects.filter(active=True)) if types is None else types
     current = current_documents(team)
-    people = [member] if member else [m for m in (team.coach, *team.roster) if m]
+    people = [member] if member else [*team.active_coaches, *team.roster]
     result = []
     for doc_type in types:
         if doc_type.applies_to == DocumentType.AppliesTo.TEAM:
@@ -73,7 +73,7 @@ def missing_required(team):
 
 
 def can_upload(user, team):
-    """Captain, coach (while the roster is open) and Organizers for the region."""
+    """Captain, coaches (while the roster is open) and Organizers for the region."""
     return team_services.can_edit_roster(user, team)
 
 
@@ -160,7 +160,7 @@ def review(document, status, *, note="", actor=None):
     )
     if status == Document.Status.REJECTED:
         team = document.team
-        recipients = {m.email for m in (team.coach, team.captain) if m}
+        recipients = {m.email for m in team.contacts if not m.declined_at}
         if document.member:
             recipients.add(document.member.email)
         send_system_email(

@@ -5,6 +5,11 @@
   <h1>Register a team</h1>
   <p>{{ season.name }} season. Your team starts as <strong>Pending</strong> until the organizers confirm it.</p>
 </hgroup>
+<style>
+  .person-row { border: 1px solid var(--pico-muted-border-color); border-radius: var(--pico-border-radius); padding: 1rem; margin-bottom: 1rem; }
+  .person-row-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: .75rem; }
+  .person-row-head button { width: auto; margin: 0; padding: .25rem .75rem; }
+</style>
 <form method="post" novalidate>{% csrf_token %}
   {% if form.non_field_errors %}<article role="alert">{% for e in form.non_field_errors %}<p>{{ e }}</p>{% endfor %}</article>{% endif %}
   <article>
@@ -17,6 +22,7 @@
     </div>
     {% include "_field.html" with field=form.region %}
     {{ form.state_regions|json_script:"state-regions" }}
+    {{ region_limits|json_script:"region-limits" }}
     <details>
       <summary><small>Deadlines and team rules by region</small></summary>
       <ul>{% for region, rules in open_regions %}
@@ -45,37 +51,26 @@
     {% if form.captain_is_graduate %}{% include "_field.html" with field=form.captain_is_graduate %}{% endif %}
     {% for field in form.captain_question_fields %}{% include "_field.html" %}{% endfor %}
   </article>
-  <article>
-    <header><h2>Coach</h2></header>
-    <div class="grid">
-      <div>{% include "_field.html" with field=form.coach_name %}</div>
-      <div>{% include "_field.html" with field=form.coach_email %}</div>
-    </div>
+  {% if coaches.max_num %}
+  <article id="coaches-section">
+    <header><hgroup><h2>Coaches</h2><p id="coach-rule">The coach is the team's point of contact. Each coach gets an email to confirm.{% if coaches.max_num > 1 %} Up to {{ coaches.max_num }}, depending on your region.{% endif %}</p></hgroup></header>
+    {% if coach_error %}<p role="alert"><small>{{ coach_error }}</small></p>{% endif %}
+    {{ coaches.management_form }}
+    <div id="coaches-rows">{% for c in coaches %}{% include "teams/_register_coach.html" %}{% endfor %}</div>
+    <template id="coaches-template">{% include "teams/_register_coach.html" with c=coaches.empty_form %}</template>
+    <button type="button" class="secondary" id="coaches-add">+ Add coach</button>
   </article>
-  <article>
-    <header><hgroup><h2>Other team members</h2><p>Optional. Up to {{ members.max_num }} more besides you, depending on your region. You can add or change members until your region's roster deadline.</p></hgroup></header>
+  {% endif %}
+  {% if members.max_num %}
+  <article id="members-section">
+    <header><hgroup><h2>Other team members</h2><p>Optional. Add teammates now, or after registering share your team's private join link so they can add themselves. You can change members until your region's roster deadline.</p></hgroup></header>
     {{ members.management_form }}
-    {% for m in members %}
-      {% if m.non_field_errors %}<p role="alert"><small>{{ m.non_field_errors|join:" " }}</small></p>{% endif %}
-      <div class="grid">
-        <div>{% include "_field.html" with field=m.full_name %}</div>
-        <div>{% include "_field.html" with field=m.email %}</div>
-        {% if m.presentation_role %}<div>{% include "_field.html" with field=m.presentation_role %}</div>{% endif %}
-      </div>
-      {% if m.is_alternate or m.is_graduate %}
-      <div class="grid">
-        {% if m.is_alternate %}<div>{% include "_field.html" with field=m.is_alternate %}</div>{% endif %}
-        {% if m.is_graduate %}<div>{% include "_field.html" with field=m.is_graduate %}</div>{% endif %}
-      </div>
-      {% endif %}
-      {% if m.question_fields %}
-      <div class="grid">
-        {% for field in m.question_fields %}<div>{% include "_field.html" %}</div>{% endfor %}
-      </div>
-      {% endif %}
-      {% if not forloop.last %}<hr>{% endif %}
-    {% endfor %}
+    <div id="members-rows">{% for m in members %}{% include "teams/_register_member.html" %}{% endfor %}</div>
+    <template id="members-template">{% include "teams/_register_member.html" with m=members.empty_form %}</template>
+    <button type="button" class="secondary" id="members-add">+ Add team member</button>
+    <small id="members-count"></small>
   </article>
+  {% endif %}
   <button type="submit">Register team</button>
 </form>
 
@@ -146,9 +141,83 @@
     } catch (e) { /* offline: the form still checks on submit */ }
   }
 
-  document.querySelectorAll("[data-check]").forEach(input => {
-    input.addEventListener("change", () => check(input));
+  // Delegated, so rows added with the Add buttons are checked too.
+  document.addEventListener("change", event => {
+    if (event.target.matches("[data-check]")) check(event.target);
   });
+})();
+
+// "Add team member" / "Add coach": each click adds one block (with that person's
+// questions) from the formset's empty form, up to the chosen region's limit.
+(() => {
+  const limits = JSON.parse(document.getElementById("region-limits").textContent);
+  const region = document.getElementById("id_region");
+  const chosen = () => (region && limits[region.value]) || null;
+
+  function rows(prefix, { max, limit, onUpdate }) {
+    const container = document.getElementById(`${prefix}-rows`);
+    if (!container) return null;
+    const template = document.getElementById(`${prefix}-template`);
+    const total = document.getElementById(`id_${prefix}-TOTAL_FORMS`);
+    const add = document.getElementById(`${prefix}-add`);
+    const pattern = new RegExp(`${prefix}-(\\d+|__prefix__)-`, "g");
+    const all = () => [...container.querySelectorAll(":scope > [data-row]")];
+
+    function renumber() {
+      all().forEach((row, i) => {
+        row.querySelectorAll("[name], [id], [for], [aria-describedby]").forEach(el => {
+          for (const attr of ["name", "id", "for", "aria-describedby"]) {
+            const value = el.getAttribute(attr);
+            if (value) el.setAttribute(attr, value.replace(pattern, `${prefix}-${i}-`));
+          }
+        });
+      });
+      total.value = all().length;
+      update();
+    }
+    function update() {
+      const cap = Math.min(max, limit() ?? max);
+      const count = all().length;
+      add.hidden = count >= cap;
+      onUpdate?.(count, cap);
+    }
+    add.addEventListener("click", () => {
+      container.insertAdjacentHTML("beforeend", template.innerHTML);
+      renumber();
+      all().at(-1).querySelector("input, select, textarea")?.focus();
+    });
+    container.addEventListener("click", event => {
+      const button = event.target.closest("[data-remove]");
+      if (!button) return;
+      button.closest("[data-row]").remove();
+      renumber();
+    });
+    update();
+    return update;
+  }
+
+  const count = document.getElementById("members-count");
+  const updates = [
+    rows("members", {
+      max: {{ members.max_num|default:0 }},
+      limit: () => chosen()?.members,
+      onUpdate: (n, cap) => { if (count) count.textContent = n ? ` ${n} of ${cap} added (besides you).` : ""; },
+    }),
+    rows("coaches", {
+      max: {{ coaches.max_num|default:0 }},
+      limit: () => chosen()?.max_coaches,
+      onUpdate: () => {
+        const rule = document.getElementById("coach-rule");
+        const limits = chosen();
+        if (!rule || !limits) return;
+        if (!rule.dataset.original) rule.dataset.original = rule.textContent;
+        const label = region.options[region.selectedIndex].text;
+        rule.textContent = `${rule.dataset.original.split(" Up to")[0]} ${label}: ${limits.coaches}.`;
+      },
+    }),
+  ].filter(Boolean);
+  region?.addEventListener("change", () => updates.forEach(update => update()));
+  document.getElementById("id_school_state")?.addEventListener("change", () => updates.forEach(update => update()));
 })();
 </script>
 {% endblock %}

@@ -97,7 +97,7 @@ def _state(value):
     return STATE_BY_NAME.get(value.lower())
 
 
-def build(key, rows):
+def build(key, rows, season=None):
     """One team's rows -> (TeamResult, Registration or None)."""
     result = TeamResult(key=key, lines=[line for line, _ in rows], people=len(rows))
     errors = result.errors
@@ -114,8 +114,8 @@ def build(key, rows):
     if result.region is None:
         errors.append(f"Unknown region {region_value!r}." if region_value else "No region.")
 
-    captain = coach = None
-    members = []
+    captain = None
+    coaches, members = [], []
     for line, row in rows:
         role = row.get("role", "").lower()
         name, email = row.get("name", ""), row.get("email", "").lower()
@@ -134,15 +134,19 @@ def build(key, rows):
                 errors.append(f"Row {line}: a second captain.")
             captain = (name, email, graduate)
         elif role == "coach":
-            if coach:
-                errors.append(f"Row {line}: a second coach.")
-            coach = (name, email)
+            coaches.append((name, email))
         else:
             members.append((name, email, None, {}, role == "alternate", graduate))
     if captain is None:
         errors.append("No captain.")
-    if coach is None:
-        errors.append("No coach.")
+    if result.region is not None and season is not None:
+        from core import rules as team_rules
+        from teams.services import TeamRuleError, check_coaches
+
+        try:
+            check_coaches(team_rules.rules_for(season, result.region), len(coaches))
+        except TeamRuleError as exc:
+            errors.append(str(exc))
     if errors:
         return result, None
     return result, Registration(
@@ -153,8 +157,7 @@ def build(key, rows):
         captain_name=captain[0],
         captain_email=captain[1],
         captain_is_graduate=captain[2],
-        coach_name=coach[0],
-        coach_email=coach[1],
+        coaches=tuple(coaches),
         members=tuple(members),
     )
 
@@ -174,7 +177,7 @@ def run(season, text, *, staff, commit=False, send_invites=True):
     try:
         with transaction.atomic():
             for key, rows in groups.items():
-                result, reg = build(key, rows)
+                result, reg = build(key, rows, season)
                 results.append(result)
                 if result.region and not has_role(staff, Role.ORGANIZER, result.region):
                     result.errors.insert(0, f"You can't add teams to {result.region}.")

@@ -105,7 +105,7 @@ class MemberFormSet(BaseInlineFormSet):
             if self.can_delete and self._should_delete_form(form):
                 if kind != TeamMember.Kind.MEMBER:
                     raise ValidationError(
-                        "The captain and coach can't be removed. Use Change coach instead."
+                        "The captain and coaches can't be removed here. Use the team's coach pages instead."
                     )
                 continue
             email = (form.cleaned_data.get("email") or "").strip().lower()
@@ -213,6 +213,12 @@ class TeamAdmin(ModelAdmin):
                     ),
                     distinct=True,
                 ),
+                contact_count=Count(
+                    "members",
+                    filter=Q(members__kind=TeamMember.Kind.CAPTAIN)
+                    | Q(members__kind=TeamMember.Kind.COACH, members__declined_at__isnull=True),
+                    distinct=True,
+                ),
                 competitor_count=Count(
                     "members", filter=~Q(members__kind=TeamMember.Kind.COACH), distinct=True
                 ),
@@ -229,9 +235,11 @@ class TeamAdmin(ModelAdmin):
     def status(self, obj):
         return obj.state.name
 
-    @display(description="Captain & coach verified")
+    @display(description="Captain & coaches verified")
     def verified(self, obj):
-        return "✓ Both" if obj.verified_count == 2 else f"{obj.verified_count} of 2"
+        if obj.verified_count >= obj.contact_count:
+            return "✓ All"
+        return f"{obj.verified_count} of {obj.contact_count}"
 
     @display(description="Members", ordering="competitor_count")
     def member_count(self, obj):
@@ -448,7 +456,7 @@ class TeamAdmin(ModelAdmin):
                 "can_manage": can_manage,
                 "checklist": services.checklist(team),
                 "transitions": [(t, services.transition_warnings(team, t)) for t in transitions],
-                "contacts": [m for m in (team.captain, team.coach) if m],
+                "contacts": team.contacts,
                 "roster_open": services.roster_status(team, for_staff=True),
                 "rules": team_rules_mod.team_rules(team),
                 "events": team.events.select_related("actor")[:200],
@@ -469,6 +477,11 @@ class TeamAdmin(ModelAdmin):
                 name="teams_team_resend",
             ),
             path("<int:team_pk>/coach/", view(self.coach_view), name="teams_team_coach"),
+            path(
+                "<int:team_pk>/coach/<int:member_pk>/remove/",
+                view(self.coach_remove_view),
+                name="teams_team_coach_remove",
+            ),
             path("<int:team_pk>/roster/", view(self.roster_view), name="teams_team_roster"),
             path("<int:team_pk>/roster.csv", view(self.roster_csv_view), name="teams_team_roster_csv"),
         ] + super().get_urls()
@@ -549,20 +562,41 @@ class TeamAdmin(ModelAdmin):
         )
 
     def coach_view(self, request, team_pk):
+        """Add a coach, or with ?replace=<member id> replace that coach."""
         team = self._managed_team(request, team_pk)
+        old = None
+        if request.GET.get("replace"):
+            old = get_object_or_404(
+                TeamMember, team=team, pk=request.GET["replace"], kind=TeamMember.Kind.COACH
+            )
         form = CoachForm(request.POST or None)
         if request.method == "POST" and form.is_valid():
             try:
-                services.change_coach(team, actor=request.user, **form.cleaned_data)
+                if old:
+                    services.change_coach(team, actor=request.user, old=old, **form.cleaned_data)
+                else:
+                    services.add_coach(team, actor=request.user, **form.cleaned_data)
             except TeamRuleError as exc:
                 form.add_error(None, str(exc))
             else:
-                messages.success(request, "Coach changed. They've been emailed an invitation.")
+                messages.success(
+                    request, f"Coach {'changed' if old else 'added'}. They've been emailed an invitation."
+                )
                 return redirect("admin:teams_team_change", team.pk)
-        return self._page(
-            request, "admin/teams/team/coach.html", f"Change coach: {team.school_name}", team,
-            form=form,
-        )
+        title = f"{'Change' if old else 'Add'} coach: {team.school_name}"
+        return self._page(request, "admin/teams/team/coach.html", title, team, form=form, old=old)
+
+    def coach_remove_view(self, request, team_pk, member_pk):
+        if request.method != "POST":
+            return redirect("admin:teams_team_change", team_pk)
+        team = self._managed_team(request, team_pk)
+        coach = get_object_or_404(TeamMember, team=team, pk=member_pk, kind=TeamMember.Kind.COACH)
+        try:
+            services.remove_coach(coach, actor=request.user)
+            messages.success(request, f"Removed coach {coach.full_name}.")
+        except TeamRuleError as exc:
+            messages.error(request, str(exc))
+        return redirect("admin:teams_team_change", team.pk)
 
 
 class RosterOverrideForm(forms.Form):
@@ -626,8 +660,11 @@ class StaffTeamForm(forms.Form):
     captain_is_graduate = forms.BooleanField(
         label="Captain is a graduate student", required=False, widget=UnfoldBooleanSwitchWidget
     )
-    coach_name = forms.CharField(max_length=200, widget=UnfoldAdminTextInputWidget)
-    coach_email = forms.EmailField(widget=UnfoldAdminEmailInputWidget)
+    coach_name = forms.CharField(max_length=200, required=False, widget=UnfoldAdminTextInputWidget)
+    coach_email = forms.EmailField(
+        required=False, widget=UnfoldAdminEmailInputWidget,
+        help_text="Leave blank if the region doesn't require a coach. Add more coaches from the team's page.",
+    )
     send_invites = forms.BooleanField(
         label="Email the captain and coach now",
         required=False,
@@ -675,5 +712,5 @@ class ImportForm(forms.Form):
 
 
 class CoachForm(forms.Form):
-    full_name = forms.CharField(label="New coach's name", widget=UnfoldAdminTextInputWidget)
-    email = forms.EmailField(label="New coach's email", widget=UnfoldAdminEmailInputWidget)
+    full_name = forms.CharField(label="Coach's name", widget=UnfoldAdminTextInputWidget)
+    email = forms.EmailField(label="Coach's email", widget=UnfoldAdminEmailInputWidget)

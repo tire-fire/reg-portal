@@ -1,0 +1,20 @@
+<div class="person-row" data-row>
+  <div class="person-row-head"><strong>Team member</strong> <button type="button" class="secondary outline" data-remove>Remove</button></div>
+  {% if m.non_field_errors %}<p role="alert"><small>{{ m.non_field_errors|join:" " }}</small></p>{% endif %}
+  <div class="grid">
+    <div>{% include "_field.html" with field=m.full_name %}</div>
+    <div>{% include "_field.html" with field=m.email %}</div>
+    {% if m.presentation_role %}<div>{% include "_field.html" with field=m.presentation_role %}</div>{% endif %}
+  </div>
+  {% if m.is_alternate or m.is_graduate %}
+  <div class="grid">
+    {% if m.is_alternate %}<div>{% include "_field.html" with field=m.is_alternate %}</div>{% endif %}
+    {% if m.is_graduate %}<div>{% include "_field.html" with field=m.is_graduate %}</div>{% endif %}
+  </div>
+  {% endif %}
+  {% if m.question_fields %}
+  <div class="grid">
+    {% for field in m.question_fields %}<div>{% include "_field.html" %}</div>{% endfor %}
+  </div>
+  {% endif %}
+</div>

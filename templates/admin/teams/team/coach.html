@@ -2,7 +2,7 @@
 {% load unfold %}
 {% block intro %}
     <div class="mb-6">
-        {% component "unfold/components/text.html" %}The current coach{% if team.coach %} ({{ team.coach.full_name }}, {{ team.coach.email }}){% endif %} is removed from <strong>{{ team.team_id }}</strong>, and the new coach is emailed an invitation to accept.{% endcomponent %}
+        {% component "unfold/components/text.html" %}{% if old %}{{ old.full_name }} ({{ old.email }}) is removed from <strong>{{ team.team_id }}</strong>, and the new coach is emailed an invitation to accept.{% else %}The new coach is added to <strong>{{ team.team_id }}</strong> and emailed an invitation to accept.{% endif %}{% endcomponent %}
     </div>
 {% endblock %}
-{% block submit_label %}Change coach{% endblock %}
+{% block submit_label %}{% if old %}Change coach{% else %}Add coach{% endif %}{% endblock %}

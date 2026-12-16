@@ -146,7 +146,7 @@ class RegionScheduleAdmin(CsvAdminMixin, ModelAdmin):
         ("Deadlines", {"fields": ["registration_opens", "registration_closes", "roster_deadline"]}),
         ("Team rules", {
             "description": "Leave blank to use the portal defaults (Portal settings).",
-            "fields": ["min_members", "max_members", "max_alternates", "max_graduates", "one_team_per_school"],
+            "fields": ["min_members", "max_members", "max_alternates", "max_graduates", "one_team_per_school", "min_coaches", "max_coaches"],
         }),
     ]
 
@@ -208,7 +208,7 @@ class PortalSettingsAdmin(ModelAdmin):
     fieldsets = [
         ("Default team rules", {
             "description": "Every region uses these unless its region schedule says otherwise.",
-            "fields": ["min_team_members", "max_team_members", "max_alternates", "max_graduates", "one_team_per_school"],
+            "fields": ["min_team_members", "max_team_members", "max_alternates", "max_graduates", "one_team_per_school", "min_coaches", "max_coaches"],
         }),
         ("Notifications", {"fields": ["staff_notification_email"]}),
         ("Events page", {"fields": ["events_page_title", "events_intro", "home_events_count"]}),

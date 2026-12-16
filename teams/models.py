@@ -50,6 +50,8 @@ class Team(AnswersMixin, models.Model):
     roster_open_until = models.DateTimeField(null=True, blank=True)
     # Answers to team registration questions (core.CustomField), keyed by key.
     answers = models.JSONField(default=dict, blank=True)
+    # The private link (/join/<code>/) members use to add themselves. None when off.
+    join_code = models.UUIDField(null=True, blank=True, unique=True, editable=False)
 
     class Meta:
         ordering = ["-created_at"]
@@ -58,8 +60,27 @@ class Team(AnswersMixin, models.Model):
         return f"{self.team_id} – {self.school_name}"
 
     @property
+    def coaches(self):
+        """Every coach, in the order they were added (declined invitations included)."""
+        return sorted(
+            (m for m in self.members.all() if m.kind == TeamMember.Kind.COACH), key=lambda m: m.id
+        )
+
+    @property
+    def active_coaches(self):
+        """Coaches who haven't declined their invitation."""
+        return [c for c in self.coaches if not c.declined_at]
+
+    @property
     def coach(self):
-        return self._member_of_kind(TeamMember.Kind.COACH)
+        """The first coach, if any."""
+        coaches = self.coaches
+        return coaches[0] if coaches else None
+
+    @property
+    def contacts(self):
+        """Captain and coaches: the people the portal emails about the team."""
+        return [m for m in (self.captain, *self.coaches) if m]
 
     @property
     def captain(self):
@@ -117,9 +138,6 @@ class TeamMember(AnswersMixin, models.Model):
         ordering = ["team", "kind", "id"]
         constraints = [
             models.UniqueConstraint(fields=["team", "email"], name="unique_team_member_email"),
-            models.UniqueConstraint(
-                fields=["team"], condition=Q(kind="coach"), name="one_coach_per_team"
-            ),
             models.UniqueConstraint(
                 fields=["team"], condition=Q(kind="captain"), name="one_captain_per_team"
             ),

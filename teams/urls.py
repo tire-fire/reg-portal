@@ -25,5 +25,9 @@ urlpatterns = [
         name="member_resend",
     ),
     path("team/<str:team_id>/details/", views.team_details, name="team_details"),
-    path("team/<str:team_id>/coach/", views.coach_change, name="coach_change"),
+    path("team/<str:team_id>/coaches/add/", views.coach_add, name="coach_add"),
+    path("team/<str:team_id>/coaches/<int:member_id>/", views.coach_change, name="coach_change"),
+    path("team/<str:team_id>/coaches/<int:member_id>/remove/", views.coach_remove, name="coach_remove"),
+    path("team/<str:team_id>/join-link/", views.join_link, name="join_link"),
+    path("join/<uuid:code>/", views.join, name="join"),
 ]

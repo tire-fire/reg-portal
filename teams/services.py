@@ -1,6 +1,7 @@
 """Team registration, verification, roster rules and state transitions."""
 
 import re
+import uuid
 from dataclasses import dataclass, field
 
 from django.conf import settings
@@ -138,19 +139,29 @@ class Registration:
     region: object
     captain_name: str
     captain_email: str
-    coach_name: str
-    coach_email: str
+    # A single coach (staff add-team form). Registration passes `coaches` instead.
+    coach_name: str = ""
+    coach_email: str = ""
     password: str | None = None
     # (full_name, email, presentation_role or None[, answers dict[, is_alternate, is_graduate]])
     members: tuple = ()
     captain_is_graduate: bool = False
     team_answers: dict = field(default_factory=dict)
     captain_answers: dict = field(default_factory=dict)
+    # ((full_name, email), ...)
+    coaches: tuple = ()
+
+    @property
+    def all_coaches(self):
+        coaches = list(self.coaches)
+        if self.coach_email:
+            coaches.insert(0, (self.coach_name, self.coach_email))
+        return [(name.strip(), email.strip().lower()) for name, email in coaches]
 
 
 @transaction.atomic
 def register_team(season, reg, *, user=None, staff=None, send_invites=True, allow_same_school=False):
-    """Create a Pending team with its captain, coach and optional members.
+    """Create a Pending team with its captain, coaches and optional members.
 
     `user` is the logged-in captain if they already have an account (e.g.
     from an archived team last season); otherwise one is created.
@@ -160,9 +171,9 @@ def register_team(season, reg, *, user=None, staff=None, send_invites=True, allo
     is emailed an invitation to set up their account (like the coach).
     """
     captain_email = (user.email if user else reg.captain_email).strip().lower()
-    coach_email = reg.coach_email.strip().lower()
+    coaches = reg.all_coaches
     member_emails = [m[1].strip().lower() for m in reg.members]
-    all_emails = [captain_email, coach_email, *member_emails]
+    all_emails = [captain_email, *(email for _, email in coaches), *member_emails]
 
     if len(set(all_emails)) != len(all_emails):
         raise TeamRuleError("Each person on the team needs a different email address.")
@@ -176,6 +187,7 @@ def register_team(season, reg, *, user=None, staff=None, send_invites=True, allo
         [(False, reg.captain_is_graduate)]
         + [(bool(m[4]) if len(m) > 4 else False, bool(m[5]) if len(m) > 5 else False) for m in reg.members],
     )
+    check_coaches(rules, len(coaches))
     for email in all_emails:
         ensure_email_available(email, season)
     if rules.one_team_per_school and not allow_same_school and school_registered(reg.school_name, season):
@@ -217,9 +229,10 @@ def register_team(season, reg, *, user=None, staff=None, send_invites=True, allo
         # Already proven if they logged in with a verified account.
         email_verified_at=user.email_verified_at if user and staff is None else None,
     )
-    coach = TeamMember.objects.create(
-        team=team, kind=TeamMember.Kind.COACH, full_name=reg.coach_name.strip(), email=coach_email
-    )
+    coach_members = [
+        TeamMember.objects.create(team=team, kind=TeamMember.Kind.COACH, full_name=name, email=email)
+        for name, email in coaches
+    ]
     for name, email, role, *rest in reg.members:
         TeamMember.objects.create(
             team=team,
@@ -236,7 +249,8 @@ def register_team(season, reg, *, user=None, staff=None, send_invites=True, allo
         log_event("team.created", f"Team created by organizer {staff.email}.", team=team, actor=staff)
         if send_invites:
             send_captain_invite(captain, actor=staff)
-            send_coach_invite(coach, actor=staff, sent_at=now)
+            for coach in coach_members:
+                send_coach_invite(coach, actor=staff, sent_at=now)
         return team
 
     log_event(
@@ -247,7 +261,8 @@ def register_team(season, reg, *, user=None, staff=None, send_invites=True, allo
     )
     if not captain.is_verified:
         send_verification(captain, actor=user)
-    send_coach_invite(coach, actor=user, sent_at=now)
+    for coach in coach_members:
+        send_coach_invite(coach, actor=user, sent_at=now)
     return team
 
 
@@ -311,7 +326,7 @@ def resend(member, *, actor=None):
         else:
             send_verification(member, actor=actor)
     else:
-        raise TeamRuleError("Only the captain and coach verify their emails.")
+        raise TeamRuleError("Only the captain and coaches verify their emails.")
 
 
 @transaction.atomic
@@ -372,12 +387,12 @@ def decline_coach_invite(coach):
 
 
 def notify_if_ready(team):
-    """Tell staff once the captain and coach have both verified (once only)."""
-    if team.ready_notified_at or not both_verified(team):
+    """Tell staff once the captain and coaches have all verified (once only)."""
+    if team.ready_notified_at or not all_verified(team):
         return
     team.ready_notified_at = timezone.now()
     team.save(update_fields=["ready_notified_at"])
-    log_event("team.ready_for_review", "Captain and coach verified. Ready for review.", team=team)
+    log_event("team.ready_for_review", "Captain and coaches verified. Ready for review.", team=team)
     address = PortalSettings.load().staff_notification_email
     if address:
         send_system_email(
@@ -394,9 +409,16 @@ def notify_if_ready(team):
 # Roster ----------------------------------------------------------------------
 
 
-def both_verified(team):
-    captain, coach = team.captain, team.coach
-    return bool(captain and coach and captain.is_verified and coach.is_verified)
+def coaches_verified(team):
+    """Enough coaches for the region, and every one who hasn't declined has verified."""
+    coaches = team.active_coaches
+    enough = len(coaches) >= team_rules_mod.team_rules(team).min_coaches
+    return enough and all(c.is_verified for c in coaches)
+
+
+def all_verified(team):
+    captain = team.captain
+    return bool(captain and captain.is_verified and coaches_verified(team))
 
 
 def member_role_for(user, team):
@@ -469,7 +491,7 @@ def set_roster_override(team, override, *, until=None, reason="", actor=None):
     if reason:
         message += f" Reason: {reason}"
     log_event("roster.override", message, team=team, actor=actor)
-    recipients = [m.email for m in (team.coach, team.captain) if m]
+    recipients = [m.email for m in team.contacts if not m.declined_at]
     if recipients:
         send_system_email(
             recipients,
@@ -505,12 +527,49 @@ def roster_flags(team, *, exclude=None, extra=()):
     return flags + list(extra)
 
 
-def can_change_coach(user, team):
+def check_coaches(rules, count):
+    """Enforce the region's coach count. `count` excludes coaches who declined."""
+    if count > rules.max_coaches:
+        if rules.max_coaches == 0:
+            raise TeamRuleError("This region doesn't have coaches on teams.")
+        raise TeamRuleError(
+            f"A team can have at most {rules.max_coaches} coach{'es' if rules.max_coaches != 1 else ''}."
+        )
+    if count < rules.min_coaches:
+        raise TeamRuleError(
+            f"A team needs at least {rules.min_coaches} coach{'es' if rules.min_coaches != 1 else ''}."
+        )
+
+
+def can_change_coach(user, team, coach=None):
     """Teams can replace a coach who hasn't accepted yet; staff always can."""
     if can_manage_team(user, team):
         return True
-    coach = team.coach
+    coach = coach or team.coach
     return can_edit_roster(user, team) and not (coach and coach.is_verified)
+
+
+def can_add_coach(user, team):
+    rules = team_rules_mod.team_rules(team)
+    return can_edit_roster(user, team) and len(team.active_coaches) < rules.max_coaches
+
+
+def can_remove_coach(user, team, coach):
+    """Teams can remove a coach who hasn't accepted, if enough coaches remain; staff any."""
+    if not can_edit_roster(user, team):
+        return False
+    if coach.declined_at:
+        return True
+    if not can_manage_team(user, team) and coach.is_verified:
+        return False
+    return len(team.active_coaches) - 1 >= team_rules_mod.team_rules(team).min_coaches
+
+
+def coach_rows(user, team):
+    """[(coach, can_change, can_remove)] for the roster table."""
+    return [
+        (c, can_change_coach(user, team, c), can_remove_coach(user, team, c)) for c in team.coaches
+    ]
 
 
 @transaction.atomic
@@ -614,7 +673,7 @@ def update_team_answers(team, answers, *, actor=None):
 
 def remove_member(member, *, actor=None):
     if member.kind != TeamMember.Kind.MEMBER:
-        raise TeamRuleError("The captain and coach can't be removed from the roster.")
+        raise TeamRuleError("The captain and coaches can't be removed from the roster here.")
     log_event(
         "roster.removed",
         f"Removed {member.full_name} ({member.email}).",
@@ -625,9 +684,43 @@ def remove_member(member, *, actor=None):
 
 
 @transaction.atomic
-def change_coach(team, *, full_name, email, actor=None):
+def add_coach(team, *, full_name, email, actor=None):
     email = email.strip().lower()
-    old = team.coach
+    check_coaches(team_rules_mod.team_rules(team), len(team.active_coaches) + 1)
+    if team.members.filter(email=email).exists():
+        raise TeamRuleError(f"{email} is already on this team.")
+    ensure_email_available(email, team.season, exclude_team=team)
+    coach = TeamMember.objects.create(
+        team=team, kind=TeamMember.Kind.COACH, full_name=full_name.strip(), email=email
+    )
+    log_event("coach.added", f"Added coach {coach.full_name} ({email}).", team=team, actor=actor)
+    send_coach_invite(coach, actor=actor)
+    return coach
+
+
+@transaction.atomic
+def remove_coach(coach, *, actor=None):
+    team = coach.team
+    if coach.kind != TeamMember.Kind.COACH:
+        raise TeamRuleError("That person isn't a coach.")
+    if not coach.declined_at:
+        remaining = len([c for c in team.active_coaches if c.pk != coach.pk])
+        rules = team_rules_mod.team_rules(team)
+        if remaining < rules.min_coaches:
+            raise TeamRuleError(
+                f"A team needs at least {rules.min_coaches} coach{'es' if rules.min_coaches != 1 else ''}. "
+                "Use Change instead to replace this one."
+            )
+    log_event("coach.removed", f"Removed coach {coach.full_name} ({coach.email}).", team=team, actor=actor)
+    coach.delete()
+    notify_if_ready(Team.objects.get(pk=team.pk))
+
+
+@transaction.atomic
+def change_coach(team, *, full_name, email, old=None, actor=None):
+    """Replace a coach (the first one unless `old` is given) and invite the new one."""
+    email = email.strip().lower()
+    old = old or team.coach
     if old and old.email == email:
         raise TeamRuleError("That's already the coach's email.")
     if team.members.filter(email=email).exists():
@@ -653,16 +746,56 @@ def change_coach(team, *, full_name, email, actor=None):
     return coach
 
 
+# Join links ----------------------------------------------------------------------
+
+
+def set_join_link(team, *, enabled, actor=None):
+    """Turn the team's private join link on (a fresh one each time) or off."""
+    team.join_code = uuid.uuid4() if enabled else None
+    team.save(update_fields=["join_code", "updated_at"])
+    if enabled:
+        log_event("roster.join_link", "Created a new member join link. Older links stop working.", team=team, actor=actor)
+    else:
+        log_event("roster.join_link", "Turned off the member join link.", team=team, actor=actor)
+
+
+def team_for_join_code(code):
+    return (
+        Team.objects.select_related("season", "state", "region")
+        .prefetch_related("members")
+        .filter(join_code=code)
+        .first()
+    )
+
+
+def join_team(team, *, full_name, email, presentation_role=None, answers=None,
+              is_alternate=False, is_graduate=False):
+    """A member adds themselves from the team's join link."""
+    if not roster_status(team)[0]:
+        raise TeamRuleError("This team's roster is closed, so new members can't join right now.")
+    member = add_member(
+        team, full_name=full_name, email=email, presentation_role=presentation_role,
+        answers=answers, is_alternate=is_alternate, is_graduate=is_graduate,
+    )
+    log_event("roster.joined", f"{member.full_name} joined using the team's join link.", team=team)
+    return member
+
+
 # Checklist & transitions ---------------------------------------------------
 
 
 def checklist(team):
     rules = team_rules_mod.team_rules(team)
-    captain, coach = team.captain, team.coach
+    captain, coaches = team.captain, team.active_coaches
     count = sum(1 for m in team.roster if not m.is_alternate)
-    items = [
-        ("Captain email verified", bool(captain and captain.is_verified)),
-        ("Coach email verified", bool(coach and coach.is_verified)),
+    items = [("Captain email verified", bool(captain and captain.is_verified))]
+    if len(coaches) < rules.min_coaches:
+        items.append((f"Coach added ({rules.min_coaches} needed)", False))
+    elif coaches:
+        verified = sum(1 for c in coaches if c.is_verified)
+        label = "Coach email verified" if len(coaches) == 1 else f"Coach emails verified ({verified} of {len(coaches)})"
+        items.append((label, verified == len(coaches)))
+    items += [
         (f"Roster has at least {rules.min_members} competitor(s) ({count} now)",
          count >= rules.min_members),
         (f"Payment received ({team.get_payment_status_display()})", team.is_paid),
@@ -688,8 +821,8 @@ def checklist(team):
 
 def transition_warnings(team, transition):
     warnings = []
-    if transition.check_verified and not both_verified(team):
-        warnings.append("The captain and coach haven't both verified their emails.")
+    if transition.check_verified and not all_verified(team):
+        warnings.append("The captain and coaches haven't all verified their emails.")
     if transition.check_payment and not team.is_paid:
         warnings.append(f"Payment is {team.get_payment_status_display()}, not Paid or Waived.")
     competitors = sum(1 for m in team.roster if not m.is_alternate)
@@ -749,7 +882,7 @@ def apply_transition(team, transition, *, actor, reason="", override=False):
         overridden_warnings=warnings,
     )
     if transition.notify_team:
-        recipients = [m.email for m in (team.captain, team.coach) if m and m.is_verified]
+        recipients = [m.email for m in team.contacts if m.is_verified]
         if recipients:
             send_system_email(
                 recipients,

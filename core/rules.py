@@ -15,6 +15,8 @@ class Rules:
     max_alternates: int
     max_graduates: int | None
     one_team_per_school: bool
+    min_coaches: int = 1
+    max_coaches: int = 2
     registration_opens: datetime | None = None
     registration_closes: datetime | None = None
     roster_deadline: datetime | None = None
@@ -31,7 +33,18 @@ class Rules:
             parts.append(f"at most {self.max_graduates} graduate students")
         if self.one_team_per_school:
             parts.append("one team per school")
+        parts.append(self.coach_summary())
         return ", ".join(parts)
+
+
+    def coach_summary(self):
+        if self.max_coaches == 0:
+            return "no coaches"
+        if self.min_coaches == 0:
+            return f"coaches optional (up to {self.max_coaches})"
+        if self.min_coaches == self.max_coaches:
+            return f"{self.min_coaches} coach{'es' if self.min_coaches > 1 else ''}"
+        return f"{self.min_coaches}–{self.max_coaches} coaches"
 
 
 def _pick(value, default):
@@ -53,6 +66,9 @@ def rules_for(season, region, *, schedule=_LOOKUP, portal=None):
         max_alternates=_pick(s and s.max_alternates, portal.max_alternates),
         max_graduates=_pick(s and s.max_graduates, portal.max_graduates),
         one_team_per_school=_pick(s and s.one_team_per_school, portal.one_team_per_school),
+        min_coaches=_pick(s and s.min_coaches, portal.min_coaches),
+        max_coaches=max(_pick(s and s.max_coaches, portal.max_coaches),
+                        _pick(s and s.min_coaches, portal.min_coaches)),
         registration_opens=s.registration_opens if s else None,
         registration_closes=s.registration_closes if s else None,
         roster_deadline=(s.roster_deadline or s.registration_closes) if s else None,

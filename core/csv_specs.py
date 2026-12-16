@@ -88,13 +88,15 @@ class RegionScheduleCsv(CsvSpec):
         ("max_alternates", "Number, or blank."),
         ("max_graduates", "Number, or blank."),
         ("one_team_per_school", "yes, no, or blank for the default."),
+        ("min_coaches", "Number (0 makes coaches optional), or blank."),
+        ("max_coaches", "Number, or blank."),
     ]
 
     @property
     def example(self):
         season = Season.current()
         return [[season.code if season else "26", "western", "2026-12-15 00:00", "2027-02-27 23:59",
-                 "2027-02-27 23:59", "", "8", "4", "2", "yes"]]
+                 "2027-02-27 23:59", "", "8", "4", "2", "yes", "1", "2"]]
 
     def row(self, s):
         return {
@@ -107,6 +109,8 @@ class RegionScheduleCsv(CsvSpec):
             "max_alternates": s.max_alternates if s.max_alternates is not None else "",
             "max_graduates": s.max_graduates if s.max_graduates is not None else "",
             "one_team_per_school": fmt_bool(s.one_team_per_school),
+            "min_coaches": s.min_coaches if s.min_coaches is not None else "",
+            "max_coaches": s.max_coaches if s.max_coaches is not None else "",
         }
 
     def label(self, row):
@@ -131,6 +135,8 @@ class RegionScheduleCsv(CsvSpec):
         schedule.one_team_per_school = yes_no(
             row.get("one_team_per_school"), column="one_team_per_school", allow_blank=True
         )
+        schedule.min_coaches = number(row.get("min_coaches"), column="min_coaches")
+        schedule.max_coaches = number(row.get("max_coaches"), column="max_coaches")
         schedule.full_clean()
         schedule.save()
         return schedule, created, []

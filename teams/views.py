@@ -19,6 +19,7 @@ from .forms import (
     AcceptInviteForm,
     CoachForm,
     MemberForm,
+    RegistrationCoachForm,
     RegistrationForm,
     SCHOOL_REGISTERED,
     RequiredMemberForm,
@@ -60,8 +61,24 @@ def register(request, code=None):
         return redirect("home")
 
     all_rules = [rules for _, rules in open_regions]
-    extra = max(max(r.max_students for r in all_rules) - 1, 0)
-    MemberFormSet = django_forms.formset_factory(MemberForm, extra=extra, max_num=extra)
+    # Rows are added with the "Add team member" / "Add coach" buttons, up to the
+    # largest limit of any open region; the chosen region's own limit is
+    # checked on submit (and by the buttons, from region_limits).
+    max_members = max(max(r.max_students for r in all_rules) - 1, 0)
+    max_coaches = max(r.max_coaches for r in all_rules)
+    MemberFormSet = django_forms.formset_factory(MemberForm, extra=0, max_num=max_members)
+    CoachFormSet = django_forms.formset_factory(
+        RegistrationCoachForm, extra=min(1, max_coaches), max_num=max_coaches
+    )
+    region_limits = {
+        region.pk: {
+            "members": max(rules.max_students - 1, 0),
+            "min_coaches": rules.min_coaches,
+            "max_coaches": rules.max_coaches,
+            "coaches": rules.coach_summary(),
+        }
+        for region, rules in open_regions
+    }
     # A region's registration link (/register/<code>/) picks the region in advance.
     initial = {"region": r.pk for r, _ in open_regions if code and r.registration_code == code}
     form = RegistrationForm(
@@ -76,12 +93,23 @@ def register(request, code=None):
             "show_graduate": any(r.max_graduates is not None for r in all_rules),
         },
     )
+    coaches = CoachFormSet(request.POST or None, prefix="coaches")
+
+    coach_error = None
+    if request.method == "POST" and form.is_valid() and coaches.is_valid():
+        rules = form.region_rules.get(form.cleaned_data["region"])
+        try:
+            services.check_coaches(rules, sum(1 for c in coaches if not c.is_blank))
+        except TeamRuleError as exc:
+            coach_error = str(exc)
 
     if (
         request.method == "POST"
         and form.is_valid()
         and members.is_valid()
-        and check_member_emails(form, members)
+        and coaches.is_valid()
+        and coach_error is None
+        and check_member_emails(form, members, coaches)
     ):
         data = form.cleaned_data
         reg = services.Registration(
@@ -91,8 +119,9 @@ def register(request, code=None):
             region=data["region"],
             captain_name=data["captain_name"],
             captain_email=data.get("captain_email", ""),
-            coach_name=data["coach_name"],
-            coach_email=data["coach_email"],
+            coaches=tuple(
+                (c.cleaned_data["full_name"], c.cleaned_data["email"]) for c in coaches if not c.is_blank
+            ),
             password=data.get("password"),
             members=tuple(
                 (m.cleaned_data["full_name"], m.cleaned_data["email"],
@@ -114,15 +143,23 @@ def register(request, code=None):
                 login(request, team.captain.user, backend="accounts.backends.LocalBackend")
             messages.success(
                 request,
-                f"Team {team.team_id} registered. Check your email to verify your "
-                "address. We've also emailed your coach.",
+                f"Team {team.team_id} registered. Check your email to verify your address."
+                + (" We've also emailed your coaches." if team.coaches else ""),
             )
             return redirect(f"{reverse('teams:dashboard')}?team={team.team_id}")
 
     return render(
         request,
         "teams/register.html",
-        {"form": form, "members": members, "season": season, "open_regions": open_regions},
+        {
+            "form": form,
+            "members": members,
+            "coaches": coaches,
+            "coach_error": coach_error,
+            "region_limits": region_limits,
+            "season": season,
+            "open_regions": open_regions,
+        },
     )
 
 
@@ -267,7 +304,7 @@ def dashboard(request):
             "my_role": services.member_role_for(request.user, team),
             "checklist": services.checklist(team),
             "can_edit_roster": services.can_edit_roster(request.user, team),
-            "can_change_coach": services.can_change_coach(request.user, team),
+            **roster_context(request, team),
             "rules": team_rules_mod.team_rules(team),
             "roster_open": services.roster_status(team),
             "has_payment_page": PaymentPage.for_team(team) is not None,
@@ -277,6 +314,19 @@ def dashboard(request):
             "team_answers": custom_fields.answer_rows(team_qs, team.answers),
         },
     )
+
+
+def roster_context(request, team):
+    """Coach rows, coach buttons and the join link, for teams/_roster.html."""
+    can_edit = services.can_edit_roster(request.user, team)
+    return {
+        "coach_rows": services.coach_rows(request.user, team),
+        "can_add_coach": services.can_add_coach(request.user, team),
+        "join_url": (
+            request.build_absolute_uri(reverse("teams:join", args=[team.join_code]))
+            if can_edit and team.join_code else None
+        ),
+    }
 
 
 def attach_answers(team, *, hide_sensitive=False):
@@ -439,17 +489,93 @@ def member_resend(request, team_id, member_id):
 
 
 @login_required
-def coach_change(request, team_id):
+def coach_change(request, team_id, member_id):
     team = load_team(team_id)
-    if not services.can_change_coach(request.user, team):
+    old = get_object_or_404(TeamMember, team=team, pk=member_id, kind=TeamMember.Kind.COACH)
+    if not services.can_change_coach(request.user, team, old):
         raise PermissionDenied
     form = CoachForm(request.POST or None)
     if request.method == "POST" and form.is_valid():
         try:
-            services.change_coach(team, actor=request.user, **form.cleaned_data)
+            services.change_coach(team, actor=request.user, old=old, **form.cleaned_data)
         except TeamRuleError as exc:
             form.add_error(None, str(exc))
         else:
             messages.success(request, "Coach changed. We've emailed them an invitation.")
             return back_to_team(request, team)
-    return render(request, "teams/coach_form.html", {"team": team, "form": form})
+    return render(
+        request, "teams/coach_form.html",
+        {"team": team, "form": form, "old": old, "title": f"Change coach {old.full_name}"},
+    )
+
+
+@login_required
+def coach_add(request, team_id):
+    team = load_team(team_id)
+    if not services.can_add_coach(request.user, team):
+        raise PermissionDenied
+    form = CoachForm(request.POST or None)
+    if request.method == "POST" and form.is_valid():
+        try:
+            services.add_coach(team, actor=request.user, **form.cleaned_data)
+        except TeamRuleError as exc:
+            form.add_error(None, str(exc))
+        else:
+            messages.success(request, "Coach added. We've emailed them an invitation.")
+            return back_to_team(request, team)
+    return render(request, "teams/coach_form.html", {"team": team, "form": form, "title": "Add coach"})
+
+
+@login_required
+@require_POST
+def coach_remove(request, team_id, member_id):
+    team = load_team(team_id)
+    coach = get_object_or_404(TeamMember, team=team, pk=member_id, kind=TeamMember.Kind.COACH)
+    if not services.can_remove_coach(request.user, team, coach):
+        raise PermissionDenied
+    try:
+        services.remove_coach(coach, actor=request.user)
+        messages.success(request, f"Removed coach {coach.full_name}.")
+    except TeamRuleError as exc:
+        messages.error(request, str(exc))
+    return back_to_team(request, team)
+
+
+# Join links --------------------------------------------------------------------
+
+
+@login_required
+@require_POST
+def join_link(request, team_id):
+    """Create a new join link (replacing any old one) or turn it off."""
+    team = _roster_team(request, team_id)
+    enabled = request.POST.get("action") != "disable"
+    services.set_join_link(team, enabled=enabled, actor=request.user)
+    if enabled:
+        messages.success(request, "New join link created. Any older link no longer works.")
+    else:
+        messages.success(request, "Join link turned off.")
+    return back_to_team(request, team)
+
+
+def join(request, code):
+    """Public page behind a team's private join link: a member adds themselves."""
+    team = services.team_for_join_code(code)
+    if team is None:
+        return render(request, "teams/link_invalid.html", {"join": True}, status=404)
+    roster_open = services.roster_status(team)[0]
+    rules = team_rules_mod.team_rules(team)
+    full = len(team.roster) >= rules.max_students
+    form = RequiredMemberForm(request.POST or None, **flag_kwargs(team))
+    if request.method == "POST" and roster_open and not full and form.is_valid():
+        try:
+            member = services.join_team(team, answers=form.collected_answers, **form.details)
+        except TeamRuleError as exc:
+            form.add_error(None, str(exc))
+        else:
+            return render(request, "teams/join_done.html", {"team": team, "member": member})
+    return render(
+        request,
+        "teams/join.html",
+        {"team": team, "form": form, "roster_open": roster_open, "full": full, "rules": rules},
+    )

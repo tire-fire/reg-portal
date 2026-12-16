@@ -50,11 +50,6 @@ class RegistrationForm(forms.Form):
         label="Confirm password",
         widget=forms.PasswordInput(attrs={"autocomplete": "new-password"}),
     )
-    coach_name = forms.CharField(label="Coach's name", max_length=200)
-    coach_email = forms.EmailField(
-        label="Coach's email",
-        help_text="We'll email your coach to confirm. The coach is the team's point of contact.",
-    )
     another_team = forms.BooleanField(
         required=False,
         label="Yes, our school is registering another team",
@@ -77,7 +72,7 @@ class RegistrationForm(forms.Form):
         if not any(r.max_graduates is not None for r in self.region_rules.values()):
             del self.fields["captain_is_graduate"]
         # Fields the register page checks live as the user leaves them.
-        for name in ("school_name", "captain_email", "coach_email"):
+        for name in ("school_name", "captain_email"):
             self.fields[name].widget.attrs["data-check"] = name
         if user is not None:
             # Logged in: the account is already the captain.
@@ -114,13 +109,6 @@ class RegistrationForm(forms.Form):
             raise email_error(problem)
         return email
 
-    def clean_coach_email(self):
-        email = self.cleaned_data["coach_email"].strip().lower()
-        problem = services.email_problem(email, self.season)
-        if problem:
-            raise email_error(problem)
-        return email
-
     @property
     def captain_email_value(self):
         if self.user is not None:
@@ -133,9 +121,6 @@ class RegistrationForm(forms.Form):
             problem = services.email_problem(self.user.email, self.season)
             if problem:
                 self.add_error(None, "Your account is already on a team this season.")
-        coach = data.get("coach_email")
-        if coach and coach == self.captain_email_value:
-            self.add_error("coach_email", "The coach needs a different email from the captain.")
         school = data.get("school_name")
         region = data.get("region")
         rules = self.region_rules.get(region) if region else None
@@ -229,11 +214,33 @@ class RequiredMemberForm(MemberForm):
 MemberFormSet = forms.formset_factory(MemberForm, extra=0)
 
 
-def check_member_emails(form, members):
-    """Per-row errors for member emails: taken this season, or repeated on the form."""
-    seen = {form.captain_email_value, form.cleaned_data.get("coach_email")}
+class RegistrationCoachForm(forms.Form):
+    """A coach row on the register page. Blank rows are ignored."""
+
+    full_name = forms.CharField(label="Coach's name", max_length=200, required=False)
+    email = forms.EmailField(
+        label="Coach's email",
+        required=False,
+        widget=forms.EmailInput(attrs={"data-check": "coach_email"}),
+        help_text="We'll email them an invitation to confirm.",
+    )
+
+    def clean(self):
+        data = super().clean()
+        if bool(data.get("full_name")) != bool(data.get("email")) and not self.errors:
+            raise forms.ValidationError("Enter both a name and an email, or leave both blank.")
+        return data
+
+    @property
+    def is_blank(self):
+        return not (self.cleaned_data.get("full_name") or self.cleaned_data.get("email"))
+
+
+def check_member_emails(form, members, coaches=()):
+    """Per-row errors for coach and member emails: taken this season, or repeated on the form."""
+    seen = {form.captain_email_value}
     ok = True
-    for member in members:
+    for member in [*coaches, *members]:
         if member.is_blank:
             continue
         email = member.cleaned_data["email"].strip().lower()

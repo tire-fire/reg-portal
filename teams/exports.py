@@ -20,13 +20,13 @@ def teams_csv(teams, questions=()):
         "Captain verified", "Members", "Registered at", *(q.label for q in questions),
     ])
     for team in teams:
-        coach, captain = team.coach, team.captain
+        coaches, captain = team.coaches, team.captain
         writer.writerow([
             team.team_id, team.season.name, team.school_name, team.school_city,
             team.school_state, team.region.name, team.state.name,
             team.get_payment_status_display(),
-            coach.full_name if coach else "", coach.email if coach else "",
-            "yes" if coach and coach.is_verified else "no",
+            "; ".join(c.full_name for c in coaches), "; ".join(c.email for c in coaches),
+            "; ".join("yes" if c.is_verified else "no" for c in coaches) or "no",
             captain.full_name if captain else "", captain.email if captain else "",
             "yes" if captain and captain.is_verified else "no",
             "; ".join(f"{m.full_name} <{m.email}>" for m in team.roster),
@@ -37,7 +37,7 @@ def teams_csv(teams, questions=()):
 
 
 def people_csv(teams, questions=()):
-    """One row per person (coach and players), with a column per person question.
+    """One row per person (coaches and players), with a column per person question.
 
     For catering lists, badges and the like.
     """
@@ -47,7 +47,7 @@ def people_csv(teams, questions=()):
         "Presentation role", *(q.label for q in questions),
     ])
     for team in teams:
-        people = [team.coach, *team.roster] if team.coach else team.roster
+        people = [*team.coaches, *team.roster]
         for person in people:
             writer.writerow([
                 team.team_id, team.school_name, team.region.name, team.state.name,
@@ -71,7 +71,7 @@ def roster_csv(teams, filename="teams.csv"):
     response, writer = _csv_response(filename)
     writer.writerow([*COLUMNS, "team_id", "status", "email_verified"])
     for team in teams:
-        people = [p for p in (team.captain, team.coach) if p]
+        people = list(team.contacts)
         people += [m for m in team.roster if m.kind == m.Kind.MEMBER]
         for person in people:
             if person.kind == person.Kind.MEMBER:

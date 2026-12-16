@@ -9,7 +9,10 @@
         "runserver",
         "8000"
       ],
-      "port": 8000
+      "port": 8000,
+      "env": {
+        "DJANGO_DEBUG": "1"
+      }
     }
   ]
 }

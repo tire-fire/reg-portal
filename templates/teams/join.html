@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}Join {{ team.school_name }} · {{ portal_name }}{% endblock %}
+{% block content %}
+<article>
+  <header><hgroup><h1>Join {{ team.school_name }}</h1><p>Team <code>{{ team.team_id }}</code> · {{ team.region }} · {{ team.season }}</p></hgroup></header>
+  {% if not roster_open %}
+    <p>This team's roster is closed, so new members can't join right now. Ask your team captain or coach.</p>
+  {% elif full %}
+    <p>This team's roster is full ({{ rules.summary }}). Ask your team captain or coach.</p>
+  {% else %}
+    <p>Your team captain shared this private link so you can add yourself to the roster. Don't share it outside your team.</p>
+    <form method="post" novalidate>{% csrf_token %}{% include "form_fields.html" %}<button type="submit">Join team</button></form>
+  {% endif %}
+</article>
+{% endblock %}
