@@ -74,7 +74,6 @@ class AdminIntegrityTests(TestCase):
         mapping = RoleMapping.objects.create(group_name="west-admin", role="administrator")
         mapping.regions.add(self.team.region)
         self.client.force_login(staff_user("west@example.org", "west-admin", "circus-viewers"))
-        self.team.events.all().delete()  # Audit permissions must not mask the region check.
         east = Team.objects.create(
             team_id="east", season=self.team.season, state=self.team.state,
             region=Region.objects.get(code="eastern"), school_name="East",

@@ -577,6 +577,17 @@ class TeamAdmin(ModelAdmin):
             request.user, Role.ADMINISTRATOR, obj.region_id if obj is not None else None
         )
 
+    def get_deleted_objects(self, objs, request):
+        # A team's members, documents and submissions are part of the team: whoever may delete
+        # the team may delete them with it (their files go too), even without permission to
+        # delete them one by one. Audit events aren't deleted at all; they outlive the team.
+        from competitions.models import Submission
+        from documents.models import Document
+
+        deleted, counts, perms_needed, protected = super().get_deleted_objects(objs, request)
+        owned = {str(model._meta.verbose_name) for model in (TeamMember, Document, Submission)}
+        return deleted, counts, perms_needed - owned, protected
+
     @transaction.atomic
     def delete_model(self, request, obj):
         services.lock_seasons([obj.season_id])
@@ -584,6 +595,7 @@ class TeamAdmin(ModelAdmin):
         if team is not None:
             if not self.has_delete_permission(request, team):
                 raise PermissionDenied
+            self._log_deleted(request, [team])
             super().delete_model(request, team)
 
     @transaction.atomic
@@ -594,7 +606,16 @@ class TeamAdmin(ModelAdmin):
         teams = Team.objects.filter(pk__in=candidates)
         if any(not self.has_delete_permission(request, team) for team in teams):
             raise PermissionDenied
+        self._log_deleted(request, teams)
         super().delete_queryset(request, teams)
+
+    def _log_deleted(self, request, teams):
+        # Logged before the delete; the team's events, this one included, are left as they are.
+        for team in teams:
+            log_event(
+                "team.deleted", f"Deleted team {team} ({team.region}, {team.season}).",
+                team=team, actor=request.user, team_id=team.team_id,
+            )
 
     def formfield_for_foreignkey(self, db_field, request, **kwargs):
         if db_field.name == "region":

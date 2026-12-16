@@ -595,18 +595,26 @@ class PortalSettings(models.Model):
 
 
 class AuditEvent(models.Model):
-    """Append-only log. Team events make up the team timeline."""
+    """Append-only log. Team events make up the team timeline.
+
+    Deleting a team or user leaves its events exactly as they were. The links have no database
+    constraint, so they keep the deleted row's id; team_label still says which team it was.
+    """
 
     team = models.ForeignKey(
         "teams.Team",
-        on_delete=models.CASCADE,
+        on_delete=models.DO_NOTHING,
+        db_constraint=False,
         null=True,
         blank=True,
         related_name="events",
     )
+    # The team as it was named when the event was logged, e.g. "CCD27-GQDXH – Example High".
+    team_label = models.CharField(max_length=250, blank=True)
     actor = models.ForeignKey(
         settings.AUTH_USER_MODEL,
-        on_delete=models.SET_NULL,
+        on_delete=models.DO_NOTHING,
+        db_constraint=False,
         null=True,
         blank=True,
         related_name="+",
@@ -627,5 +635,6 @@ def log_event(kind, message, *, team=None, actor=None, **data):
     if actor is not None and not getattr(actor, "is_authenticated", False):
         actor = None
     return AuditEvent.objects.create(
-        team=team, actor=actor, kind=kind, message=message, data=data
+        team=team, team_label=str(team) if team is not None else "",
+        actor=actor, kind=kind, message=message, data=data,
     )
