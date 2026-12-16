@@ -10,7 +10,7 @@ import secrets
 
 ALPHABET = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"
 BODY_LENGTH = 4
-PATTERN = re.compile(r"\bC(\d{2,4})-([" + ALPHABET + r"]{5})\b", re.IGNORECASE)
+PATTERN = re.compile(r"\bC(\d{2,4})-([" + ALPHABET + r"]{5})\b", re.IGNORECASE | re.ASCII)
 
 
 def check_char(body):

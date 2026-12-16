@@ -33,6 +33,28 @@ class Season(models.Model):
     def __str__(self):
         return self.name
 
+    @property
+    def has_valid_code(self):
+        return (
+            isinstance(self.code, str)
+            and 2 <= len(self.code) <= 4
+            and self.code.isascii()
+            and self.code.isdecimal()
+        )
+
+    @property
+    def can_register(self):
+        return self.is_current and self.registration_open and self.has_valid_code
+
+    def clean_fields(self, exclude=None):
+        super().clean_fields(exclude=exclude)
+        if (exclude and "code" in exclude) or self.has_valid_code:
+            return
+        # Keep historical codes, but don't allow assigning a new invalid code.
+        if not self._state.adding and type(self).objects.filter(pk=self.pk, code=self.code).exists():
+            return
+        raise ValidationError({"code": "Use 2 to 4 ASCII digits (0–9)."})
+
     @classmethod
     def current(cls):
         return cls.objects.filter(is_current=True).first()
@@ -413,6 +435,22 @@ class CustomField(models.Model):
             self.choices = ""  # e.g. left over from switching Pick any to Short text
         if self.applies_to == self.AppliesTo.TEAM and self.ask_coach:
             raise ValidationError({"ask_coach": "Only applies to person questions."})
+        if self._state.adding:
+            return
+        original = type(self).objects.filter(pk=self.pk).values_list("field_type", "key").first()
+        if not original:
+            return
+        old_type, key = original
+        if old_type == self.field_type or (old_type, self.field_type) == (self.Type.TEXT, self.Type.LONG_TEXT):
+            return
+        from teams.models import Team, TeamMember
+
+        # Questions may have changed scope since these answers were recorded.
+        if any(model.objects.filter(answers__has_key=key).exists() for model in (Team, TeamMember)):
+            raise ValidationError({
+                "field_type": "This question already has answers. Turn it off and add a new "
+                "question instead of changing its type."
+            })
 
 
 class RegionSchedule(models.Model):

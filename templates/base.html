@@ -20,7 +20,7 @@
         {% if not is_staff_member %}<li><a href="{% url 'teams:dashboard' %}">Team Info</a></li>{% endif %}
         <li><form method="post" action="{% url 'accounts:logout' %}">{% csrf_token %}<input type="submit" class="secondary outline" value="Log out" title="Log out {{ user.email }}"></form></li>
       {% else %}
-        <li><a href="{% url 'teams:register' %}">Register</a></li>
+        {% if season and season.can_register %}<li><a href="{% url 'teams:register' %}">Register</a></li>{% endif %}
         <li><a href="{% url 'accounts:login' %}" role="button">Log in</a></li>
       {% endif %}
     </ul>

@@ -32,7 +32,13 @@ def event_list(request):
     if region:
         # Events with no regions apply to everyone.
         events = events.filter(Q(regions=region) | Q(regions__isnull=True)).distinct()
-    category = EventCategory.objects.filter(pk=request.GET.get("category") or None).first()
+    try:
+        category_id = int(request.GET.get("category", ""))
+    except ValueError:
+        category_id = 0
+    category = None
+    if 0 < category_id <= 2**63 - 1:  # BigAutoField range
+        category = EventCategory.objects.filter(pk=category_id).first()
     if category:
         events = events.filter(category=category)
 

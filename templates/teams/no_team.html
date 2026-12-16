@@ -2,5 +2,6 @@
 {% block content %}
 <article><header><h1>No team yet</h1></header>
 <p>Your account isn't the captain or coach of a team.</p>
-<p><a role="button" href="{% url 'teams:register' %}">Register a team</a></p></article>
+{% if season and season.can_register %}<p><a role="button" href="{% url 'teams:register' %}">Register a team</a></p>{% endif %}
+</article>
 {% endblock %}

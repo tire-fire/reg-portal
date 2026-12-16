@@ -3,10 +3,13 @@
 import re
 import uuid
 from dataclasses import dataclass, field
+from functools import wraps
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
+from django.contrib.auth.hashers import make_password
 from django.core import signing
+from django.core.exceptions import PermissionDenied
 from django.db import IntegrityError, transaction
 from django.urls import reverse
 from django.utils import timezone
@@ -14,7 +17,7 @@ from django.utils import timezone
 from accounts.roles import ALL_REGIONS, Role, has_role, region_scope
 from core import custom_fields, rules as team_rules_mod
 from core.emails import absolute_url, send_system_email
-from core.models import CustomField, PortalSettings, TeamState, TeamTransition, log_event
+from core.models import CustomField, PortalSettings, Season, TeamState, TeamTransition, log_event
 
 from . import team_ids
 from .models import Team, TeamMember
@@ -25,6 +28,42 @@ TOKEN_SALT = "teams.member-email"
 
 class TeamRuleError(Exception):
     """A registration or roster rule was broken. The message is user-facing."""
+
+
+def lock_seasons(season_ids):
+    """Serialize email claims across teams, in a consistent order for bulk edits."""
+    list(Season.objects.select_for_update().filter(pk__in=season_ids).order_by("pk").values_list("pk", flat=True))
+
+
+def _lock_team(team, actor=None):
+    lock_seasons([team.season_id])
+    try:
+        team.refresh_from_db()
+    except Team.DoesNotExist as exc:
+        raise PermissionDenied from exc
+    if actor is not None and not can_edit_roster(actor, team):
+        raise PermissionDenied
+
+
+def _lock_member(member, actor=None):
+    team = member.team
+    _lock_team(team, actor)
+    try:
+        member.refresh_from_db()
+    except TeamMember.DoesNotExist as exc:
+        raise TeamRuleError("This person is no longer on the team.") from exc
+    member.team = team
+
+
+def _after_commit(send):
+    """Keep SMTP outside write transactions, including CSV imports and previews."""
+    @wraps(send)
+    def queue(*args, **kwargs):
+        transaction.on_commit(lambda: send(*args, **kwargs), robust=True)
+    return queue
+
+
+notify = _after_commit(send_system_email)
 
 
 # Email uniqueness ---------------------------------------------------------
@@ -170,6 +209,9 @@ def register_team(season, reg, *, user=None, staff=None, send_invites=True, allo
     registration window doesn't apply, no password is needed, and the captain
     is emailed an invitation to set up their account (like the coach).
     """
+    season = Season.objects.select_for_update().get(pk=season.pk)
+    if not season.has_valid_code:
+        raise TeamRuleError("Set a numeric season code before registering teams.")
     captain_email = (user.email if user else reg.captain_email).strip().lower()
     coaches = reg.all_coaches
     member_emails = [m[1].strip().lower() for m in reg.members]
@@ -178,7 +220,7 @@ def register_team(season, reg, *, user=None, staff=None, send_invites=True, allo
     if len(set(all_emails)) != len(all_emails):
         raise TeamRuleError("Each person on the team needs a different email address.")
     rules = team_rules_mod.rules_for(season, reg.region)
-    if staff is None and (not team_rules_mod.registration_open(rules) or not season.registration_open):
+    if staff is None and (not season.can_register or not team_rules_mod.registration_open(rules)):
         raise TeamRuleError(f"Registration for {reg.region} is closed.")
     if staff is not None and not has_role(staff, Role.ORGANIZER, reg.region):
         raise TeamRuleError(f"You can't add teams to {reg.region}.")
@@ -217,7 +259,6 @@ def register_team(season, reg, *, user=None, staff=None, send_invites=True, allo
         state=TeamState.initial(),
         answers=reg.team_answers,
     )
-    now = timezone.now()
     captain = TeamMember.objects.create(
         team=team,
         kind=TeamMember.Kind.CAPTAIN,
@@ -250,7 +291,7 @@ def register_team(season, reg, *, user=None, staff=None, send_invites=True, allo
         if send_invites:
             send_captain_invite(captain, actor=staff)
             for coach in coach_members:
-                send_coach_invite(coach, actor=staff, sent_at=now)
+                send_coach_invite(coach, actor=staff)
         return team
 
     log_event(
@@ -262,63 +303,70 @@ def register_team(season, reg, *, user=None, staff=None, send_invites=True, allo
     if not captain.is_verified:
         send_verification(captain, actor=user)
     for coach in coach_members:
-        send_coach_invite(coach, actor=user, sent_at=now)
+        send_coach_invite(coach, actor=user)
     return team
 
 
+@_after_commit
 def send_captain_invite(captain, *, actor=None):
     """For a team the organizers created: the captain confirms and sets up their account."""
     team = captain.team
     link = absolute_url(reverse("teams:invite", args=[make_member_token(captain)]))
-    send_system_email(
+    if send_system_email(
         captain.email,
         f"Your team {team.team_id} is registered: set up your account",
         "captain_invite",
         {"captain": captain, "team": team, "link": link},
-    )
-    captain.invited_at = timezone.now()
-    captain.save(update_fields=["invited_at"])
-    log_event("captain.invited", f"Captain invitation sent to {captain.email}.", team=team, actor=actor)
+    ):
+        _record_delivery(captain, actor, "captain.invited", "Captain invitation")
 
 
+@_after_commit
 def send_verification(member, *, actor=None):
     link = absolute_url(reverse("teams:verify", args=[make_member_token(member)]))
-    send_system_email(
+    if send_system_email(
         member.email,
         f"Verify your email for team {member.team.team_id}",
         "verify_email",
         {"member": member, "team": member.team, "link": link},
-    )
-    member.invited_at = timezone.now()
-    member.save(update_fields=["invited_at"])
-    log_event(
-        "member.verification_sent",
-        f"Verification email sent to {member.email}.",
-        team=member.team,
-        actor=actor,
-    )
+    ):
+        _record_delivery(member, actor, "member.verification_sent", "Verification email")
 
 
-def send_coach_invite(coach, *, actor=None, sent_at=None):
+@_after_commit
+def send_coach_invite(coach, *, actor=None):
     team = coach.team
     link = absolute_url(reverse("teams:invite", args=[make_member_token(coach)]))
-    send_system_email(
+    if send_system_email(
         coach.email,
         f"You've been listed as coach for team {team.team_id}",
         "coach_invite",
         {"coach": coach, "team": team, "captain": team.captain, "link": link},
-    )
-    coach.invited_at = sent_at or timezone.now()
-    coach.save(update_fields=["invited_at"])
-    log_event("coach.invited", f"Coach invitation sent to {coach.email}.", team=team, actor=actor)
+    ):
+        _record_delivery(coach, actor, "coach.invited", "Coach invitation")
 
 
+@transaction.atomic
+def _record_delivery(member, actor, kind, label):
+    lock_seasons([member.team.season_id])
+    if TeamMember.objects.filter(pk=member.pk, email=member.email).update(invited_at=timezone.now()):
+        log_event(kind, f"{label} sent to {member.email}.", team=member.team, actor=actor)
+
+
+@transaction.atomic
 def resend(member, *, actor=None):
+    _lock_member(member)
+    team = member.team
+    if actor and not (can_manage_team(actor, team) or member_role_for(actor, team)):
+        raise PermissionDenied
     if member.is_verified:
         raise TeamRuleError(f"{member.email} is already verified.")
     if member.kind == TeamMember.Kind.COACH:
-        member.declined_at = None
-        member.save(update_fields=["declined_at"])
+        if member.declined_at:
+            ensure_email_available(member.email, team.season, exclude_team=team)
+            check_coaches(team_rules_mod.team_rules(team), len(team.active_coaches) + 1)
+            member.declined_at = None
+            member.save(update_fields=["declined_at"])
         send_coach_invite(member, actor=actor)
     elif member.kind == TeamMember.Kind.CAPTAIN:
         if member.user is None:  # created by organizers, no account yet
@@ -332,10 +380,16 @@ def resend(member, *, actor=None):
 @transaction.atomic
 def mark_verified(member, user=None):
     """Record that the person proved control of the address."""
+    _lock_member(member)
+    if member.declined_at:
+        raise TeamRuleError("This invitation was declined.")
+    if not member.is_verified:
+        _mark_verified(member, user)
+
+
+def _mark_verified(member, user):
     now = timezone.now()
-    if member.email_verified_at is None:
-        member.email_verified_at = now
-    member.declined_at = None
+    member.email_verified_at = now
     if user is not None:
         member.user = user
         if user.email_verified_at is None and user.email == member.email:
@@ -351,26 +405,35 @@ def mark_verified(member, user=None):
     notify_if_ready(member.team)
 
 
-def accept_coach_invite(coach, *, full_name, password=None, user=None, answers=None):
-    """Coach accepts: create their account (or link an existing one)."""
+@transaction.atomic
+def accept_invite(coach, *, full_name, password=None, answers=None):
+    """Return the account and whether this invitation created it."""
+    _lock_member(coach)
+    if coach.is_verified:
+        raise TeamRuleError("This invitation was already accepted.")
     if coach.declined_at:
         raise TeamRuleError("This invitation was declined. Ask the captain to resend it.")
     ensure_email_available(coach.email, coach.team.season, exclude_team=coach.team)
-    if user is None:
-        user = User.objects.filter(email=coach.email).first()
-    if user is None:
-        user = User.objects.create_user(
-            email=coach.email, password=password, full_name=full_name
+    if password:
+        user, created = User.objects.get_or_create(
+            email=coach.email, defaults={"password": lambda: make_password(password), "full_name": full_name}
         )
+    else:
+        user = User.objects.filter(email=coach.email).first()
+        if user is None:
+            raise TeamRuleError("Reload this page to set a password.")
+        created = False
     if full_name:
         coach.full_name = full_name
     if answers is not None:
         coach.answers = answers
-    mark_verified(coach, user)
-    return user
+    _mark_verified(coach, user)
+    return user, created
 
 
+@transaction.atomic
 def decline_coach_invite(coach):
+    _lock_member(coach)
     if coach.is_verified:
         raise TeamRuleError("This invitation was already accepted.")
     coach.declined_at = timezone.now()
@@ -378,7 +441,7 @@ def decline_coach_invite(coach):
     log_event("coach.declined", f"{coach.email} declined the coach invitation.", team=coach.team)
     captain = coach.team.captain
     if captain:
-        send_system_email(
+        notify(
             captain.email,
             f"Coach invitation declined for team {coach.team.team_id}",
             "coach_declined",
@@ -395,7 +458,7 @@ def notify_if_ready(team):
     log_event("team.ready_for_review", "Captain and coaches verified. Ready for review.", team=team)
     address = PortalSettings.load().staff_notification_email
     if address:
-        send_system_email(
+        notify(
             address,
             f"Team {team.team_id} is ready for review",
             "team_ready",
@@ -478,6 +541,9 @@ def can_edit_roster(user, team):
 @transaction.atomic
 def set_roster_override(team, override, *, until=None, reason="", actor=None):
     """Region leaders reopen a team's roster until a date, lock it, or clear the override."""
+    _lock_team(team)
+    if actor and not can_manage_team(actor, team):
+        raise PermissionDenied
     team.roster_override = override
     team.roster_open_until = until if override == Team.RosterOverride.OPEN else None
     team.save(update_fields=["roster_override", "roster_open_until", "updated_at"])
@@ -493,7 +559,7 @@ def set_roster_override(team, override, *, until=None, reason="", actor=None):
     log_event("roster.override", message, team=team, actor=actor)
     recipients = [m.email for m in team.contacts if not m.declined_at]
     if recipients:
-        send_system_email(
+        notify(
             recipients,
             f"Roster update for team {team.team_id}",
             "roster_override",
@@ -574,7 +640,14 @@ def coach_rows(user, team):
 
 @transaction.atomic
 def add_member(team, *, full_name, email, presentation_role=None, answers=None,
-               is_alternate=False, is_graduate=False, actor=None):
+               is_alternate=False, is_graduate=False, actor=None, via_join_link=False):
+    code = team.join_code
+    _lock_team(team, actor)
+    if via_join_link:
+        if not code or team.join_code != code:
+            raise TeamRuleError("This join link is no longer active.")
+        if not roster_status(team)[0]:
+            raise TeamRuleError("This team's roster is closed, so new members can't join right now.")
     email = email.strip().lower()
     check_roster(team_rules_mod.team_rules(team), roster_flags(team, extra=[(is_alternate, is_graduate)]))
     if team.members.filter(email=email).exists():
@@ -591,12 +664,15 @@ def add_member(team, *, full_name, email, presentation_role=None, answers=None,
         is_graduate=is_graduate,
     )
     log_event("roster.added", f"Added {member.full_name} ({email}).", team=team, actor=actor)
+    if via_join_link:
+        log_event("roster.joined", f"{member.full_name} joined using the team's join link.", team=team)
     return member
 
 
 @transaction.atomic
 def update_member(member, *, full_name, email, presentation_role=None, answers=None,
                   is_alternate=None, is_graduate=None, actor=None):
+    _lock_member(member, actor)
     email = email.strip().lower()
     team = member.team
     if member.kind == TeamMember.Kind.CAPTAIN:
@@ -657,7 +733,9 @@ def changed_labels(old, new, question_list):
     return [q.label.lower() for q in question_list if (old or {}).get(q.key) != (new or {}).get(q.key)]
 
 
+@transaction.atomic
 def update_team_answers(team, answers, *, actor=None):
+    _lock_team(team, actor)
     if answers == team.answers:
         return
     changed = changed_labels(team.answers, answers, custom_fields.team_questions())
@@ -671,7 +749,9 @@ def update_team_answers(team, answers, *, actor=None):
     )
 
 
+@transaction.atomic
 def remove_member(member, *, actor=None):
+    _lock_member(member, actor)
     if member.kind != TeamMember.Kind.MEMBER:
         raise TeamRuleError("The captain and coaches can't be removed from the roster here.")
     log_event(
@@ -685,6 +765,7 @@ def remove_member(member, *, actor=None):
 
 @transaction.atomic
 def add_coach(team, *, full_name, email, actor=None):
+    _lock_team(team, actor)
     email = email.strip().lower()
     check_coaches(team_rules_mod.team_rules(team), len(team.active_coaches) + 1)
     if team.members.filter(email=email).exists():
@@ -700,7 +781,10 @@ def add_coach(team, *, full_name, email, actor=None):
 
 @transaction.atomic
 def remove_coach(coach, *, actor=None):
+    _lock_member(coach, actor)
     team = coach.team
+    if actor and not can_remove_coach(actor, team, coach):
+        raise PermissionDenied
     if coach.kind != TeamMember.Kind.COACH:
         raise TeamRuleError("That person isn't a coach.")
     if not coach.declined_at:
@@ -720,7 +804,17 @@ def remove_coach(coach, *, actor=None):
 def change_coach(team, *, full_name, email, old=None, actor=None):
     """Replace a coach (the first one unless `old` is given) and invite the new one."""
     email = email.strip().lower()
-    old = old or team.coach
+    _lock_team(team, actor)
+    if old is not None:
+        old = team.members.filter(pk=old.pk, kind=TeamMember.Kind.COACH).first()
+        if old is None:
+            raise TeamRuleError("That coach is no longer on the team.")
+    else:
+        old = team.coach
+    if actor and not can_change_coach(actor, team, old):
+        raise PermissionDenied
+    if not old or old.declined_at:
+        check_coaches(team_rules_mod.team_rules(team), len(team.active_coaches) + 1)
     if old and old.email == email:
         raise TeamRuleError("That's already the coach's email.")
     if team.members.filter(email=email).exists():
@@ -749,8 +843,10 @@ def change_coach(team, *, full_name, email, old=None, actor=None):
 # Join links ----------------------------------------------------------------------
 
 
+@transaction.atomic
 def set_join_link(team, *, enabled, actor=None):
     """Turn the team's private join link on (a fresh one each time) or off."""
+    _lock_team(team, actor)
     team.join_code = uuid.uuid4() if enabled else None
     team.save(update_fields=["join_code", "updated_at"])
     if enabled:
@@ -766,19 +862,6 @@ def team_for_join_code(code):
         .filter(join_code=code)
         .first()
     )
-
-
-def join_team(team, *, full_name, email, presentation_role=None, answers=None,
-              is_alternate=False, is_graduate=False):
-    """A member adds themselves from the team's join link."""
-    if not roster_status(team)[0]:
-        raise TeamRuleError("This team's roster is closed, so new members can't join right now.")
-    member = add_member(
-        team, full_name=full_name, email=email, presentation_role=presentation_role,
-        answers=answers, is_alternate=is_alternate, is_graduate=is_graduate,
-    )
-    log_event("roster.joined", f"{member.full_name} joined using the team's join link.", team=team)
-    return member
 
 
 # Checklist & transitions ---------------------------------------------------
@@ -848,10 +931,11 @@ def apply_transition(team, transition, *, actor, reason="", override=False):
     Unmet checks don't block outright (approval is always a human call), but
     the actor has to acknowledge them and give a reason.
     """
-    team = Team.objects.select_for_update().get(pk=team.pk)
+    _lock_team(team)
     if transition.from_state_id != team.state_id:
         raise TeamRuleError("The team's state changed since you loaded the page.")
-    if transition not in available_transitions(team, actor):
+    transition = next((current for current in available_transitions(team, actor) if current == transition), None)
+    if transition is None:
         raise TeamRuleError("You can't make that change.")
     reason = reason.strip()
     warnings = transition_warnings(team, transition)
@@ -860,7 +944,7 @@ def apply_transition(team, transition, *, actor, reason="", override=False):
     if (transition.require_reason or warnings) and not reason:
         raise TeamRuleError("A reason is required for this change.")
 
-    if transition.to_state.blocks_emails and not transition.from_state.blocks_emails:
+    if transition.to_state.blocks_emails and not team.state.blocks_emails:
         # Re-activating an archived team: its people must not have joined
         # another team in the meantime.
         for member in team.members.filter(declined_at__isnull=True):
@@ -884,7 +968,7 @@ def apply_transition(team, transition, *, actor, reason="", override=False):
     if transition.notify_team:
         recipients = [m.email for m in team.contacts if m.is_verified]
         if recipients:
-            send_system_email(
+            notify(
                 recipients,
                 f"Team {team.team_id} is now {team.state.label_for_team}",
                 "state_changed",

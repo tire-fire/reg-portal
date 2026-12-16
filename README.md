@@ -135,7 +135,8 @@ season, a payment page) is seeded by `core/migrations/0003_seed_defaults.py` and
 Teams only see their own team, on the main site's **Team Info** page (`/team/`).
 
 Roles come from groups, mapped in **Admin → Role mappings**: the IdP's groups claim for SSO staff, or the groups an administrator assigns to a local staff account (see Configuration). A mapping with no regions
-covers all regions. Group membership is refreshed at every SSO login; mapping edits apply immediately.
+covers all regions. Reassign or remove mappings before deleting a region they reference.
+Group membership is refreshed at every SSO login; mapping edits apply immediately.
 The defaults are `circus-admins`, `circus-organizers`, `circus-graders` and `circus-viewers`. Rename them
 to match your IdP.
 
@@ -151,7 +152,8 @@ to match your IdP.
    OIDC_RP_CLIENT_ID=...
    OIDC_RP_CLIENT_SECRET=...
    ```
-Any other standards-compliant provider works the same way. If groups arrive under a different claim, set
+If configuring endpoints manually instead of using discovery, set `OIDC_OP_ISSUER` to the provider's
+exact issuer URL. If groups arrive under a different claim, set
 `OIDC_GROUPS_CLAIM`. Staff users are matched on the provider's `(iss, sub)`, not email. An SSO login whose
 email already belongs to a team account is refused.
 

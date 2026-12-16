@@ -7,7 +7,7 @@
     <h1>{{ portal_name }}</h1>
     <p>Team registration for the Collegiate Cyber Defense Competition regionals{% if season %}, {{ season.name }} season{% endif %}.</p>
   </hgroup>
-  {% if season and season.registration_open %}
+  {% if season and season.can_register %}
     <p><a href="{% url 'teams:register' %}" role="button">Register a team</a>
        <a href="{% url 'accounts:login' %}" role="button" class="secondary outline">Log in</a></p>
   {% else %}

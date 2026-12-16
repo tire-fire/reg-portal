@@ -107,27 +107,35 @@ class StaffOIDCBackend(OIDCAuthenticationBackend):
             return None
 
     def get_userinfo(self, access_token, id_token, payload):
-        # Userinfo lacks `iss`, and some providers only put groups in the ID
-        # token, so merge both. Userinfo wins on conflicts.
-        userinfo = super().get_userinfo(access_token, id_token, payload)
-        return {**payload, **userinfo}
+        # The base backend verifies the ID token's signature and nonce, not issuer or audience.
+        issuer = settings.OIDC_OP_ISSUER
+        if not isinstance(issuer, str) or not issuer or payload.get("iss") != issuer:
+            raise SuspiciousOperation("ID token issuer does not match the configured issuer.")
 
-    def expected_issuer(self):
-        return settings.OIDC_OP_ISSUER or ""
+        client_id = self.OIDC_RP_CLIENT_ID
+        audiences = payload.get("aud")
+        if not isinstance(audiences, list):
+            audiences = [audiences]
+        if client_id not in audiences or not all(isinstance(a, str) and a for a in audiences):
+            raise SuspiciousOperation("ID token audience does not include this client.")
+        if (len(audiences) > 1 or "azp" in payload) and payload.get("azp") != client_id:
+            raise SuspiciousOperation("ID token authorized party does not match this client.")
+
+        subject = payload.get("sub")
+        if not isinstance(subject, str) or not subject:
+            raise SuspiciousOperation("ID token has no subject.")
+        userinfo = super().get_userinfo(access_token, id_token, payload)
+        if not isinstance(userinfo, dict) or userinfo.get("sub") != subject:
+            raise SuspiciousOperation("UserInfo subject does not match the ID token.")
+        # Subject-bound UserInfo can fill gaps, but cannot override signed claims.
+        return {**userinfo, **payload}
 
     def verify_claims(self, claims):
-        if not claims.get("sub") or not claims.get("email"):
-            logger.warning("OIDC login rejected: missing sub or email claim.")
-            return False
-        expected = self.expected_issuer()
-        if expected and claims.get("iss") != expected:
-            logger.warning("OIDC login rejected: issuer %r != %r", claims.get("iss"), expected)
-            return False
-        return True
+        email = claims.get("email")
+        return isinstance(email, str) and bool(email.strip())
 
     def filter_users_by_claims(self, claims):
-        issuer = claims.get("iss") or self.expected_issuer()
-        return User.objects.filter(oidc_issuer=issuer, oidc_sub=claims["sub"])
+        return User.objects.filter(oidc_issuer=claims["iss"], oidc_sub=claims["sub"])
 
     def create_user(self, claims):
         email = claims["email"].strip().lower()
@@ -140,7 +148,7 @@ class StaffOIDCBackend(OIDCAuthenticationBackend):
         user = User(
             email=email,
             auth_source=User.Source.OIDC,
-            oidc_issuer=claims.get("iss") or self.expected_issuer(),
+            oidc_issuer=claims["iss"],
             oidc_sub=claims["sub"],
             email_verified_at=timezone.now(),
         )

@@ -52,6 +52,7 @@ KEYS = {
     "EMAIL_BACKEND": ("email", "backend"),
     "EMAIL_HOST": ("email", "host"),
     "EMAIL_PORT": ("email", "port"),
+    "EMAIL_TIMEOUT": ("email", "timeout"),
     "EMAIL_HOST_USER": ("email", "user"),
     "EMAIL_HOST_PASSWORD": ("email", "password"),
     "EMAIL_USE_TLS": ("email", "use_tls"),
