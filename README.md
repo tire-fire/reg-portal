@@ -307,5 +307,6 @@ docker run --rm -p 8000:8000 -e DJANGO_SECRET_KEY=change-me -e DJANGO_ALLOWED_HO
 
 The image keeps uploads and the default SQLite database in `/data`. To run a management
 command, pass it as `manage.py …`. For Kubernetes, see [charts/reg-portal](charts/reg-portal/README.md).
+For one host with PostgreSQL, use Docker Compose: see [deploy/compose](deploy/compose/README.md).
 - Login throttling uses Django's cache. Configure a shared cache (Redis or database) when running more
   than one process.
