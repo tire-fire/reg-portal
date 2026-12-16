@@ -24,14 +24,15 @@ x-portal: &portal
 
 services:
   db:
-    image: postgres:17-alpine
+    # Same major version as the cluster's CNPG database, so its dumps restore here.
+    image: postgres:18-alpine
     restart: unless-stopped
     environment:
       POSTGRES_DB: portal
       POSTGRES_USER: portal
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
     volumes:
-      - db-data:/var/lib/postgresql/data
+      - db-data:/var/lib/postgresql   # 18+ images keep PGDATA in a versioned folder under here
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U portal -d portal"]
       interval: 5s

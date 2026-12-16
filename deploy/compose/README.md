@@ -5,7 +5,7 @@ The portal on one host with Docker Compose. It's the same setup as the Kubernete
 
 | Service | What it does |
 |---|---|
-| `db` | PostgreSQL 17. Data in the `db-data` volume. |
+| `db` | PostgreSQL 18, the same major version as the cluster. Data in the `db-data` volume. |
 | `migrate` | Applies database migrations and creates the cache table, then exits. Runs on every `up`. |
 | `portal` | The app (gunicorn) from `ghcr.io/wccomps/reg-portal:latest`. Uploaded documents and submissions in the `portal-data` volume. |
 | `ensure-admin` | Creates the break-glass admin from `ADMIN_EMAIL` and `ADMIN_PASSWORD`, then exits. |
@@ -66,6 +66,21 @@ docker compose run --rm --no-deps --entrypoint tar portal -czf - -C /data privat
 ```
 
 Restore the database with `docker compose exec -T db pg_restore -U portal -d portal --clean < portal-....dump`.
+
+## Move from the cluster
+
+Dump the CNPG database (`regportal`) and load it before the portal's first start:
+
+```bash
+ssh root@<k8s node> 'k3s kubectl -n reg-portal exec reg-portal-db-1 -c postgres -- \
+  pg_dump -U postgres -d regportal -Fc --no-owner --no-acl' > reg-portal-db.dump
+docker compose up -d db
+docker compose exec -T db pg_restore -U portal -d portal --no-owner --no-acl < reg-portal-db.dump
+docker compose up -d
+```
+
+`migrate` then brings the schema up to the image's version. Copy `DJANGO_SECRET_KEY` from the
+cluster's `reg-portal` Secret, or everyone is signed out and links already emailed stop working.
 
 ## Admin commands
 
