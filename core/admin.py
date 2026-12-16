@@ -347,10 +347,16 @@ class PortalSettingsAdmin(ModelAdmin):
 
 @admin.register(AuditEvent)
 class AuditEventAdmin(ModelAdmin):
-    list_display = ["created_at", "kind", "team", "actor", "message"]
+    list_display = ["created_at", "kind", "team_display", "actor", "message"]
     list_filter = ["kind"]
-    search_fields = ["message", "team__team_id", "actor__email"]
+    search_fields = ["message", "team__team_id", "team_label", "actor__email"]
     readonly_fields = [f.name for f in AuditEvent._meta.fields]
+
+    @admin.display(description="Team", ordering="team_label")
+    def team_display(self, obj):
+        if obj.team_id is None and obj.team_label:
+            return f"{obj.team_label} (deleted)"
+        return obj.team or obj.team_label or "–"
 
     # The audit log is append-only.
     def has_add_permission(self, request):

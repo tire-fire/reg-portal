@@ -1422,3 +1422,53 @@ class MoveTeamTests(TestCase):
             services.move_team(self.team, self.nationals, actor=organizer)
         self.team.refresh_from_db()
         self.assertEqual(self.team.region.code, "western")
+
+
+class DeleteTeamKeepsAuditTests(TestCase):
+    """Deleting a team keeps its audit trail: staff can't delete audit events, and shouldn't."""
+
+    def setUp(self):
+        self.team = services.register_team(Season.current(), registration())
+        self.label = str(self.team)
+        self.admin = staff_user("admin@wccomps.org", "circus-admins")
+        self.assertFalse(self.admin.is_superuser)
+        self.client.force_login(self.admin)
+
+    def assert_kept(self, label):
+        events = AuditEvent.objects.filter(team_label=label)
+        self.assertTrue(events.filter(kind="team.registered").exists())
+        deleted = events.get(kind="team.deleted")
+        self.assertIsNone(deleted.team_id)
+        self.assertEqual(deleted.actor, self.admin)
+        self.assertIn(label, deleted.message)
+
+    def test_delete_from_the_team_page(self):
+        url = reverse("admin:teams_team_delete", args=[self.team.pk])
+        confirm = self.client.get(url)
+        self.assertNotContains(confirm, "doesn't have permission")
+        self.assertEqual(self.client.post(url, {"post": "yes"}).status_code, 302)
+        self.assertFalse(Team.objects.filter(pk=self.team.pk).exists())
+        self.assert_kept(self.label)
+
+    def test_bulk_delete(self):
+        other = services.register_team(Season.current(), registration(
+            school_name="Second College", captain_email="cap2@example.edu",
+            coach_email="coach2@example.edu",
+        ))
+        url = reverse("admin:teams_team_changelist")
+        selected = {"action": "delete_selected", "_selected_action": [self.team.pk, other.pk]}
+        confirm = self.client.post(url, selected)
+        self.assertNotContains(confirm, "doesn't have permission")
+        self.client.post(url, {**selected, "post": "yes"})
+        self.assertFalse(Team.objects.filter(pk__in=[self.team.pk, other.pk]).exists())
+        self.assert_kept(self.label)
+        self.assert_kept(str(other))
+
+    def test_audit_admin_shows_deleted_teams(self):
+        self.client.post(reverse("admin:teams_team_delete", args=[self.team.pk]), {"post": "yes"})
+        superuser = staff_user("root@wccomps.org", "circus-admins")
+        superuser.is_superuser = True
+        superuser.save()
+        self.client.force_login(superuser)
+        page = self.client.get(reverse("admin:core_auditevent_changelist"), {"q": self.team.team_id})
+        self.assertContains(page, f"{self.label} (deleted)")

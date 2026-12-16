@@ -1,4 +1,5 @@
 import io
+import os
 import shutil
 import tempfile
 import zipfile
@@ -12,7 +13,7 @@ from django.urls import reverse
 from django.utils import timezone
 
 from accounts.models import RoleMapping
-from core.models import Region, Season, TeamState
+from core.models import AuditEvent, Region, Season, TeamState
 from teams import services as team_services
 from teams.tests import registration, staff_user, west_organizer
 
@@ -271,3 +272,20 @@ class SlotFormSetHelper:
 
     def mark_deleted(self, slot):
         self.data[f"slots-{self.slots.index(slot)}-DELETE"] = "on"
+
+
+class DeleteTeamTests(CompetitionTestCase):
+    def test_admin_deletes_a_team_with_submissions(self):
+        submission = self.submit()
+        path = submission.file.path
+        label = str(self.team)
+        admin_user = staff_user("admin@wccomps.org", "circus-admins")
+        self.client.force_login(admin_user)
+        url = reverse("admin:teams_team_delete", args=[self.team.pk])
+        self.assertNotContains(self.client.get(url), "doesn't have permission")
+        self.client.post(url, {"post": "yes"})
+        self.assertFalse(Submission.objects.exists())
+        self.assertFalse(os.path.exists(path))
+        kept = AuditEvent.objects.filter(team_label=label, team=None)
+        self.assertTrue(kept.filter(kind="submission.uploaded").exists())
+        self.assertTrue(kept.filter(kind="team.deleted").exists())
