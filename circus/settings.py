@@ -66,7 +66,7 @@ CSRF_TRUSTED_ORIGINS = env_list("DJANGO_CSRF_TRUSTED_ORIGINS")
 
 # Public base URL, used in emailed links (verification, invitations).
 SITE_URL = env("SITE_URL", "http://localhost:8000").rstrip("/")
-SITE_NAME = env("SITE_NAME", "CCDC Portal")
+SITE_NAME = env("SITE_NAME", "Competition Registration")
 # Optional square logo (a static path, e.g. img/logo-512.png for CIRCUS). Without
 # one, the site and admin show the site name as text.
 SITE_LOGO = env("SITE_LOGO", "")
@@ -145,7 +145,7 @@ AUTH_PASSWORD_VALIDATORS = [
     {"NAME": "django.contrib.auth.password_validation.UserAttributeSimilarityValidator"},
     {
         "NAME": "django.contrib.auth.password_validation.MinimumLengthValidator",
-        "OPTIONS": {"min_length": 12},
+        "OPTIONS": {"min_length": 8},
     },
     {"NAME": "django.contrib.auth.password_validation.CommonPasswordValidator"},
     {"NAME": "django.contrib.auth.password_validation.NumericPasswordValidator"},

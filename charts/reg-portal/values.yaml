@@ -22,7 +22,7 @@ config:
   SITE_URL: "https://portal.example.org"
   DJANGO_ALLOWED_HOSTS: "portal.example.org"
   DJANGO_CSRF_TRUSTED_ORIGINS: "https://portal.example.org"
-  SITE_NAME: "CCDC Portal"
+  SITE_NAME: "Competition Registration"
   TIME_ZONE: "America/Los_Angeles"
   LOG_LEVEL: "INFO"
   # sso, local or both (default: sso if OIDC is configured, else local).
@@ -32,7 +32,7 @@ config:
   # OIDC_RP_CLIENT_ID: portal
   # EMAIL_HOST: smtp.example.org
   # EMAIL_PORT: "587"
-  # DEFAULT_FROM_EMAIL: "CCDC Portal <no-reply@example.org>"
+  # DEFAULT_FROM_EMAIL: "Competition Registration <no-reply@example.org>"
 
 # Secret settings. Either list them here (the chart creates a Secret) or name
 # an existing Secret whose keys are the variable names, e.g. DJANGO_SECRET_KEY,

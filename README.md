@@ -36,7 +36,7 @@ it at registration.
 
 ### Branding
 
-`[site] name` sets the site name (default "CCDC Portal"). `[site] logo` sets an optional square
+`[site] name` sets the site name (default "Competition Registration"). `[site] logo` sets an optional square
 logo, as a static path. With no logo, the site and the admin show the name as text. To bring back
 the CIRCUS branding later, set:
 

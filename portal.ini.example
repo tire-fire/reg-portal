@@ -8,7 +8,7 @@
 ; allowed_hosts = circus.wccomps.org
 ; csrf_trusted_origins = https://circus.wccomps.org
 ; url = https://circus.wccomps.org
-; name = CCDC Portal
+; name = Competition Registration
 ; Optional square logo (static path). Without one, the name shows as text.
 ; logo = img/logo-512.png
 ; time_zone = America/Los_Angeles
