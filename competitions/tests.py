@@ -286,6 +286,6 @@ class DeleteTeamTests(CompetitionTestCase):
         self.client.post(url, {"post": "yes"})
         self.assertFalse(Submission.objects.exists())
         self.assertFalse(os.path.exists(path))
-        kept = AuditEvent.objects.filter(team_label=label, team=None)
+        kept = AuditEvent.objects.filter(team_label=label)
         self.assertTrue(kept.filter(kind="submission.uploaded").exists())
         self.assertTrue(kept.filter(kind="team.deleted").exists())

@@ -610,7 +610,7 @@ class TeamAdmin(ModelAdmin):
         super().delete_queryset(request, teams)
 
     def _log_deleted(self, request, teams):
-        # Logged before the delete; the team's events (this one included) stay, unlinked.
+        # Logged before the delete; the team's events, this one included, are left as they are.
         for team in teams:
             log_event(
                 "team.deleted", f"Deleted team {team} ({team.region}, {team.season}).",

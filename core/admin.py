@@ -347,16 +347,32 @@ class PortalSettingsAdmin(ModelAdmin):
 
 @admin.register(AuditEvent)
 class AuditEventAdmin(ModelAdmin):
-    list_display = ["created_at", "kind", "team_display", "actor", "message"]
+    list_display = ["created_at", "kind", "team_display", "actor_display", "message"]
+    # Joined, so a link to a deleted team or user comes back empty instead of failing.
+    list_select_related = ["team", "actor"]
     list_filter = ["kind"]
     search_fields = ["message", "team__team_id", "team_label", "actor__email"]
     readonly_fields = [f.name for f in AuditEvent._meta.fields]
 
     @admin.display(description="Team", ordering="team_label")
     def team_display(self, obj):
-        if obj.team_id is None and obj.team_label:
-            return f"{obj.team_label} (deleted)"
-        return obj.team or obj.team_label or "–"
+        if obj.team_id is not None and obj.team is None:
+            return f"{obj.team_label or 'Team'} (deleted)"
+        return obj.team or "–"
+
+    @admin.display(description="Actor", ordering="actor__email")
+    def actor_display(self, obj):
+        if obj.actor_id is not None and obj.actor is None:
+            return "(deleted user)"
+        return obj.actor or "–"
+
+    def get_object(self, request, object_id, from_field=None):
+        # The detail page shows every field; load the links the same forgiving way.
+        queryset = self.get_queryset(request).select_related("team", "actor")
+        try:
+            return queryset.get(pk=object_id)
+        except (AuditEvent.DoesNotExist, ValueError):
+            return None
 
     # The audit log is append-only.
     def has_add_permission(self, request):

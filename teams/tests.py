@@ -1430,6 +1430,7 @@ class DeleteTeamKeepsAuditTests(TestCase):
     def setUp(self):
         self.team = services.register_team(Season.current(), registration())
         self.label = str(self.team)
+        self.team_pk = self.team.pk
         self.admin = staff_user("admin@wccomps.org", "circus-admins")
         self.assertFalse(self.admin.is_superuser)
         self.client.force_login(self.admin)
@@ -1438,7 +1439,8 @@ class DeleteTeamKeepsAuditTests(TestCase):
         events = AuditEvent.objects.filter(team_label=label)
         self.assertTrue(events.filter(kind="team.registered").exists())
         deleted = events.get(kind="team.deleted")
-        self.assertIsNone(deleted.team_id)
+        self.assertIsNotNone(deleted.team_id)  # left as it was, pointing at the deleted team
+        self.assertFalse(Team.objects.filter(pk=deleted.team_id).exists())
         self.assertEqual(deleted.actor, self.admin)
         self.assertIn(label, deleted.message)
 
@@ -1472,3 +1474,22 @@ class DeleteTeamKeepsAuditTests(TestCase):
         self.client.force_login(superuser)
         page = self.client.get(reverse("admin:core_auditevent_changelist"), {"q": self.team.team_id})
         self.assertContains(page, f"{self.label} (deleted)")
+        event = AuditEvent.objects.get(team_label=self.label, kind="team.deleted")
+        self.assertEqual(event.team_id, self.team_pk)
+        detail = self.client.get(reverse("admin:core_auditevent_change", args=[event.pk]))
+        self.assertEqual(detail.status_code, 200)
+
+    def test_deleting_a_user_leaves_their_events(self):
+        event = AuditEvent.objects.create(team=self.team, actor=self.admin, kind="x", message="Did a thing.")
+        admin_pk = self.admin.pk
+        self.admin.delete()
+        event.refresh_from_db()
+        self.assertEqual(event.actor_id, admin_pk)
+        superuser = staff_user("root@wccomps.org", "circus-admins")
+        superuser.is_superuser = True
+        superuser.save()
+        self.client.force_login(superuser)
+        self.assertContains(self.client.get(reverse("admin:core_auditevent_changelist")), "(deleted user)")
+        self.assertEqual(self.client.get(reverse("admin:core_auditevent_change", args=[event.pk])).status_code, 200)
+        timeline = self.client.get(reverse("admin:teams_team_change", args=[self.team.pk]))
+        self.assertContains(timeline, "Did a thing.")
