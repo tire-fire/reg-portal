@@ -9,7 +9,7 @@
     <p>This team's roster is full ({{ rules.summary }}). Ask your team captain or coach.</p>
   {% else %}
     <p>Your team captain shared this private link so you can add yourself to the roster. Don't share it outside your team.</p>
-    <form method="post" novalidate>{% csrf_token %}{% include "form_fields.html" %}<button type="submit">Join team</button></form>
+    <form method="post" novalidate>{% csrf_token %}{% include "form_fields.html" %}{% include "_privacy_notice.html" %}<button type="submit">Join team</button></form>
   {% endif %}
 </article>
 {% endblock %}

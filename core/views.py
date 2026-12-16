@@ -1,4 +1,5 @@
 import nh3
+from django.conf import settings
 from django.db.models import Q
 from django.shortcuts import get_object_or_404, redirect, render
 
@@ -22,6 +23,23 @@ def home(request):
         "home.html",
         {"season": season, "events": events, "intro": home_intro(portal.home_intro, season)},
     )
+
+
+def privacy(request):
+    portal = PortalSettings.load()
+    contact = portal.privacy_contact_email or portal.staff_notification_email
+    fields = {
+        "organization": portal.organization_name,
+        "contact": f"[{contact}](mailto:{contact})" if contact else "the competition organizers",
+        "site": settings.SITE_NAME,
+        "updated": portal.privacy_policy_updated.strftime("%B %-d, %Y"),
+    }
+    text = portal.privacy_policy
+    for key, value in fields.items():
+        if key != "contact":
+            value = nh3.clean_text(value)
+        text = text.replace("{{" + key + "}}", value)
+    return render(request, "privacy.html", {"body": render_markdown(text)})
 
 
 def home_intro(text, season):

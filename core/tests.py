@@ -341,3 +341,114 @@ class HomeIntroTests(TestCase):
         PortalSettings.objects.filter(pk=1).update(home_intro="")
         response = self.client.get(reverse("home"))
         self.assertNotContains(response, "Team registration for")
+
+
+class SecurityHeaderTests(TestCase):
+    def test_public_pages_send_csp_and_permissions_policy(self):
+        response = self.client.get(reverse("home"))
+        csp = response["Content-Security-Policy"]
+        self.assertIn("frame-ancestors 'none'", csp)
+        self.assertIn("object-src 'none'", csp)
+        self.assertNotIn("unsafe-eval", csp)
+        self.assertIn("camera=()", response["Permissions-Policy"])
+        self.assertEqual(response["X-Frame-Options"], "DENY")
+        self.assertEqual(response["Referrer-Policy"], "same-origin")
+
+    def test_admin_gets_its_own_policy(self):
+        response = self.client.get("/admin/login/")
+        self.assertIn("unsafe-eval", response.get("Content-Security-Policy", ""))
+
+    def test_private_links_are_not_cached_or_indexed(self):
+        response = self.client.get("/invite/not-a-real-token/")
+        self.assertEqual(response["Cache-Control"], "no-store, private")
+        self.assertIn("noindex", response["X-Robots-Tag"])
+
+    def test_signed_in_pages_are_not_cached(self):
+        from accounts.models import User
+
+        self.client.force_login(User.objects.create_user(email="p@example.edu", password=None))
+        self.assertEqual(self.client.get(reverse("event_list"))["Cache-Control"], "no-store, private")
+
+
+class LogRedactionTests(TestCase):
+    def test_tokens_and_query_strings_are_removed(self):
+        from registration.redact import redact
+
+        self.assertEqual(redact("GET /verify/abc:def/ HTTP/1.1"), "GET /verify/[redacted] HTTP/1.1")
+        self.assertEqual(redact("GET /oidc/callback/?code=secret HTTP/1.1"), "GET /oidc/callback/?[redacted] HTTP/1.1")
+        self.assertEqual(redact("GET /join/1234/ HTTP/1.1"), "GET /join/[redacted] HTTP/1.1")
+        self.assertEqual(redact("GET /events/ HTTP/1.1"), "GET /events/ HTTP/1.1")
+
+
+class PrivacyPolicyTests(TestCase):
+    def test_policy_page_fills_in_contact_and_organization(self):
+        from core.models import PortalSettings
+
+        PortalSettings.objects.filter(pk=1).update(
+            organization_name="WCCOMPS", privacy_contact_email="privacy@example.org"
+        )
+        response = self.client.get(reverse("privacy"))
+        self.assertContains(response, "run by WCCOMPS")
+        self.assertContains(response, 'href="mailto:privacy@example.org"')
+        self.assertContains(response, "do not sell or share")
+        self.assertNotContains(response, "{{")
+
+    def test_every_page_links_the_policy_and_registration_has_a_notice(self):
+        self.assertContains(self.client.get(reverse("home")), reverse("privacy"))
+        self.assertContains(self.client.get(reverse("teams:register")), "We collect the names")
+
+
+from core.models import Season as CoreSeason  # noqa: E402
+
+
+class PrivacyRequestTests(TestCase):
+    def setUp(self):
+        from teams import services
+        from teams.tests import registration
+
+        self.team = services.register_team(CoreSeason.current(), registration(
+            members=(("Mo Member", "mo@example.edu", None, {"cf_x": "y"}),)))
+
+    def test_export_includes_memberships_and_activity(self):
+        from core.privacy import export_person
+
+        data = export_person("captain@example.edu")
+        self.assertEqual(data["account"]["email"], "captain@example.edu")
+        self.assertEqual(data["team_memberships"][0]["team_id"], self.team.team_id)
+        self.assertTrue(data["activity"])
+
+    def test_erase_member_removes_them_and_scrubs_the_timeline(self):
+        from core.models import AuditEvent
+        from core.privacy import erase_person
+        from teams.models import TeamMember
+
+        AuditEvent.objects.create(team=self.team, kind="x", message="Added Mo Member (mo@example.edu).")
+        erase_person("mo@example.edu")
+        self.assertFalse(TeamMember.objects.filter(email="mo@example.edu").exists())
+        self.assertFalse(AuditEvent.objects.filter(message__icontains="mo@example.edu").exists())
+        self.assertFalse(AuditEvent.objects.filter(message__icontains="Mo Member").exists())
+
+    def test_erase_captain_anonymizes_and_deletes_account(self):
+        from accounts.models import User
+        from core.privacy import REMOVED_NAME, erase_person
+
+        erase_person("captain@example.edu")
+        self.team.refresh_from_db()
+        self.assertEqual(self.team.captain.full_name, REMOVED_NAME)
+        self.assertFalse(User.objects.filter(email="captain@example.edu").exists())
+
+    def test_erase_command_is_a_dry_run_without_yes(self):
+        from io import StringIO
+
+        from django.core.management import call_command
+
+        out = StringIO()
+        call_command("privacy_erase", "mo@example.edu", stdout=out)
+        self.assertIn("Dry run", out.getvalue())
+        self.assertTrue(self.team.members.filter(email="mo@example.edu").exists())
+
+    def test_purge_only_past_seasons(self):
+        from django.core.management import CommandError, call_command
+
+        with self.assertRaises(CommandError):
+            call_command("privacy_purge_season", CoreSeason.current().code, "--yes")

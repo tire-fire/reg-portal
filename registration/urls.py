@@ -8,6 +8,7 @@ from core import views as core_views
 urlpatterns = [
     path("", core_views.home, name="home"),
     path("events/", core_views.event_list, name="event_list"),
+    path("privacy/", core_views.privacy, name="privacy"),
     path("events/<int:pk>/", core_views.event_detail, name="event_detail"),
     path("", include("accounts.urls")),
     path("", include("teams.urls")),

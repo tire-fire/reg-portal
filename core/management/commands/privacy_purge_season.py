@@ -1,0 +1,25 @@
+from django.core.management.base import BaseCommand, CommandError
+from django.db.models import Q
+
+from core.models import Season
+from core.privacy import purge_season
+
+
+class Command(BaseCommand):
+    help = "Retention: delete a past season's uploaded documents and sensitive answers. Dry run unless --yes."
+
+    def add_arguments(self, parser):
+        parser.add_argument("season", help="Season code or name")
+        parser.add_argument("--yes", action="store_true")
+
+    def handle(self, season, yes=False, **options):
+        found = Season.objects.filter(Q(code__iexact=season) | Q(name__iexact=season)).first()
+        if found is None:
+            raise CommandError(f"No season {season!r}.")
+        if found == Season.current():
+            raise CommandError("That's the current season; purge only past seasons.")
+        docs, people = purge_season(found, dry_run=not yes)
+        verb = "Deleted" if yes else "Would delete"
+        self.stdout.write(f"{verb} {docs} documents and sensitive answers for {people} people/teams in {found}.")
+        if not yes:
+            self.stdout.write("Dry run: run again with --yes to delete.")

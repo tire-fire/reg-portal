@@ -212,6 +212,10 @@ class PortalSettingsAdmin(ModelAdmin):
         }),
         ("Notifications", {"fields": ["staff_notification_email"]}),
         ("Home page", {"fields": ["home_intro", "home_events_count"]}),
+        ("Privacy", {
+            "description": "The public privacy policy at /privacy/, linked from every page and registration form.",
+            "fields": ["organization_name", "privacy_contact_email", "privacy_policy_updated", "privacy_policy"],
+        }),
         ("Events page", {"fields": ["events_page_title", "events_intro"]}),
     ]
 

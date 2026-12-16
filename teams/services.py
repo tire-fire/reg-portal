@@ -203,9 +203,18 @@ def register_team(season, reg, *, user=None, staff=None, send_invites=True, allo
                 "An account already exists for the captain's email. Log in first, "
                 "then register the team."
             )
-        user = User.objects.create_user(
-            email=captain_email, password=reg.password, full_name=reg.captain_name
-        )
+        try:
+            with transaction.atomic():
+                user = User.objects.create_user(
+                    email=captain_email, password=reg.password, full_name=reg.captain_name
+                )
+        except IntegrityError as exc:
+            # The same form submitted twice: the first request created the account
+            # (and team) a moment ago.
+            raise TeamRuleError(
+                "An account for the captain's email was just created, so this form may have "
+                "been sent twice. Log in to see your team before registering again."
+            ) from exc
 
     team = Team.objects.create(
         season=season,

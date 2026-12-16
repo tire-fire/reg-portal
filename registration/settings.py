@@ -75,9 +75,9 @@ SITE_LOGO = env("SITE_LOGO", "")
 INSTALLED_APPS = [
     # Unfold reskins the configuration pages; it must come before the admin.
     # BasicAppConfig, because the default one replaces admin.site with its own
-    # and drops our role-based CircusAdminSite.
+    # and drops our role-based RegistrationAdminSite.
     "unfold.apps.BasicAppConfig",
-    "circus.apps.CircusAdminConfig",
+    "registration.apps.RegistrationAdminConfig",
     "django.contrib.auth",
     "django.contrib.contenttypes",
     "django.contrib.sessions",
@@ -102,9 +102,13 @@ MIDDLEWARE = [
     "django.contrib.auth.middleware.AuthenticationMiddleware",
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
+    # Content-Security-Policy (a looser one for the admin portal's scripts).
+    "core.middleware.ContentSecurityPolicyMiddleware",
+    # Permissions-Policy, and no-store for signed-in pages and private links.
+    "core.middleware.PrivacyHeadersMiddleware",
 ]
 
-ROOT_URLCONF = "circus.urls"
+ROOT_URLCONF = "registration.urls"
 
 TEMPLATES = [
     {
@@ -122,7 +126,7 @@ TEMPLATES = [
     },
 ]
 
-WSGI_APPLICATION = "circus.wsgi.application"
+WSGI_APPLICATION = "registration.wsgi.application"
 
 DATABASES = {
     "default": dj_database_url.parse(
@@ -165,6 +169,23 @@ if env_bool("BEHIND_PROXY", False):
 SESSION_COOKIE_SECURE = not DEBUG
 CSRF_COOKIE_SECURE = not DEBUG
 SESSION_COOKIE_HTTPONLY = True
+SESSION_COOKIE_SAMESITE = "Lax"
+CSRF_COOKIE_HTTPONLY = True  # nothing reads it from JavaScript
+CSRF_COOKIE_SAMESITE = "Lax"
+
+# HTTPS and browser security headers. HSTS is sent only on HTTPS requests
+# (with BEHIND_PROXY, when the proxy says the request came in over HTTPS).
+SECURE_HSTS_SECONDS = int(env("SECURE_HSTS_SECONDS", 0 if DEBUG else 365 * 24 * 60 * 60))
+SECURE_HSTS_INCLUDE_SUBDOMAINS = env_bool("SECURE_HSTS_INCLUDE_SUBDOMAINS", False)
+SECURE_HSTS_PRELOAD = env_bool("SECURE_HSTS_PRELOAD", False)
+# Off by default: the proxy (e.g. Cloudflare) usually redirects to HTTPS already,
+# and a proxy that doesn't send X-Forwarded-Proto would cause a redirect loop.
+SECURE_SSL_REDIRECT = env_bool("SECURE_SSL_REDIRECT", False)
+SECURE_REDIRECT_EXEMPT = [r"^healthz$"]
+SECURE_CONTENT_TYPE_NOSNIFF = True
+SECURE_REFERRER_POLICY = "same-origin"  # private links never leak to other sites
+SECURE_CROSS_ORIGIN_OPENER_POLICY = "same-origin"
+X_FRAME_OPTIONS = "DENY"
 
 # Failed local logins allowed per email+IP before a temporary lockout.
 LOGIN_MAX_FAILURES = int(env("LOGIN_MAX_FAILURES", 5))
@@ -273,8 +294,8 @@ def _static(path):
 
 
 # Sidebar links only administrators see. Team pages are open to every portal role.
-ADMIN_ONLY = "circus.admin_site.is_administrator"
-ORGANIZERS = "circus.admin_site.is_organizer"
+ADMIN_ONLY = "registration.admin_site.is_administrator"
+ORGANIZERS = "registration.admin_site.is_organizer"
 
 UNFOLD = {
     "SITE_TITLE": f"{SITE_NAME} admin",
@@ -285,8 +306,8 @@ UNFOLD = {
         "SITE_ICON": _static(SITE_LOGO),
         "SITE_FAVICONS": [{"rel": "icon", "href": _static(SITE_LOGO)}],
     } if SITE_LOGO else {}),
-    "ENVIRONMENT": "circus.admin_site.environment_label",
-    "DASHBOARD_CALLBACK": "circus.admin_site.dashboard",
+    "ENVIRONMENT": "registration.admin_site.environment_label",
+    "DASHBOARD_CALLBACK": "registration.admin_site.dashboard",
     "SHOW_VIEW_ON_SITE": False,
     "COLORS": {
         # Tailwind's red palette, matching the logo and Pico's red theme.
@@ -397,6 +418,46 @@ DEFAULT_FROM_EMAIL = env("DEFAULT_FROM_EMAIL", f"{SITE_NAME} <no-reply@wccomps.o
 LOGGING = {
     "version": 1,
     "disable_existing_loggers": False,
-    "handlers": {"console": {"class": "logging.StreamHandler"}},
+    "filters": {"redact": {"()": "registration.redact.RedactFilter"}},
+    "handlers": {"console": {"class": "logging.StreamHandler", "filters": ["redact"]}},
     "root": {"handlers": ["console"], "level": env("LOG_LEVEL", "INFO")},
+}
+
+
+# Content-Security-Policy. Pages load only this site's own scripts and styles
+# (plus the Pico stylesheet from jsDelivr); no frames, plugins or off-site forms.
+# The admin portal's UI library (Alpine.js) needs 'unsafe-eval', so it gets its
+# own policy (core.middleware.ContentSecurityPolicyMiddleware).
+from urllib.parse import urlsplit as _urlsplit  # noqa: E402
+
+from django.utils.csp import CSP  # noqa: E402
+
+_sso_origin = []
+if OIDC_OP_AUTHORIZATION_ENDPOINT:
+    _parts = _urlsplit(OIDC_OP_AUTHORIZATION_ENDPOINT)
+    _sso_origin = [f"{_parts.scheme}://{_parts.netloc}"]
+
+SECURE_CSP = {
+    "default-src": [CSP.SELF],
+    "script-src": [CSP.SELF, CSP.UNSAFE_INLINE],
+    "style-src": [CSP.SELF, CSP.UNSAFE_INLINE, "https://cdn.jsdelivr.net"],
+    "img-src": [CSP.SELF, "data:"],
+    "font-src": [CSP.SELF, "data:"],
+    "connect-src": [CSP.SELF],
+    "object-src": [CSP.NONE],
+    "base-uri": [CSP.SELF],
+    "frame-ancestors": [CSP.NONE],
+    "form-action": [CSP.SELF, *_sso_origin],
+}
+ADMIN_CSP = {**SECURE_CSP, "script-src": [CSP.SELF, CSP.UNSAFE_INLINE, CSP.UNSAFE_EVAL]}
+
+
+# Cache, shared by all workers: login lockouts and rate limits count across
+# every gunicorn worker. The table is made by `createcachetable` (the image's
+# migrate step runs it).
+CACHES = {
+    "default": {
+        "BACKEND": env("CACHE_BACKEND", "django.core.cache.backends.db.DatabaseCache"),
+        "LOCATION": env("CACHE_LOCATION", "portal_cache"),
+    }
 }

@@ -1,3 +1,6 @@
+from datetime import date
+from pathlib import Path
+
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.validators import RegexValidator
@@ -469,6 +472,10 @@ class RegionSchedule(models.Model):
             raise ValidationError({"min_coaches": "Can't be more than the maximum."})
 
 
+def default_privacy_policy():
+    return (Path(__file__).parent / "defaults" / "privacy_policy.md").read_text()
+
+
 class PortalSettings(models.Model):
     """Singleton for settings admins change without a deploy."""
 
@@ -506,6 +513,26 @@ class PortalSettings(models.Model):
         ),
         help_text="Markdown shown under the site name on the home page. {{season}} becomes the "
         "current season's name. Blank shows nothing.",
+    )
+    organization_name = models.CharField(
+        max_length=200,
+        default="the competition organizers",
+        help_text="Who runs the portal, as named in the privacy policy.",
+    )
+    privacy_contact_email = models.EmailField(
+        blank=True,
+        help_text="Where people send privacy requests (access, correction, deletion). "
+        "Shown in the privacy policy.",
+    )
+    privacy_policy = models.TextField(
+        blank=True,
+        default=default_privacy_policy,
+        help_text="Markdown for /privacy/. {{organization}}, {{contact}}, {{site}} and {{updated}} "
+        "are filled in. Have someone with legal knowledge review it for your organization.",
+    )
+    privacy_policy_updated = models.DateField(
+        "Privacy policy last updated", default=date.today,
+        help_text="Change this whenever you change the policy.",
     )
     events_page_title = models.CharField(max_length=100, default="Upcoming events")
     events_intro = models.TextField(

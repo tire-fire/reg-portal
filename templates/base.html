@@ -30,5 +30,7 @@
   {% for m in messages %}<article role="{% if m.level_tag == 'error' %}alert{% else %}status{% endif %}">{% if m.level_tag == 'error' %}<strong>Error:</strong> {% endif %}{{ m }}</article>{% endfor %}
   {% block content %}{% endblock %}
 </main>
+<footer class="container"><small>Made by WCCOMPS (WRCCDC) with ❤️ · <a href="{% url 'privacy' %}">Privacy policy</a></small></footer>
+<script src="{% static 'js/forms.js' %}" defer></script>
 </body>
 </html>

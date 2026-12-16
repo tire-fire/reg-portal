@@ -16,6 +16,7 @@
   <form method="post">{% csrf_token %}
     {% if existing %}<p><small>You already have an account as {{ coach.email }}. Accepting links it to this team.</small></p>{% endif %}
     {% include "form_fields.html" %}
+    {% include "_privacy_notice.html" %}
     <div role="group">
       <button type="submit" name="action" value="accept">Accept and become {% if is_captain %}captain{% else %}coach{% endif %}</button>
       {% if not is_captain %}<button type="submit" name="action" value="decline" class="secondary outline" formnovalidate>This isn't me / decline</button>{% endif %}

@@ -1,9 +1,15 @@
+import json
+
 from django import forms
 from django.conf import settings
 from django.contrib import admin, messages
+from django.http import HttpResponse
 from django.contrib.auth.models import Group
 from unfold.admin import ModelAdmin
 from unfold.widgets import UnfoldAdminCheckboxSelectMultipleWidget
+
+from core.models import log_event
+from core.privacy import export_person
 
 from .models import RoleMapping, User
 from .staff import group_choices, send_welcome
@@ -47,7 +53,7 @@ class UserAdmin(ModelAdmin):
     list_display = ["email", "full_name", "auth_source", "staff_groups", "is_active", "last_login"]
     list_filter = ["auth_source", "is_active"]
     search_fields = ["email", "full_name"]
-    actions = ["resend_welcome"]
+    actions = ["resend_welcome", "export_personal_data"]
 
     def get_fields(self, request, obj=None):
         if obj is None:
@@ -80,6 +86,16 @@ class UserAdmin(ModelAdmin):
                     "login is local or both (STAFF_LOGIN, or [auth] staff_login in portal.ini).",
                 )
 
+    @admin.action(description="Export personal data (privacy request)")
+    def export_personal_data(self, request, queryset):
+        """JSON of everything held about each selected person (a CCPA "right to know" request)."""
+        data = [export_person(user.email) for user in queryset]
+        for user in queryset:
+            log_event("privacy.exported", f"Personal data exported for {user.email}.", actor=request.user)
+        response = HttpResponse(json.dumps(data, indent=2, ensure_ascii=False), content_type="application/json")
+        response["Content-Disposition"] = 'attachment; filename="personal-data.json"'
+        return response
+
     @admin.action(description="Email a set-password link")
     def resend_welcome(self, request, queryset):
         sent = 0
@@ -91,3 +107,4 @@ class UserAdmin(ModelAdmin):
 
 # Portal roles come from IdP groups via RoleMapping; Django's own groups are unused.
 admin.site.unregister(Group)
+

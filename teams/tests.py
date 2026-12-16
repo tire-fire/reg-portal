@@ -1182,3 +1182,24 @@ class BulkActionTests(TestCase):
         self.client.force_login(staff_user("east@wccomps.org", "org-east"))
         self.post("bulk_payment", [self.a], apply="1", payment_status="paid")
         self.assertEqual(Team.objects.get(pk=self.a.pk).payment_status, "unpaid")
+
+
+class DoubleSubmitTests(TestCase):
+    def test_second_copy_of_a_registration_is_a_form_error_not_a_500(self):
+        from unittest import mock
+
+        services.register_team(Season.current(), registration())
+        # The second request passed the "account exists?" check before the
+        # first one committed, so the insert itself collides.
+        with mock.patch("django.db.models.query.QuerySet.exists", return_value=False), \
+                mock.patch.object(services, "ensure_email_available"):
+            with self.assertRaisesMessage(TeamRuleError, "sent twice"):
+                services.register_team(
+                    Season.current(),
+                    registration(school_name="Another School", coach_email="other.coach@example.edu"),
+                )
+        self.assertEqual(Team.objects.count(), 1)
+
+    def test_pages_block_a_second_submit(self):
+        response = self.client.get(reverse("teams:register"))
+        self.assertContains(response, "js/forms.js")

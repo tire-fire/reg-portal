@@ -8,7 +8,7 @@ from unfold.sites import UnfoldAdminSite
 from accounts.roles import Role, has_role
 
 
-class CircusAdminSite(UnfoldAdminSite):
+class RegistrationAdminSite(UnfoldAdminSite):
     """The admin portal: team management for staff, configuration for administrators.
 
     Access comes from SSO groups (or the break-glass superuser), not the

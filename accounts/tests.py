@@ -134,7 +134,7 @@ class PortalConfigTests(TestCase):
         return handle.name
 
     def test_reads_sections_by_setting_name(self):
-        from circus.config import Config
+        from registration.config import Config
 
         config = Config(self.write("[auth]\nstaff_login = local\n[email]\npassword = p%ss\n"))
         self.assertEqual(config.get("STAFF_LOGIN"), "local")
@@ -142,13 +142,13 @@ class PortalConfigTests(TestCase):
         self.assertIsNone(config.get("OIDC_RP_CLIENT_ID"))
 
     def test_unknown_key_is_an_error(self):
-        from circus.config import Config
+        from registration.config import Config
 
         with self.assertRaisesMessage(RuntimeError, "[auth] staff_logn"):
             Config(self.write("[auth]\nstaff_logn = local\n"))
 
     def test_missing_file_is_fine(self):
-        from circus.config import Config
+        from registration.config import Config
 
         self.assertFalse(Config("/nonexistent/portal.ini").loaded)
 

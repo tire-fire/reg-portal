@@ -63,7 +63,7 @@ In debug mode, emails (verification links, coach invitations) are printed to the
 
 Settings come from environment variables or from an INI file, and environment
 variables win. Copy `portal.ini.example` to `portal.ini`, or point
-`PORTAL_CONFIG` at a file somewhere else, such as `/etc/circus/portal.ini`.
+`PORTAL_CONFIG` at a file somewhere else, such as `/etc/registration/portal.ini`.
 The file has these sections:
 
 - `[site]`
@@ -261,10 +261,10 @@ visible to Viewers.
   `templates/base.html`. Light and dark mode follow the
   visitor's system setting. The only colours in templates come from configuration (team status and event
   category colours).
-- **Configuration pages:** [django-unfold](https://unfoldadmin.com), set up in `UNFOLD` in `circus/settings.py`
+- **Configuration pages:** [django-unfold](https://unfoldadmin.com), set up in `UNFOLD` in `registration/settings.py`
   (logo, sidebar groups, Tailwind's red palette to match, "Development" badge when `DJANGO_DEBUG` is on). It's installed as
   `unfold.apps.BasicAppConfig` on purpose: Unfold's default app config replaces `admin.site`, which would drop the
-  role-based access check in `circus/admin_site.py`.
+  role-based access check in `registration/admin_site.py`.
 
 ## Production notes
 
