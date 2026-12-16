@@ -1,4 +1,9 @@
+from unittest.mock import patch
+
+import jwt
 from django.core.exceptions import SuspiciousOperation
+from django.db import transaction
+from django.db.models import ProtectedError
 from django.test import TestCase, override_settings
 from django.urls import reverse
 
@@ -10,7 +15,9 @@ from .roles import ALL_REGIONS, Role, has_role, region_scope
 
 OIDC_SETTINGS = dict(
     OIDC_RP_CLIENT_ID="portal",
-    OIDC_RP_CLIENT_SECRET="secret",
+    OIDC_RP_CLIENT_SECRET="oidc-test-signing-key-for-hs256-only",
+    OIDC_RP_SIGN_ALGO="HS256",
+    OIDC_GROUPS_CLAIM="groups",
     OIDC_OP_TOKEN_ENDPOINT="https://idp.test/token",
     OIDC_OP_USER_ENDPOINT="https://idp.test/userinfo",
     OIDC_OP_JWKS_ENDPOINT="https://idp.test/jwks",
@@ -21,6 +28,8 @@ OIDC_SETTINGS = dict(
 def claims(**overrides):
     data = {
         "iss": OIDC_SETTINGS["OIDC_OP_ISSUER"],
+        "aud": OIDC_SETTINGS["OIDC_RP_CLIENT_ID"],
+        "nonce": "test-nonce",
         "sub": "abc123",
         "email": "Pat@WCComps.org",
         "name": "Pat Organizer",
@@ -35,13 +44,16 @@ class StaffOIDCBackendTests(TestCase):
     def setUp(self):
         self.backend = StaffOIDCBackend()
 
-    def login(self, **overrides):
-        info = claims(**overrides)
-        self.assertTrue(self.backend.verify_claims(info))
-        users = self.backend.filter_users_by_claims(info)
-        if users:
-            return self.backend.update_user(users[0], info)
-        return self.backend.create_user(info)
+    def login(self, *, userinfo=None, omit=(), **overrides):
+        signed = claims(**overrides)
+        for name in omit:
+            del signed[name]
+        token = jwt.encode(signed, self.backend.OIDC_RP_CLIENT_SECRET, algorithm="HS256")
+        payload = self.backend.verify_token(token, nonce="test-nonce")
+        with patch("mozilla_django_oidc.auth.requests.get") as get:
+            get.return_value.headers = {"content-type": "application/json"}
+            get.return_value.json.return_value = {"sub": "abc123"} if userinfo is None else userinfo
+            return self.backend.get_or_create_user("access-token", token, payload)
 
     def test_creates_staff_user_with_groups(self):
         user = self.login()
@@ -68,8 +80,32 @@ class StaffOIDCBackendTests(TestCase):
         user = User.objects.get(pk=user.pk)
         self.assertFalse(has_role(user, Role.VIEWER))
 
-    def test_rejects_wrong_issuer(self):
-        self.assertFalse(self.backend.verify_claims(claims(iss="https://evil.test/")))
+    def test_rejects_invalid_signed_binding_even_with_matching_userinfo_claims(self):
+        userinfo = claims(azp="portal")
+        for overrides in (
+            {"iss": "https://other.test/"},
+            {"omit": ("iss",)},
+            {"aud": "another-client"},
+            {"omit": ("aud",)},
+            {"aud": ["portal", "other"]},
+            {"aud": ["portal", "other"], "azp": "other"},
+            {"azp": "other"},
+            {"omit": ("sub",)},
+        ):
+            with self.subTest(**overrides), self.assertRaises(SuspiciousOperation):
+                self.login(userinfo=userinfo, **overrides)
+
+    def test_userinfo_must_match_signed_subject(self):
+        for userinfo in ({}, {"sub": "different-user"}):
+            with self.subTest(userinfo=userinfo), self.assertRaises(SuspiciousOperation):
+                self.login(userinfo=userinfo)
+
+    def test_signed_groups_win_but_userinfo_can_fill_gaps(self):
+        userinfo = claims(iss="https://other.test/", groups=["circus-admins"])
+        user = self.login(aud=["portal", "other"], azp="portal", groups=[], userinfo=userinfo)
+        self.assertEqual(user.oidc_issuer, OIDC_SETTINGS["OIDC_OP_ISSUER"])
+        self.assertFalse(has_role(user, Role.ADMINISTRATOR))
+        self.assertTrue(has_role(self.login(omit=("groups",), userinfo=userinfo), Role.ADMINISTRATOR))
 
     def test_refuses_to_take_over_team_account(self):
         User.objects.create_user(email="pat@wccomps.org", password="x" * 14)
@@ -110,6 +146,17 @@ class RoleScopeTests(TestCase):
 
         global_too = self.user("org-west", "circus-organizers")
         self.assertIs(region_scope(global_too, Role.ORGANIZER), ALL_REGIONS)
+
+    def test_role_mapping_prevents_single_and_bulk_region_deletion(self):
+        region = Region.objects.create(name="Temporary", code="temporary")
+        other = Region.objects.create(name="Other temporary", code="other-temporary")
+        mapping = RoleMapping.objects.create(group_name="regional-admins", role=Role.ADMINISTRATOR)
+        mapping.regions.add(region)
+        for delete in (region.delete, Region.objects.filter(pk__in=[region.pk, other.pk]).delete):
+            with self.assertRaises(ProtectedError), transaction.atomic():
+                delete()
+        self.assertEqual(region_scope(self.user(mapping.group_name), Role.ADMINISTRATOR), {region.pk})
+        self.assertTrue(Region.objects.filter(pk=other.pk).exists())
 
     def test_grader_is_not_viewer(self):
         user = self.user("circus-graders")

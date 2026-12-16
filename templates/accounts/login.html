@@ -11,7 +11,7 @@
     </form>
     <footer>
       <a href="{% url 'accounts:password_reset' %}">Forgot your password?</a><br>
-      <small>New team? <a href="{% url 'teams:register' %}">Register here</a>. Coaches get an email invitation from their captain.</small>
+      <small>{% if season and season.can_register %}New team? <a href="{% url 'teams:register' %}">Register here</a>. {% endif %}Coaches get an email invitation from their captain.</small>
     </footer>
   </article>
   <article>

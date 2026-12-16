@@ -46,6 +46,7 @@ staff_login = local
 ; backend = django.core.mail.backends.smtp.EmailBackend
 ; host = smtp.example.org
 ; port = 587
+; timeout = 15
 ; user =
 ; password =
 ; use_tls = true

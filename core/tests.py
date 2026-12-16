@@ -1,12 +1,17 @@
 from datetime import datetime, timedelta, timezone as dt_timezone
+from importlib import import_module
 
+from django.apps import apps
 from django.core.exceptions import ValidationError
+from django.db import connection
 from django.test import TestCase
 from django.urls import reverse
 from django.utils import timezone
 
-from core.models import Event, EventCategory, PortalSettings, Region
+from core.custom_fields import format_answer
+from core.models import CustomField, Event, EventCategory, PortalSettings, Region, Season, TeamState
 from core.templatetags.events import event_when
+from teams.models import Team
 
 
 def make_event(title, days, *, length_days=None, **extra):
@@ -15,6 +20,75 @@ def make_event(title, days, *, length_days=None, **extra):
     defaults = {"is_published": True}
     defaults.update(extra)
     return Event.objects.create(title=title, starts_at=start, ends_at=end, **defaults)
+
+
+def make_team(team_id, *, season=None, state=None, **extra):
+    return Team.objects.create(
+        team_id=team_id, school_name="Example University", region=Region.objects.get(code="western"),
+        season=season or Season.current(), state=state or TeamState.initial(), **extra,
+    )
+
+
+class SeasonRegistrationTests(TestCase):
+    def test_legacy_code_is_allowed_unchanged_but_cannot_accept_registrations(self):
+        season = Season.current()
+        url = reverse("teams:register")
+        Season.objects.filter(pk=season.pk).update(code="C-1", registration_open=True)
+        season.refresh_from_db()
+        season.full_clean()
+
+        self.assertNotContains(self.client.get(reverse("home")), f'href="{url}"')
+        self.assertNotContains(self.client.get(reverse("event_list")), f'href="{url}"')
+        for code in ("2", "１２", "2-x", "1234567"):
+            season.code = code
+            for candidate in (season, Season(name="New season", code=code)):
+                with self.subTest(code=code, existing=candidate.pk), self.assertRaises(ValidationError) as caught:
+                    candidate.full_clean()
+                self.assertIn("code", caught.exception.message_dict)
+        season.code = "0027"
+        season.full_clean()
+        season.save(update_fields=["code"])
+        self.assertContains(self.client.get(reverse("home")), f'href="{url}"')
+
+
+class TeamIDMigrationTests(TestCase):
+    def test_normalization_checks_all_ids_before_writing(self):
+        normalize = import_module("teams.migrations.0005_normalize_team_ids").normalize_team_ids
+        lower = make_team("Cab-2f3kq")
+        other = make_team("C26-2f3kr")
+        collision = make_team("CAB-2F3KQ")
+        with self.assertRaisesRegex(RuntimeError, "both normalize to 'CAB-2F3KQ'"):
+            normalize(apps, connection.schema_editor())
+        for team in (lower, other):
+            self.assertEqual(Team.objects.get(pk=team.pk).team_id, team.team_id)
+        collision.delete()
+        normalize(apps, connection.schema_editor())
+        self.assertEqual(Team.objects.get(pk=lower.pk).team_id, "CAB-2F3KQ")
+
+
+class TeamStateAdminTests(TestCase):
+    def test_rejects_enabling_claims_only_for_live_same_season_conflicts(self):
+        from accounts.models import User
+
+        self.client.force_login(User.objects.create_superuser(email="root@example.org"))
+        inactive = TeamState.objects.create(name="Inactive", slug="inactive", blocks_emails=False)
+        other_season = Season.objects.create(name="Another season", code="27")
+        for team in (make_team("C26-2F3KQ", state=inactive), make_team("C27-2F3KR", season=other_season)):
+            team.members.create(kind="captain", full_name="Casey", email="casey@example.edu")
+        duplicate = make_team("C26-2F3KS").members.create(
+            kind="coach", full_name="Casey", email="casey@example.edu",
+        )
+        url = reverse("admin:core_teamstate_change", args=[inactive.pk])
+        data = {
+            "name": inactive.name, "slug": inactive.slug, "color": inactive.color, "order": inactive.order,
+            "blocks_emails": "on", "transitions_out-TOTAL_FORMS": "0", "transitions_out-INITIAL_FORMS": "0",
+        }
+        self.assertContains(self.client.post(url, data), "share an email with another active team")
+        duplicate.declined_at = timezone.now()
+        duplicate.save(update_fields=["declined_at"])
+        self.assertRedirects(self.client.post(url, data), reverse("admin:core_teamstate_changelist"))
+        inactive.refresh_from_db()
+        self.assertTrue(inactive.blocks_emails)
 
 
 class EventListTests(TestCase):
@@ -62,6 +136,12 @@ class EventListTests(TestCase):
         response = self.client.get(reverse("event_list") + f"?category={deadline.pk}")
         self.assertContains(response, "Registration closes")
         self.assertNotContains(response, "Info night")
+
+    def test_invalid_category_filter_is_ignored(self):
+        make_event("Info night", 3)
+        for category in ("deadline", str(2**63), "9" * 5000):
+            with self.subTest(category=category[:20]):
+                self.assertContains(self.client.get(reverse("event_list"), {"category": category}), "Info night")
 
     def test_configurable_title_and_intro_are_sanitized(self):
         portal = PortalSettings.load()
@@ -307,9 +387,21 @@ class CsvToolTests(TestCase):
 
 
 class QuestionChoicesTests(TestCase):
-    def test_choices_only_kept_for_choice_types(self):
-        from core.models import CustomField
+    def test_type_cannot_change_if_answers_exist_in_either_store(self):
+        team = make_team("C26-2F3KQ", answers={"team_shirt": ["M"]})
+        team.members.create(
+            kind="captain", full_name="Casey", email="casey@example.edu", answers={"person_shirt": ["M"]},
+        )
+        for key, scope in (("team_shirt", "person"), ("person_shirt", "team")):
+            question = CustomField.objects.create(
+                label="Shirt", key=key, applies_to=scope, field_type="multi", choices="S\nM",
+            )
+            question.field_type = "yes_no"
+            with self.subTest(key=key), self.assertRaisesMessage(ValidationError, "already has answers"):
+                question.full_clean()
+            self.assertEqual(format_answer(question, {key: ["M", 1]}), "M, 1")
 
+    def test_choices_only_kept_for_choice_types(self):
         q = CustomField(label="Shirt", key="shirt", field_type="multi", choices="S\nM")
         q.full_clean()
         self.assertEqual(q.choices, "S\nM")
