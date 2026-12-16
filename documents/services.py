@@ -7,6 +7,8 @@ from django.conf import settings
 from django.core import signing
 from django.core.exceptions import ValidationError
 from django.db import transaction
+from django.http import Http404
+from django.shortcuts import get_object_or_404
 from django.urls import reverse
 from django.utils import timezone
 
@@ -14,7 +16,7 @@ from accounts.roles import Role, has_role
 from core.emails import absolute_url, send_system_email
 from core.models import log_event
 from teams import services as team_services
-from teams.models import TeamMember
+from teams.models import Team, TeamMember
 
 from .models import Document, DocumentType
 
@@ -113,6 +115,11 @@ def validate_pdf(upload, doc_type):
         raise ValidationError("This file isn't a PDF. Save or export it as PDF and try again.")
 
 
+def _lock_team(team_id):
+    # A slot may not yet have a document. Lock its parent before touching the slot.
+    return Team.objects.select_for_update(no_key=True).filter(pk=team_id).exists()
+
+
 @transaction.atomic
 def store(team, doc_type, member, upload, *, actor=None, via=Document.Via.TEAM):
     """Save an upload as the current document for this slot; older ones become history."""
@@ -125,6 +132,8 @@ def store(team, doc_type, member, upload, *, actor=None, via=Document.Via.TEAM):
     for chunk in upload.chunks():
         digest.update(chunk)
     upload.seek(0)
+    if not _lock_team(team.pk):
+        raise ValidationError("This team no longer exists.")
     Document.objects.filter(team=team, doc_type=doc_type, member=member, is_current=True).update(is_current=False)
     document = Document(
         team=team,
@@ -146,6 +155,9 @@ def store(team, doc_type, member, upload, *, actor=None, via=Document.Via.TEAM):
 
 @transaction.atomic
 def review(document, status, *, note="", actor=None):
+    if not _lock_team(document.team_id):
+        raise Http404("This team no longer exists.")
+    document = get_object_or_404(Document.objects.select_related("team", "member", "doc_type"), pk=document.pk)
     document.status = status
     document.review_note = note
     document.reviewed_by = actor
@@ -158,17 +170,35 @@ def review(document, status, *, note="", actor=None):
         team=document.team,
         actor=actor,
     )
-    if status == Document.Status.REJECTED:
-        team = document.team
-        recipients = {m.email for m in team.contacts if not m.declined_at}
-        if document.member:
-            recipients.add(document.member.email)
-        send_system_email(
-            sorted(recipients),
-            f"{document.doc_type.name} needs a new upload ({team.team_id})",
-            "document_rejected",
-            {"document": document, "team": team, "link": absolute_url(reverse("documents:team", args=[team.team_id]))},
-        )
+    if document.is_current and status == Document.Status.REJECTED:
+        transaction.on_commit(lambda: _send_rejection(document.pk, document.reviewed_at), robust=True)
+        if document.member and document.member.kind == TeamMember.Kind.MEMBER:
+            transaction.on_commit(
+                lambda: _send_rejection(document.pk, document.reviewed_at, student=True), robust=True
+            )
+
+
+def _send_rejection(document_id, reviewed_at, *, student=False):
+    # A replacement or another review may have committed before this callback ran.
+    document = Document.objects.select_related("team", "member", "doc_type").filter(
+        pk=document_id, is_current=True, status=Document.Status.REJECTED, reviewed_at=reviewed_at,
+    ).first()
+    if document is None:
+        return
+    team = document.team
+    subject = f"{document.doc_type.name} needs a new upload ({team.team_id})"
+    context = {"document": document, "team": team}
+    if student:
+        member = document.member
+        if not member or member.kind != TeamMember.Kind.MEMBER:
+            return
+        recipients = [member.email]
+        context["link"] = _member_upload_url(member)
+    else:
+        recipients = sorted({m.email for m in team.contacts if not m.declined_at})
+        context["link"] = absolute_url(reverse("documents:team", args=[team.team_id]))
+    if recipients:
+        send_system_email(recipients, subject, "document_rejected", context)
 
 
 # Upload links -------------------------------------------------------------------------
@@ -192,10 +222,14 @@ def member_from_link_token(token):
     return member
 
 
+def _member_upload_url(member):
+    return absolute_url(reverse("documents:link", args=[make_link_token(member)]))
+
+
 def send_upload_link(member, *, actor=None):
     if not slots(member.team, member=member):
         raise ValidationError("No documents are needed from this person.")
-    link = absolute_url(reverse("documents:link", args=[make_link_token(member)]))
+    link = _member_upload_url(member)
     send_system_email(
         member.email,
         f"Upload your documents for team {member.team.team_id}",

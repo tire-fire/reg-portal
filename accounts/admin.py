@@ -3,8 +3,9 @@ import json
 from django import forms
 from django.conf import settings
 from django.contrib import admin, messages
-from django.http import HttpResponse
 from django.contrib.auth.models import Group
+from django.db import transaction
+from django.http import HttpResponse
 from unfold.admin import ModelAdmin
 from unfold.widgets import UnfoldAdminCheckboxSelectMultipleWidget
 
@@ -77,8 +78,8 @@ class UserAdmin(ModelAdmin):
             obj.set_unusable_password()
         super().save_model(request, obj, form, change)
         if not change:
-            send_welcome(obj)
-            messages.info(request, f"Emailed {obj.email} a link to choose a password.")
+            transaction.on_commit(lambda: send_welcome(obj), robust=True)
+            messages.info(request, f"Requested a password setup email for {obj.email}.")
             if not settings.LOCAL_STAFF_LOGIN:
                 messages.warning(
                     request,

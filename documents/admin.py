@@ -82,10 +82,9 @@ class DocumentAdmin(ModelAdmin):
                            reverse("documents:download", args=[obj.pk]))
 
     def save_model(self, request, obj, form, change):
+        # All other fields are read-only. A no-op save must not overwrite a concurrent upload or review.
         if change and {"status", "review_note"} & set(form.changed_data):
             services.review(obj, obj.status, note=obj.review_note, actor=request.user)
-        else:
-            super().save_model(request, obj, form, change)
 
     @action(description="Download selected as ZIP", icon="folder_zip")
     def download_zip(self, request, queryset):

@@ -53,6 +53,7 @@ python3.14 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 cp .env.example .env            # DJANGO_DEBUG=1, console email
 .venv/bin/python manage.py migrate
+.venv/bin/python manage.py createcachetable
 .venv/bin/python manage.py createsuperuser   # break-glass admin
 .venv/bin/python manage.py runserver
 ```
@@ -223,6 +224,7 @@ export is already in the import format, so you can edit it in a spreadsheet and 
   schedules on `season` + `region`, and events on `id` (leave `id` blank to add an event).
 - **Dates:** written like `2027-01-09 23:59`, in the portal's time zone. A date on its own means
   the start of that day for opening dates and the end of the day for deadlines and end dates.
+  Exports include the time and UTC offset even when an event displays dates only.
 - **Preview:** **Check file** previews every row and saves nothing. **Import** then saves the
   rows that passed and skips the rest.
 - **Event regions:** an event can belong to several regions, but import sets one region per
@@ -255,6 +257,11 @@ visible to Viewers.
 - **Resume book:** filter Documents by type *Resume* and by region, select all,
   and run **Download selected as ZIP**.
 
+When a document or submission is deleted, the portal removes its file after the database
+change commits. If storage is unavailable, run `python manage.py retry_file_deletions`
+with the same private storage mounted after service is restored. The command exits with
+an error if any attempted deletions failed; it can also run periodically.
+
 ## Styling
 
 - **Logo:** `static/img/logo.webp` (1024px original), with PNG sizes generated from it: `favicon-32.png`,
@@ -274,8 +281,8 @@ visible to Viewers.
   `DATABASE_URL` (Postgres), and the `EMAIL_*` settings. See `.env.example`.
 - Run `manage.py collectstatic` and serve with gunicorn behind a TLS proxy. Whitenoise serves the
   static files. Set `BEHIND_PROXY=true` when the proxy sends `X-Forwarded-Proto`.
-- `/healthz` returns 200 when the app and its database answer. Any Host header is accepted, so
-  load balancers and Kubernetes probes can use it.
+- Use `/livez` for process liveness and `/healthz` for readiness. Only readiness requires the
+  database to answer. Both endpoints accept any Host header for load balancers and Kubernetes.
 
 ### Container image and Helm chart
 
@@ -308,5 +315,5 @@ docker run --rm -p 8000:8000 -e DJANGO_SECRET_KEY=change-me -e DJANGO_ALLOWED_HO
 The image keeps uploads and the default SQLite database in `/data`. To run a management
 command, pass it as `manage.py …`. For Kubernetes, see [charts/reg-portal](charts/reg-portal/README.md).
 For one host with PostgreSQL, use Docker Compose: see [deploy/compose](deploy/compose/README.md).
-- Login throttling uses Django's cache. Configure a shared cache (Redis or database) when running more
-  than one process.
+- Login throttling uses a database cache shared by all workers. The image's migration step
+  runs `manage.py createcachetable`; run it after `manage.py migrate` when deploying manually.

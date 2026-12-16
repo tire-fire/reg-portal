@@ -38,7 +38,8 @@ def lock_seasons(season_ids):
 def _lock_team(team, actor=None):
     lock_seasons([team.season_id])
     try:
-        team.refresh_from_db()
+        # Roster changes can cascade to documents. Lock the team before its children.
+        team.refresh_from_db(from_queryset=Team.objects.select_for_update(no_key=True))
     except Team.DoesNotExist as exc:
         raise PermissionDenied from exc
     if actor is not None and not can_edit_roster(actor, team):

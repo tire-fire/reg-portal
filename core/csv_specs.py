@@ -175,8 +175,8 @@ class EventCsv(CsvSpec):
     def row(self, e):
         return {
             "id": e.pk, "title": e.title, "category": e.category.name if e.category else "",
-            "starts_at": fmt_when(e.starts_at, date_only=e.all_day),
-            "ends_at": fmt_when(e.ends_at, date_only=e.all_day),
+            "starts_at": fmt_when(e.starts_at),
+            "ends_at": fmt_when(e.ends_at),
             "all_day": fmt_bool(e.all_day), "location": e.location,
             "region": "; ".join(r.code for r in e.regions.all()),
             "summary": e.summary, "body": e.body, "link_url": e.link_url,

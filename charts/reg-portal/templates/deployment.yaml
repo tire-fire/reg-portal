@@ -57,14 +57,14 @@ spec:
             - name: http
               containerPort: 8000
           startupProbe:
-            httpGet: {path: /healthz, port: http}
+            {{- include "reg-portal.liveProbe" . | nindent 12 }}
             periodSeconds: 5
             failureThreshold: 30
           readinessProbe:
             httpGet: {path: /healthz, port: http}
             periodSeconds: 10
           livenessProbe:
-            httpGet: {path: /healthz, port: http}
+            {{- include "reg-portal.liveProbe" . | nindent 12 }}
             periodSeconds: 30
             timeoutSeconds: 5
           resources:

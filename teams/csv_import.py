@@ -15,10 +15,11 @@ from django.db import transaction
 from django.db.models import Q
 
 from accounts.roles import Role, has_role
-from core.models import Region
+from core.models import Region, Season
 from core.us_states import CODES, STATES
 
 from . import services
+from .models import Team, TeamMember
 from .services import Registration, TeamRuleError
 
 COLUMNS = ["team", "school_name", "school_city", "school_state", "region", "role", "name", "email", "graduate"]
@@ -27,6 +28,11 @@ ROLES = {"captain", "coach", "member", "alternate"}
 YES = {"yes", "y", "true", "1", "x"}
 STATE_BY_NAME = {name.lower(): code for code, name in STATES}
 MAX_ROWS = 5000
+PREVIEW_EXPIRED = "The preview does not match the current season. Check the file again before importing."
+SCHOOL_NAME_LIMIT = Team._meta.get_field("school_name").max_length
+SCHOOL_CITY_LIMIT = Team._meta.get_field("school_city").max_length
+PERSON_NAME_LIMIT = TeamMember._meta.get_field("full_name").max_length
+EMAIL_LIMIT = TeamMember._meta.get_field("email").max_length
 
 TEMPLATE = (
     ",".join(COLUMNS) + "\n"
@@ -104,7 +110,11 @@ def build(key, rows, season=None):
     result.school = _first(rows, "school_name")
     if not result.school:
         errors.append("No school_name.")
+    elif len(result.school) > SCHOOL_NAME_LIMIT:
+        errors.append(f"School name must be at most {SCHOOL_NAME_LIMIT} characters.")
     city = _first(rows, "school_city")
+    if len(city) > SCHOOL_CITY_LIMIT:
+        errors.append(f"School city must be at most {SCHOOL_CITY_LIMIT} characters.")
     state_value = _first(rows, "school_state")
     state = _state(state_value) if state_value else ""
     if state is None:
@@ -124,10 +134,15 @@ def build(key, rows, season=None):
             continue
         if not name:
             errors.append(f"Row {line}: no name.")
-        try:
-            validate_email(email)
-        except ValidationError:
-            errors.append(f"Row {line}: {email or 'blank'} isn't an email address.")
+        elif len(name) > PERSON_NAME_LIMIT:
+            errors.append(f"Row {line}: name must be at most {PERSON_NAME_LIMIT} characters.")
+        if len(email) > EMAIL_LIMIT:
+            errors.append(f"Row {line}: email must be at most {EMAIL_LIMIT} characters.")
+        else:
+            try:
+                validate_email(email)
+            except ValidationError:
+                errors.append(f"Row {line}: {email or 'blank'} isn't an email address.")
         graduate = row.get("graduate", "").lower() in YES
         if role == "captain":
             if captain:
@@ -172,10 +187,18 @@ def run(season, text, *, staff, commit=False, send_invites=True):
     Teams with errors are skipped; the others are created. A preview runs the
     same checks, including clashes between teams in the file, then rolls back.
     """
-    groups = read(text)
+    try:
+        groups = read(text)
+    except csv.Error as exc:
+        raise ImportFileError(f"Could not read CSV. Check field sizes and quoting: {exc}") from exc
     results = []
     try:
         with transaction.atomic():
+            # Lock the previewed season before checking it is still current, and
+            # hold that lock for the whole batch so a season change can't race the writes.
+            season = Season.objects.select_for_update().filter(pk=season.pk, is_current=True).first()
+            if season is None:
+                raise TeamRuleError(PREVIEW_EXPIRED)
             for key, rows in groups.items():
                 result, reg = build(key, rows, season)
                 results.append(result)

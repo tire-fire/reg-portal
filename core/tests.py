@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta, timezone as dt_timezone
 from importlib import import_module
+from unittest.mock import patch
 
 from django.apps import apps
 from django.core.exceptions import ValidationError
@@ -64,6 +65,23 @@ class TeamIDMigrationTests(TestCase):
         collision.delete()
         normalize(apps, connection.schema_editor())
         self.assertEqual(Team.objects.get(pk=lower.pk).team_id, "CAB-2F3KQ")
+
+
+class AuditMigrationTests(TestCase):
+    def test_rollback_clears_only_orphan_references(self):
+        from accounts.models import User
+        from core.models import AuditEvent
+
+        team = make_team("C26-2F3KQ")
+        actor = User.objects.create_user(email="staff@example.org")
+        active = AuditEvent.objects.create(team=team, actor=actor, kind="active")
+        orphan = AuditEvent.objects.create(team_id=team.pk + 1, actor_id=actor.pk + 1, kind="deleted")
+        migration = import_module("core.migrations.0018_audit_events_outlive_teams")
+        migration.clear_deleted_references(apps, connection.schema_editor())
+        active.refresh_from_db()
+        orphan.refresh_from_db()
+        self.assertEqual((active.team_id, active.actor_id), (team.pk, actor.pk))
+        self.assertEqual((orphan.team_id, orphan.actor_id), (None, None))
 
 
 class TeamStateAdminTests(TestCase):
@@ -273,6 +291,11 @@ class RegionRegistrationLinkTests(TestCase):
 
 
 class HealthCheckTests(TestCase):
+    def test_database_outage_affects_readiness_only(self):
+        with patch("core.middleware.connection.cursor", side_effect=ConnectionError):
+            self.assertEqual(self.client.get("/livez", HTTP_HOST="10.1.2.3:8000").status_code, 200)
+            self.assertEqual(self.client.get("/healthz").status_code, 503)
+
     def test_healthz_answers_any_host(self):
         response = self.client.get("/healthz", HTTP_HOST="10.1.2.3:8000")
         self.assertEqual(response.status_code, 200)
@@ -379,6 +402,15 @@ class CsvToolTests(TestCase):
         self.assertEqual(shared.regions.count(), 3)
         self.assertEqual(Event.objects.get(pk=spring.pk).title, "Spring Invitational (moved)")
         self.assertEqual(Event.objects.filter(title__startswith="Spring").count(), 1)
+
+    def test_all_day_round_trip_preserves_times(self):
+        start = datetime(2027, 4, 16, 15, 30, 42, tzinfo=dt_timezone.utc)
+        end = start + timedelta(hours=3)
+        event = Event.objects.create(title="Practice day", starts_at=start, ends_at=end, all_day=True)
+        text = self.export("event").replace("Practice day", "Revised practice day")
+        self.upload("event", "", step="import", csv_text=text)
+        event.refresh_from_db()
+        self.assertEqual((event.title, event.starts_at, event.ends_at), ("Revised practice day", start, end))
 
     def test_template_downloads(self):
         for model in ("region", "regionschedule", "event"):

@@ -4,6 +4,7 @@ from django.contrib.auth.decorators import login_required
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.http import FileResponse
 from django.shortcuts import get_object_or_404, redirect, render
+from django.utils import timezone
 
 from core.markdown import render_markdown
 from teams import services as team_services
@@ -53,7 +54,8 @@ def team_detail(request, team_id, pk):
     if not services.can_view_submissions(request.user, None, team):
         raise PermissionDenied
     competition = _competition_for(team, pk)
-    can_submit, window_message = services.can_submit(request.user, competition, team)
+    now = timezone.now()
+    can_submit, window_message = services.can_submit(request.user, competition, team, now=now)
     is_team = bool(team_services.member_role_for(request.user, team))
     if request.method == "POST":
         if not can_submit:
@@ -69,7 +71,10 @@ def team_detail(request, team_id, pk):
             ai_used = {"yes": True, "no": False}.get(data["ai_used"])
             try:
                 services.submit(competition, team, data["slot"], data["file"], actor=request.user,
-                                ai_used=ai_used, ai_description=data["ai_description"])
+                                ai_used=ai_used, ai_description=data["ai_description"], now=now)
+            except services.TeamDeleted as exc:
+                messages.error(request, exc.messages[0])
+                return redirect("home")
             except (ValidationError, PermissionDenied) as exc:
                 error = " ".join(getattr(exc, "messages", None) or [str(exc)])
         if error:

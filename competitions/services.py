@@ -8,6 +8,7 @@ from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
 from django.db.models import Q
 from django.urls import reverse
+from django.utils import timezone
 
 from accounts.roles import ALL_REGIONS, Role, has_role, region_scope
 from core.emails import absolute_url
@@ -88,7 +89,7 @@ def can_view_submissions(user, competition, team):
     return bool(team_services.member_role_for(user, team)) or has_role(user, Role.ORGANIZER, team.region)
 
 
-def can_submit(user, competition, team):
+def can_submit(user, competition, team, *, now=None):
     """(allowed?, explanation). Staff may upload for a team even outside the window."""
     if has_role(user, Role.ORGANIZER, team.region):
         return True, ""
@@ -96,7 +97,7 @@ def can_submit(user, competition, team):
         return False, "Only the captain and coaches can submit."
     if not is_eligible(competition, team):
         return False, "Your team isn't taking part in this competition."
-    return competition.window()
+    return competition.window(now)
 
 
 # Uploads ------------------------------------------------------------------------------
@@ -131,13 +132,12 @@ def validate_upload(upload, slot):
     return extension
 
 
-@transaction.atomic
-def submit(competition, team, slot, upload, *, actor, ai_used=None, ai_description=""):
-    """Store an upload as the team's current submission for the slot."""
-    if slot.competition_id != competition.pk:
-        raise ValidationError("That upload slot belongs to another competition.")
-    team_services.lock_seasons([team.season_id])
-    allowed, message = can_submit(actor, competition, team)
+class TeamDeleted(ValidationError):
+    """The team disappeared while the request was being processed."""
+
+
+def _validate_submission_actor(actor, competition, team, now, ai_used, ai_description):
+    allowed, message = can_submit(actor, competition, team, now=now)
     if not allowed:
         raise PermissionDenied(message)
     staff = has_role(actor, Role.ORGANIZER, team.region) and not team_services.member_role_for(actor, team)
@@ -146,37 +146,59 @@ def submit(competition, team, slot, upload, *, actor, ai_used=None, ai_descripti
             raise ValidationError("Say whether you used AI tools.")
         if ai_used and not ai_description.strip():
             raise ValidationError("Describe how you used AI tools.")
+    return staff
+
+
+def submit(competition, team, slot, upload, *, actor, ai_used=None, ai_description="", now=None):
+    """Store an upload as the team's current submission for the slot."""
+    now = timezone.now() if now is None else now
+    if slot.competition_id != competition.pk:
+        raise ValidationError("That upload slot belongs to another competition.")
+    _validate_submission_actor(actor, competition, team, now, ai_used, ai_description)
     extension = validate_upload(upload, slot)
     digest = hashlib.sha256()
     for chunk in upload.chunks():
         digest.update(chunk)
     upload.seek(0)
-    late = competition.is_late()
-    Submission.objects.filter(competition=competition, team=team, slot=slot, is_current=True).update(is_current=False)
-    submission = Submission(
-        competition=competition, slot=slot, team=team, original_name=upload.name[:255], extension=extension,
-        size=upload.size, sha256=digest.hexdigest(), is_late=late,
-        ai_used=ai_used, ai_description=ai_description.strip() if ai_used else "",
-        uploaded_by=actor, uploaded_via=Submission.Via.STAFF if staff else Submission.Via.TEAM,
-    )
-    submission.file.save(f"upload.{extension}", upload, save=False)
-    submission.save()
-    log_event(
-        "submission.uploaded",
-        f"{competition.name}: uploaded {slot.name}{' (late)' if late else ''}{' for the team' if staff else ''}.",
-        team=team, actor=actor, competition=competition.pk, submission=submission.pk, sha256=submission.sha256,
-    )
-    recipients = sorted({m.email for m in team.contacts if not m.declined_at})
-    if recipients:
-        team_services.notify(
-            recipients,
-            f"{slot.name} received for {competition.name} ({team.team_id})",
-            "submission_received",
-            {
-                "team": team, "competition": competition, "slot": slot, "submission": submission,
-                "link": absolute_url(reverse("competitions:team_detail", args=[team.team_id, competition.pk])),
-            },
+    late = competition.is_late(now)
+    with transaction.atomic():
+        team_services.lock_seasons([team.season_id])
+        # The team may have changed or been deleted while the file was hashed.
+        try:
+            team.refresh_from_db()
+        except Team.DoesNotExist as exc:
+            raise TeamDeleted("This team no longer exists.") from exc
+        staff = _validate_submission_actor(actor, competition, team, now, ai_used, ai_description)
+        # Admission order, not hashing speed, decides which version counts.
+        # For equal timestamps the new row wins, matching Submission's -id tie-break.
+        current = Submission.objects.filter(competition=competition, team=team, slot=slot, is_current=True)
+        is_current = not current.filter(uploaded_at__gt=now).exists()
+        if is_current:
+            current.update(is_current=False)
+        submission = Submission(
+            competition=competition, slot=slot, team=team, original_name=upload.name[:255], extension=extension,
+            size=upload.size, sha256=digest.hexdigest(), is_late=late, uploaded_at=now, is_current=is_current,
+            ai_used=ai_used, ai_description=ai_description.strip() if ai_used else "",
+            uploaded_by=actor, uploaded_via=Submission.Via.STAFF if staff else Submission.Via.TEAM,
         )
+        submission.file.save(f"upload.{extension}", upload, save=False)
+        submission.save()
+        log_event(
+            "submission.uploaded",
+            f"{competition.name}: uploaded {slot.name}{' (late)' if late else ''}{' for the team' if staff else ''}.",
+            team=team, actor=actor, competition=competition.pk, submission=submission.pk, sha256=submission.sha256,
+        )
+        recipients = sorted({m.email for m in team.contacts if not m.declined_at})
+        if recipients:
+            team_services.notify(
+                recipients,
+                f"{slot.name} received for {competition.name} ({team.team_id})",
+                "submission_received",
+                {
+                    "team": team, "competition": competition, "slot": slot, "submission": submission,
+                    "link": absolute_url(reverse("competitions:team_detail", args=[team.team_id, competition.pk])),
+                },
+            )
     return submission
 
 

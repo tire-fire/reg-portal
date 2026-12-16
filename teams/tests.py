@@ -11,9 +11,11 @@ from django.test import TestCase, TransactionTestCase, skipUnlessDBFeature
 from django.urls import reverse
 
 from accounts.models import RoleMapping, User
-from core.models import AuditEvent, PaymentPage, Region, Season, TeamState, TeamTransition
+from core.models import (
+    AuditEvent, PaymentPage, PortalSettings, PresentationRole, Region, Season, TeamState, TeamTransition,
+)
 
-from . import services, team_ids
+from . import csv_import, services, team_ids
 from .forms import SCHOOL_REGISTERED
 from .models import Team, TeamMember
 from .services import Registration, TeamRuleError
@@ -559,6 +561,31 @@ class RegisterViewTests(TestCase):
         # Logged in as the captain afterwards.
         self.assertContains(self.client.get(response["Location"]), team.team_id)
 
+    def test_captain_only_registration_from_rendered_form(self):
+        PortalSettings.objects.update(
+            min_team_members=1, max_team_members=1, max_alternates=0, min_coaches=0, max_coaches=0,
+        )
+        Season.current().region_schedules.update(
+            min_members=1, max_members=1, max_alternates=0, min_coaches=0, max_coaches=0,
+        )
+        url = reverse("teams:register")
+        page = self.client.get(url)
+        self.assertNotContains(page, 'id="coaches-section"')
+        self.assertNotContains(page, 'id="members-section"')
+        management = dict(re.findall(
+            r'<input type="hidden" name="((?:coaches|members)-[^"]+)" value="([^"]*)"',
+            page.content.decode(),
+        ))
+        response = self.client.post(url, {
+            **management,
+            "school_name": "Lincoln University", "school_city": "Portland", "school_state": "OR",
+            "region": Region.objects.get(code="western").pk,
+            "captain_name": "Casey", "captain_email": "casey@example.edu",
+            "password": PASSWORD, "password_confirm": PASSWORD,
+        })
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(list(Team.objects.get().members.values_list("kind", flat=True)), ["captain"])
+
     def test_closed_registration(self):
         Season.objects.update(registration_open=False)
         self.assertContains(self.client.get(reverse("teams:register")), "Registration is closed")
@@ -772,6 +799,21 @@ class CustomFieldTests(TestCase):
         team.refresh_from_db()
         self.assertEqual(team.answers, {"hotel": "no"})
 
+    def test_edit_coach_answers_without_presentation_roles(self):
+        PresentationRole.objects.all().delete()
+        team = services.register_team(Season.current(), registration())
+        coach = team.coach
+        self.client.force_login(team.captain.user)
+        url = reverse("teams:member_edit", args=[team.team_id, coach.pk])
+        self.assertContains(self.client.get(url), "Dietary restrictions")
+        response = self.client.post(url, {
+            "full_name": "Not the coach", "email": "other@example.edu", "cf_dietary": ["Vegan"],
+        })
+        self.assertEqual(response.status_code, 302)
+        coach.refresh_from_db()
+        self.assertEqual(coach.answers, {"dietary": ["Vegan"]})
+        self.assertEqual((coach.full_name, coach.email), ("Cory Coach", "coach@example.edu"))
+
     def test_coach_answers_on_invite(self):
         team = services.register_team(Season.current(), registration())
         token = services.make_member_token(team.coach)
@@ -927,13 +969,29 @@ class CsvImportTests(TestCase):
         self.client.force_login(self.organizer)
         self.url = reverse("admin:teams_team_import_csv")
 
-    def upload(self, text, step="preview", invites=True):
+    def upload(self, text):
         from django.core.files.uploadedfile import SimpleUploadedFile
 
-        data = {"step": step, "file": SimpleUploadedFile("teams.csv", text.encode())}
-        if invites:
-            data["send_invites"] = "on"
+        return self.client.post(self.url, {
+            "step": "preview", "file": SimpleUploadedFile("teams.csv", text.encode()),
+            "send_invites": "on",
+        })
+
+    def confirm(self, preview, *, include_season=True):
+        data = {"step": "import", "csv_text": preview.context["csv_text"], "send_invites": "on"}
+        if include_season:
+            data["preview_season"] = preview.context["season"].pk
         return self.client.post(self.url, data)
+
+    def switch_seasons(self, old):
+        Season.objects.filter(pk=old.pk).update(is_current=False)
+        Season.objects.create(name="Next season", code="NEXT", is_current=True)
+
+    def assert_preview_rejected(self, response):
+        self.assertContains(response, "Check the file again before importing.")
+        self.assertFalse(Team.objects.exists())
+        self.assertFalse(AuditEvent.objects.filter(kind="teams.imported").exists())
+        self.assertEqual(len(mail.outbox), 0)
 
     def test_template_download(self):
         response = self.client.get(self.url + "?template=1")
@@ -950,13 +1008,14 @@ class CsvImportTests(TestCase):
         self.assertIn("You can't add teams to Southwest.", results["c"].errors)
         self.assertIn("A team needs at least 1 coach.", results["d"].errors)
         self.assertEqual(response.context["ok_count"], 2)
+        self.assertContains(
+            response, f'name="preview_season" value="{Season.current().pk}"',
+        )
 
     def test_import_creates_valid_teams(self):
         preview = self.upload(CSV)
         with self.captureOnCommitCallbacks(execute=True):
-            response = self.client.post(self.url, {
-                "step": "import", "csv_text": preview.context["csv_text"], "send_invites": "on",
-            })
+            response = self.confirm(preview)
         self.assertEqual(response.status_code, 200)  # stays on the page: some were skipped
         alpha = Team.objects.get(school_name="Alpha College")
         self.assertEqual(alpha.school_state, "CA")
@@ -966,6 +1025,55 @@ class CsvImportTests(TestCase):
         self.assertEqual(Team.objects.get(school_name="Beta University").school_state, "NV")
         self.assertEqual(Team.objects.count(), 2)
         self.assertEqual(len(mail.outbox), 4)
+
+    def test_csv_parser_limit_is_a_file_error(self):
+        import csv
+
+        response = self.upload(CSV.replace("Alpha College", "A" * (csv.field_size_limit() + 1)))
+        self.assertContains(response, "Could not read CSV. Check field sizes and quoting")
+        self.assertFalse(Team.objects.exists())
+
+    def test_overlong_values_only_block_their_team(self):
+        email = f"{'a' * 64}@{'b' * 63}.{'c' * 63}.{'d' * 60}.edu"
+        text = (CSV.replace("Alpha College", "A" * 201).replace("Fresno", "F" * 101)
+                .replace("Al Coach", "C" * 201).replace("amy@alpha.edu", email))
+        preview = self.upload(text)
+        self.assertFalse(Team.objects.exists())
+        results = {r.key: r for r in preview.context["results"]}
+        self.assertEqual(results["a"].errors, [
+            "School name must be at most 200 characters.",
+            "School city must be at most 100 characters.",
+            "Row 3: name must be at most 200 characters.",
+            "Row 4: email must be at most 254 characters.",
+        ])
+        self.assertTrue(results["b"].ok)
+        self.confirm(preview)
+        self.assertEqual(Team.objects.get().school_name, "Beta University")
+
+    def test_confirmation_requires_preview_season(self):
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.confirm(self.upload(CSV), include_season=False)
+        self.assert_preview_rejected(response)
+
+    def test_confirmation_rejects_a_stale_preview(self):
+        preview = self.upload(CSV)
+        self.switch_seasons(preview.context["season"])
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.confirm(preview)
+        self.assert_preview_rejected(response)
+
+    def test_confirmation_rechecks_season_before_writing(self):
+        preview = self.upload(CSV)
+        read_csv = csv_import.read
+
+        def read_after_switch(text):
+            self.switch_seasons(preview.context["season"])
+            return read_csv(text)
+
+        with patch.object(csv_import, "read", side_effect=read_after_switch):
+            with self.captureOnCommitCallbacks(execute=True):
+                response = self.confirm(preview)
+        self.assert_preview_rejected(response)
 
     def test_same_person_on_two_teams_in_one_file(self):
         text = CSV.replace("bea@beta.edu", "al@alpha.edu")
@@ -999,8 +1107,6 @@ class ExportTests(TestCase):
         self.assertRedirects(self.client.get("/admin/teams/"), reverse("admin:teams_team_changelist"))
 
     def test_roster_export_round_trips_through_import(self):
-        from . import csv_import
-
         response = self.client.get(reverse("admin:teams_team_roster_csv", args=[self.team.pk]))
         text = response.content.decode()
         self.assertIn(f'{self.team.team_id}-roster.csv', response["Content-Disposition"])
