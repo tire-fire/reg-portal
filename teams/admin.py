@@ -205,7 +205,7 @@ class TeamAdmin(ModelAdmin):
     list_filter = ["season", "state", "region", "payment_status"]
     search_fields = ["team_id", "school_name", "members__email", "members__full_name"]
     list_per_page = 50
-    actions = ["bulk_status", "bulk_payment", "export_csv", "export_people_csv"]
+    actions = ["bulk_status", "bulk_payment", "bulk_move", "export_csv", "export_people_csv"]
     actions_list = ["export_all_csv", "import_csv"]
     readonly_fields = ["team_id", "season", "state", "created_at"]
     fieldsets = [
@@ -384,6 +384,52 @@ class TeamAdmin(ModelAdmin):
             request, queryset, f"Change payment for {len(teams)} teams", form, rows,
             action_name="bulk_payment", submit_label=f"Update {len(teams)} team{'s' if len(teams) != 1 else ''}",
             intro="Blank amount or reference leaves each team's current value.",
+        )
+
+    def has_move_permission(self, request):
+        return has_role(request.user, Role.ADMINISTRATOR)
+
+    @action(description="Move selected teams to another region (e.g. Nationals)", icon="move_up",
+            permissions=["move"])
+    def bulk_move(self, request, queryset):
+        teams = list(queryset.select_related("region", "season"))
+        form = MoveTeamForm(request.POST if "region" in request.POST else None)
+        region = None
+        if form.is_bound and form.is_valid():
+            region = form.cleaned_data["region"]
+        rows, plan = [], []
+        if region is not None:
+            for team in teams:
+                if team.region_id == region.pk:
+                    rows.append((team, f"Already in {region}", []))
+                elif not services.can_move_team(request.user, team, region):
+                    rows.append((team, "Skipped: you can't move teams in this region", []))
+                else:
+                    plan.append(team)
+                    rules = team_rules_mod.rules_for(team.season, region)
+                    rows.append((team, f"{team.region} → {region}. Rules there: {rules.summary}.", []))
+        confirmed = region is not None and request.POST.get("confirm_state") == str(region.pk)
+        if confirmed and plan:
+            moved = sum(
+                services.move_team(team, region, actor=request.user, note=form.cleaned_data["note"],
+                                   notify_team=form.cleaned_data["notify_team"])
+                for team in plan
+            )
+            messages.success(request, f"Moved {moved} team{'s' if moved != 1 else ''} to {region}.")
+            return None
+        if not confirmed:
+            form = MoveTeamForm(initial={
+                "region": region.pk if region else "", "note": request.POST.get("note", ""),
+                "notify_team": request.POST.get("notify_team") == "on",
+            })
+        if region and not plan:
+            form.add_error("region", f"None of the selected teams can move to {region}.")
+        label = f"Move {len(plan)} team{'s' if len(plan) != 1 else ''}" if plan else "Continue"
+        return self._bulk_page(
+            request, queryset, f"Move {len(teams)} teams", form, rows,
+            action_name="bulk_move", submit_label=label, confirm_state=region.pk if plan else None,
+            intro="Pick the region, check the list, then move. The new region's organizers, deadlines and "
+                  "rules apply from then on; the move is saved on each team's timeline.",
         )
 
     @action(description="Export selected teams as CSV", icon="download")
@@ -622,6 +668,7 @@ class TeamAdmin(ModelAdmin):
             extra_context.update({
                 "team": team,
                 "can_manage": can_manage,
+                "can_move": services.can_move_team(request.user, team),
                 "checklist": services.checklist(team),
                 "transitions": [(t, services.transition_warnings(team, t)) for t in transitions],
                 "contacts": team.contacts,
@@ -651,6 +698,7 @@ class TeamAdmin(ModelAdmin):
                 name="teams_team_coach_remove",
             ),
             path("<int:team_pk>/roster/", view(self.roster_view), name="teams_team_roster"),
+            path("<int:team_pk>/move/", view(self.move_view), name="teams_team_move"),
             path("<int:team_pk>/roster.csv", view(self.roster_csv_view), name="teams_team_roster_csv"),
         ] + super().get_urls()
 
@@ -728,6 +776,24 @@ class TeamAdmin(ModelAdmin):
             request, "admin/teams/team/roster.html", f"Roster: {team.school_name}", team,
             form=form, roster_open=services.roster_status(team, for_staff=True),
         )
+
+    def move_view(self, request, team_pk):
+        team = get_object_or_404(self.get_queryset(request).select_related("region"), pk=team_pk)
+        if not services.can_move_team(request.user, team):
+            raise PermissionDenied
+        form = MoveTeamForm(request.POST or None, exclude=team.region)
+        if request.method == "POST" and form.is_valid():
+            data = form.cleaned_data
+            try:
+                services.move_team(team, data["region"], actor=request.user, note=data["note"],
+                                   notify_team=data["notify_team"])
+            except (TeamRuleError, PermissionDenied) as exc:
+                form.add_error("region", str(exc) or "You can't move teams to that region.")
+            else:
+                messages.success(request, f"{team.team_id} moved to {data['region']}.")
+                return redirect("admin:teams_team_change", team.pk)
+        return self._page(request, "admin/teams/team/move.html", f"Move {team.team_id}: {team.school_name}",
+                          team, form=form)
 
     def coach_view(self, request, team_pk):
         """Add a coach, or with ?replace=<member id> replace that coach."""
@@ -842,6 +908,27 @@ class BulkStatusForm(forms.Form):
             self.fields["reason"].label = "Reason"
         if override:
             self.fields["override"] = self._override_field
+
+
+class MoveTeamForm(forms.Form):
+    region = forms.ModelChoiceField(
+        label="Move to", queryset=Region.objects.none(), empty_label="Choose a region",
+        widget=UnfoldAdminSelectWidget,
+    )
+    note = forms.CharField(
+        label="Note (optional)", required=False, widget=UnfoldAdminTextareaWidget(attrs={"rows": 3}),
+        help_text="Saved on the team's timeline, and in the email if you send one.",
+    )
+    notify_team = forms.BooleanField(
+        label="Email the captain and coaches", required=False, widget=UnfoldBooleanWidget,
+    )
+
+    def __init__(self, *args, exclude=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        regions = Region.objects.filter(active=True).order_by("order", "name")
+        if exclude is not None:
+            regions = regions.exclude(pk=exclude.pk)
+        self.fields["region"].queryset = regions
 
 
 class BulkPaymentForm(forms.Form):

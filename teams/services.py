@@ -911,6 +911,44 @@ def checklist(team):
     return items
 
 
+def can_move_team(user, team, region=None):
+    """Moving teams between regions (e.g. to Nationals) is for Administrators of both regions."""
+    return has_role(user, Role.ADMINISTRATOR, team.region) and (
+        region is None or has_role(user, Role.ADMINISTRATOR, region)
+    )
+
+
+@transaction.atomic
+def move_team(team, region, *, actor, note="", notify_team=False):
+    """Move a team to another region, e.g. a regional winner to Nationals. Returns False if already there."""
+    _lock_team(team)
+    if not can_move_team(actor, team, region):
+        raise PermissionDenied
+    if not region.active:
+        raise TeamRuleError(f"{region} is turned off.")
+    if team.region_id == region.pk:
+        return False
+    old = team.region
+    team.region = region
+    team.save(update_fields=["region", "updated_at"])
+    note = note.strip()
+    log_event(
+        "team.moved", f"Moved from {old} to {region}." + (f" Note: {note}" if note else ""),
+        team=team, actor=actor, from_region=old.pk, to_region=region.pk,
+    )
+    if notify_team:
+        recipients = sorted({m.email for m in team.contacts if not m.declined_at})
+        if recipients:
+            notify(
+                recipients,
+                f"Team {team.team_id} moved to {region}",
+                "team_moved",
+                {"team": team, "old_region": old, "region": region, "note": note,
+                 "link": absolute_url(f"{reverse('teams:dashboard')}?team={team.team_id}")},
+            )
+    return True
+
+
 def set_payment(team, status, *, amount=None, reference=None, actor=None):
     """Staff record a payment change. None for amount/reference keeps the current value."""
     changes = []

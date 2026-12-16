@@ -313,8 +313,20 @@ def dashboard(request):
             "document_slots": slots,
             "documents_done": sum(1 for s in slots if s.done),
             "team_answers": custom_fields.answer_rows(team_qs, team.answers),
+            "competitions": competition_rows(team),
         },
     )
+
+
+def competition_rows(team):
+    """[(competition, uploaded, slots)] for the Team Info competitions card."""
+    from competitions import services as competition_services
+
+    rows = []
+    for competition in competition_services.competitions_for_team(team):
+        statuses = competition_services.slot_status(competition, team)
+        rows.append((competition, sum(s.done for s in statuses), len(statuses)))
+    return rows
 
 
 def roster_context(request, team):

@@ -1,0 +1,57 @@
+{% extends "base.html" %}
+{% block title %}{{ competition.name }} · {{ team.team_id }} · {{ portal_name }}{% endblock %}
+{% block content %}
+<hgroup>
+  <h1>{{ competition.name }}</h1>
+  <p><strong>{{ team.school_name }}</strong> · Team ID <code>{{ team.team_id }}</code> · <a href="{% url 'competitions:team_list' team.team_id %}">All competitions</a></p>
+</hgroup>
+<p>
+  {% if competition.starts_at %}Competition: {{ competition.starts_at|date:"M j, Y g:i A" }}{% if competition.ends_at %} – {{ competition.ends_at|date:"M j, Y g:i A T" }}{% endif %}<br>{% endif %}
+  {% if competition.deadline %}<strong>Submission deadline: {{ competition.deadline|date:"M j, Y g:i A T" }}</strong>{% endif %}
+  {% if competition.late_policy == "block" %}<br><small>Late uploads aren't accepted.</small>{% elif competition.late_policy == "penalty" %}<br><small>Late uploads are accepted with a penalty: {{ competition.late_penalty }}</small>{% else %}<br><small>Late uploads are accepted and marked late.</small>{% endif %}
+</p>
+{% if window_message %}<p><mark>{{ window_message }}</mark></p>{% endif %}
+{% if instructions %}<article>{{ instructions }}</article>{% endif %}
+
+{% for status in statuses %}
+<article>
+  <header>
+    <h2>{{ status.slot.name }}{% if status.slot.required %} <small>(required)</small>{% else %} <small>(optional)</small>{% endif %}</h2>
+    {% if status.slot.instructions %}<p>{{ status.slot.instructions }}</p>{% endif %}
+    <small>{{ status.slot.types_label }}, up to {{ status.slot.max_size_mb }} MB.</small>
+  </header>
+  {% if status.current %}
+    <p>✓ <a href="{% url 'competitions:download' status.current.pk %}">{{ status.current.original_name }}</a>
+      <small>· {{ status.current.uploaded_at|date:"M j, g:i A" }}{% if status.current.uploaded_by %} by {{ status.current.uploaded_by.full_name|default:status.current.uploaded_by.email }}{% endif %}{% if status.current.is_late %} · <strong>late</strong>{% endif %}</small></p>
+  {% else %}
+    <p>○ Nothing uploaded yet.</p>
+  {% endif %}
+  {% if status.history|length > 1 %}
+  <details><summary>Earlier uploads ({{ status.history|length|add:"-1" }})</summary>
+    <ul>{% for s in status.history %}{% if not s.is_current %}<li><a href="{% url 'competitions:download' s.pk %}">{{ s.original_name }}</a> <small>· {{ s.uploaded_at|date:"M j, g:i A" }}{% if s.is_late %} · late{% endif %}</small></li>{% endif %}{% endfor %}</ul>
+  </details>
+  {% endif %}
+  {% if can_submit %}
+  <form method="post" enctype="multipart/form-data">{% csrf_token %}
+    <input type="hidden" name="slot" value="{{ status.slot.pk }}">
+    <label>{% if status.current %}Upload a new version{% else %}Upload{% endif %}
+      <input type="file" name="file" accept="{{ status.slot.accept }}" required></label>
+    {% if is_team %}
+      {% if competition.require_ai_disclosure %}
+      <fieldset>
+        <legend>Did you use AI tools for this?</legend>
+        <label><input type="radio" name="ai_used" value="no" required> No</label>
+        <label><input type="radio" name="ai_used" value="yes"> Yes</label>
+        <label>If yes, how did you use them?
+          <textarea name="ai_description" rows="2"></textarea></label>
+      </fieldset>
+      {% endif %}
+      <label><input type="checkbox" name="confirm" required> This is our team's own work, it follows the competition rules, and any AI use is disclosed.</label>
+    {% endif %}
+    <input type="submit" value="{% if status.current %}Replace{% else %}Upload{% endif %} {{ status.slot.name }}">
+  </form>
+  {% endif %}
+</article>
+{% endfor %}
+<p><small>Every upload is kept, and the newest one counts. You'll get an email receipt for each upload. Uploads are kept privately and seen only by your team and the organizers. See the <a href="{% url 'privacy' %}">privacy policy</a>.</small></p>
+{% endblock %}

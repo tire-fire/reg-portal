@@ -1366,3 +1366,59 @@ class RegionPaymentPageTests(TestCase):
         self.assertEqual(response.status_code, 302)
         self.default.refresh_from_db()
         self.assertEqual(self.default.body, "New default")
+
+
+class MoveTeamTests(TestCase):
+    """Administrators move teams between regions, e.g. regional winners to Nationals."""
+
+    def setUp(self):
+        self.team = services.register_team(Season.current(), registration())
+        self.nationals = Region.objects.get(code="nationals")
+        self.admin = staff_user("admin@wccomps.org", "circus-admins")
+
+    def test_admin_moves_a_team_from_its_page(self):
+        self.client.force_login(self.admin)
+        change = self.client.get(reverse("admin:teams_team_change", args=[self.team.pk]))
+        self.assertContains(change, reverse("admin:teams_team_move", args=[self.team.pk]))
+        url = reverse("admin:teams_team_move", args=[self.team.pk])
+        self.assertContains(self.client.get(url), "National CCDC")
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.post(url, {"region": self.nationals.pk, "note": "Won Western", "notify_team": "on"})
+        self.assertEqual(response.status_code, 302)
+        self.team.refresh_from_db()
+        self.assertEqual(self.team.region, self.nationals)
+        event = self.team.events.get(kind="team.moved")
+        self.assertIn("Moved from Western to National CCDC. Note: Won Western", event.message)
+        self.assertIn("moved to National CCDC", mail.outbox[-1].subject)
+
+    def test_bulk_move_previews_then_moves(self):
+        other = services.register_team(Season.current(), registration(
+            school_name="Second College", captain_email="cap2@example.edu",
+            coach_email="coach2@example.edu",
+        ))
+        self.client.force_login(self.admin)
+        url = reverse("admin:teams_team_changelist")
+        selected = {"action": "bulk_move", "_selected_action": [self.team.pk, other.pk]}
+        self.assertContains(self.client.post(url, selected), "Move to")
+        preview = self.client.post(url, {**selected, "apply": "1", "region": self.nationals.pk})
+        self.assertContains(preview, "Western → National CCDC")
+        self.team.refresh_from_db()
+        self.assertNotEqual(self.team.region, self.nationals)  # nothing moves before confirming
+        self.client.post(url, {**selected, "apply": "1", "region": self.nationals.pk,
+                               "confirm_state": self.nationals.pk})
+        for team in (self.team, other):
+            team.refresh_from_db()
+            self.assertEqual(team.region, self.nationals)
+
+    def test_only_administrators_can_move(self):
+        organizer = west_organizer()
+        self.client.force_login(organizer)
+        self.assertNotContains(self.client.get(reverse("admin:teams_team_change", args=[self.team.pk])), "Move region")
+        response = self.client.post(reverse("admin:teams_team_move", args=[self.team.pk]), {"region": self.nationals.pk})
+        self.assertEqual(response.status_code, 403)
+        listing = self.client.get(reverse("admin:teams_team_changelist"))
+        self.assertNotContains(listing, "bulk_move")
+        with self.assertRaises(PermissionDenied):
+            services.move_team(self.team, self.nationals, actor=organizer)
+        self.team.refresh_from_db()
+        self.assertEqual(self.team.region.code, "western")

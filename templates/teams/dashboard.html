@@ -38,6 +38,14 @@
 </article>
 {% endif %}
 
+{% if competitions %}
+<article>
+  <header><h2>Competitions</h2></header>
+  <ul>{% for c, done, total in competitions %}<li><a href="{% url 'competitions:team_detail' team.team_id c.pk %}">{{ c.name }}</a> · {{ done }} of {{ total }} uploaded{% if c.deadline %} · due {{ c.deadline|date:"M j, g:i A T" }}{% endif %}</li>{% endfor %}</ul>
+  <a href="{% url 'competitions:team_list' team.team_id %}" role="button" class="secondary">Competitions and submissions</a>
+</article>
+{% endif %}
+
 {% if team_questions %}
 <article>
   <header><h2>Team details</h2></header>
