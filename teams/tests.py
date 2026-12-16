@@ -1121,3 +1121,64 @@ class JoinLinkTests(TestCase):
         self.client.force_login(other.captain.user)
         response = self.client.post(reverse("teams:join_link", args=[self.team.team_id]), {"action": "create"})
         self.assertEqual(response.status_code, 403)
+
+
+class BulkActionTests(TestCase):
+    def setUp(self):
+        season = Season.current()
+        self.a = services.register_team(season, registration())
+        self.b = services.register_team(season, registration(
+            school_name="Second College", captain_email="b1@example.edu", coach_email="b2@example.edu"))
+        self.changelist = reverse("admin:teams_team_changelist")
+        self.client.force_login(staff_user("org@wccomps.org", "circus-organizers"))
+
+    def post(self, action, teams, **data):
+        return self.client.post(self.changelist, {
+            "action": action, "_selected_action": [t.pk for t in teams], **data,
+        })
+
+    def state(self, slug):
+        return TeamState.objects.get(slug=slug)
+
+    def test_bulk_payment(self):
+        response = self.post("bulk_payment", [self.a, self.b])
+        self.assertContains(response, "Change payment for 2 teams")
+        response = self.post("bulk_payment", [self.a, self.b], apply="1",
+                             payment_status="paid", payment_amount="$100", payment_reference="")
+        self.assertRedirects(response, self.changelist)
+        for team in Team.objects.all():
+            self.assertEqual(team.payment_status, "paid")
+            self.assertEqual(team.payment_amount, "$100")
+        self.assertEqual(AuditEvent.objects.filter(kind="team.updated").count(), 2)
+
+    def test_bulk_approve_previews_first(self):
+        registered = self.state("registered")
+        # Choosing a status shows the plan (with warnings) and changes nothing yet.
+        response = self.post("bulk_status", [self.a, self.b], apply="1", to_state=registered.pk)
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Pending → Registered")
+        self.assertEqual(Team.objects.filter(state=registered).count(), 0)
+        # Approve warns (unverified, unpaid), so a reason and the override are needed.
+        response = self.post("bulk_status", [self.a, self.b], apply="1", to_state=registered.pk,
+                             confirm_state=registered.pk)
+        self.assertEqual(Team.objects.filter(state=registered).count(), 0)
+        response = self.post("bulk_status", [self.a, self.b], apply="1", to_state=registered.pk,
+                             confirm_state=registered.pk, override="on", reason="Approved at review meeting")
+        self.assertRedirects(response, self.changelist)
+        self.assertEqual(Team.objects.filter(state=registered).count(), 2)
+
+    def test_mark_as_playing_skips_teams_that_cannot_move(self):
+        Team.objects.filter(pk=self.a.pk).update(state=self.state("registered"))
+        playing = self.state("playing")
+        response = self.post("bulk_status", [self.a, self.b], apply="1", to_state=playing.pk)
+        self.assertContains(response, "Skipped: can&#x27;t go from Pending to Playing")
+        self.post("bulk_status", [self.a, self.b], apply="1", to_state=playing.pk, confirm_state=playing.pk)
+        self.assertEqual(Team.objects.get(pk=self.a.pk).state, playing)
+        self.assertEqual(Team.objects.get(pk=self.b.pk).state.slug, "pending")
+
+    def test_other_regions_are_not_changed(self):
+        mapping = RoleMapping.objects.create(group_name="org-east", role="organizer")
+        mapping.regions.add(Region.objects.get(code="eastern"))
+        self.client.force_login(staff_user("east@wccomps.org", "org-east"))
+        self.post("bulk_payment", [self.a], apply="1", payment_status="paid")
+        self.assertEqual(Team.objects.get(pk=self.a.pk).payment_status, "unpaid")

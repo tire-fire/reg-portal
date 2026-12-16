@@ -1,0 +1,45 @@
+{% extends "admin/base_site.html" %}
+{% load unfold %}
+{# Confirmation page for a bulk action on the team list (status, payment). #}
+
+{% block breadcrumbs %}{% endblock %}
+
+{% block content %}
+<div class="max-w-3xl">
+    {% component "unfold/components/card.html" with title=title %}
+        <form method="post" novalidate>{% csrf_token %}
+            <input type="hidden" name="action" value="{{ action_name }}">
+            <input type="hidden" name="apply" value="1">
+            {% if confirm_state %}<input type="hidden" name="confirm_state" value="{{ confirm_state }}">{% endif %}
+            {% for pk in selected %}<input type="hidden" name="_selected_action" value="{{ pk }}">{% endfor %}
+            {% if intro %}<div class="mb-4">{% component "unfold/components/text.html" %}{{ intro }}{% endcomponent %}</div>{% endif %}
+            {% if form.non_field_errors %}
+                <div class="mb-4">{% include "unfold/helpers/messages/error.html" with errors=form.non_field_errors %}</div>
+            {% endif %}
+            {% for field in form %}{% include "unfold/helpers/field.html" %}{% endfor %}
+
+            {% if rows %}
+            <div class="mb-6 overflow-x-auto">
+                <table class="w-full text-sm">
+                    <thead><tr class="text-left"><th class="py-2 pr-4">Team</th><th class="py-2 pr-4">School</th><th class="py-2">What happens</th></tr></thead>
+                    <tbody>
+                    {% for team, note, warnings in rows %}
+                        <tr class="border-t border-base-200 dark:border-base-700 align-top">
+                            <td class="py-2 pr-4 font-mono">{{ team.team_id }}</td>
+                            <td class="py-2 pr-4">{{ team.school_name }}</td>
+                            <td class="py-2">{{ note }}{% for w in warnings %}<div class="text-orange-600 dark:text-orange-400">⚠ {{ w }}</div>{% endfor %}</td>
+                        </tr>
+                    {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+            {% endif %}
+
+            <div class="flex flex-row gap-2">
+                {% component "unfold/components/button.html" with submit=1 %}{{ submit_label }}{% endcomponent %}
+                {% component "unfold/components/button.html" with href=change_url variant="default" %}Cancel{% endcomponent %}
+            </div>
+        </form>
+    {% endcomponent %}
+</div>
+{% endblock %}

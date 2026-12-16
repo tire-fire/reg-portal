@@ -34,7 +34,7 @@ from unfold.widgets import (
 
 from accounts.roles import ALL_REGIONS, Role, has_role, region_scope
 from core import custom_fields, rules as team_rules_mod
-from core.models import PortalSettings, Region, Season, TeamTransition, log_event
+from core.models import PortalSettings, Region, Season, TeamState, TeamTransition, log_event
 from core.us_states import STATES as US_STATES
 
 from . import services
@@ -186,7 +186,7 @@ class TeamAdmin(ModelAdmin):
     list_filter = ["season", "state", "region", "payment_status"]
     search_fields = ["team_id", "school_name", "members__email", "members__full_name"]
     list_per_page = 50
-    actions = ["export_csv", "export_people_csv"]
+    actions = ["bulk_status", "bulk_payment", "export_csv", "export_people_csv"]
     actions_list = ["export_all_csv", "import_csv"]
     readonly_fields = ["team_id", "season", "state", "created_at"]
     fieldsets = [
@@ -250,6 +250,122 @@ class TeamAdmin(ModelAdmin):
         if person:
             return custom_fields.person_questions(hide_sensitive=hide)
         return custom_fields.team_questions(hide_sensitive=hide)
+
+    # Bulk changes ------------------------------------------------------------------
+
+    def _bulk_page(self, request, queryset, title, form, rows, *, action_name, submit_label, intro="",
+                   confirm_state=None):
+        return TemplateResponse(request, "admin/teams/team/bulk_action.html", {
+            **self.admin_site.each_context(request),
+            "title": title,
+            "opts": self.model._meta,
+            "form": form,
+            "rows": rows,
+            "intro": intro,
+            "action_name": action_name,
+            "selected": [str(pk) for pk in queryset.values_list("pk", flat=True)],
+            "submit_label": submit_label,
+            "confirm_state": confirm_state,
+            "change_url": reverse("admin:teams_team_changelist"),
+        })
+
+    @action(description="Change status of selected teams (approve, reject…)", icon="published_with_changes",
+            permissions=["change"])
+    def bulk_status(self, request, queryset):
+        teams = list(queryset.select_related("state", "region", "season").prefetch_related("members"))
+        options = {}
+        for team in teams:
+            for t in services.available_transitions(team, request.user):
+                options.setdefault(t.to_state, set()).add(t.label)
+        choices = [(s.pk, f"{' / '.join(sorted(labels))} → {s}") for s, labels in
+                   sorted(options.items(), key=lambda item: item[0].order)]
+        form = BulkStatusForm(request.POST if "to_state" in request.POST else None, choices=choices)
+        if not options:
+            messages.error(request, "None of the selected teams have a status change you can make.")
+            return None
+        rows, plan = [], []
+        wanted = request.POST.get("to_state", "")
+        to_state = next((state for state in options if str(state.pk) == wanted), None)
+        if to_state is not None:
+            for team in teams:
+                transition = services.transition_to(team, to_state, request.user)
+                if transition is None:
+                    note = ("Already " + str(to_state)) if team.state_id == to_state.pk else (
+                        f"Skipped: can't go from {team.state} to {to_state}")
+                    rows.append((team, note, []))
+                    continue
+                warnings = services.transition_warnings(team, transition)
+                plan.append((team, transition))
+                rows.append((team, f"{team.state} → {to_state}" + (" (emails the team)" if transition.notify_team else ""), warnings))
+            form.require(
+                reason=any(t.require_reason for _, t in plan) or any(w for _, _, w in rows),
+                override=any(w for _, _, w in rows),
+            )
+        # Apply only once the plan for this status has been shown and submitted.
+        confirmed = to_state is not None and request.POST.get("confirm_state") == str(to_state.pk)
+        if confirmed and plan and form.is_valid():
+            done, failed = 0, []
+            for team, transition in plan:
+                try:
+                    services.apply_transition(
+                        team, transition, actor=request.user, reason=form.cleaned_data["reason"],
+                        override=form.cleaned_data.get("override", False),
+                    )
+                    done += 1
+                except TeamRuleError as exc:
+                    failed.append(f"{team.team_id}: {exc}")
+            if done:
+                messages.success(request, f"Moved {done} team{'s' if done != 1 else ''} to {to_state}.")
+            for line in failed:
+                messages.error(request, line)
+            skipped = len(teams) - len(plan)
+            if skipped:
+                messages.warning(request, f"Skipped {skipped} team{'s' if skipped != 1 else ''} that can't move to {to_state}.")
+            return None
+        if not confirmed:
+            # Preview: show the plan and the fields it needs, without errors yet.
+            form = BulkStatusForm(
+                choices=choices,
+                initial={"to_state": to_state.pk if to_state else "", "reason": request.POST.get("reason", "")},
+            )
+            if to_state:
+                form.require(
+                    reason=any(t.require_reason for _, t in plan) or any(w for _, _, w in rows),
+                    override=any(w for _, _, w in rows),
+                )
+        if to_state and not plan:
+            form.add_error("to_state", f"None of the selected teams can move to {to_state}.")
+        label = f"Apply to {len(plan)} team{'s' if len(plan) != 1 else ''}" if plan else "Continue"
+        return self._bulk_page(
+            request, queryset, f"Change status of {len(teams)} teams", form, rows,
+            action_name="bulk_status", submit_label=label,
+            confirm_state=to_state.pk if plan else None,
+            intro="Pick the new status, check the list, then apply. Teams that can't make that move are skipped.",
+        )
+
+    @action(description="Change payment status of selected teams", icon="payments", permissions=["change"])
+    def bulk_payment(self, request, queryset):
+        teams = [t for t in queryset.select_related("region") if services.can_manage_team(request.user, t)]
+        form = BulkPaymentForm(request.POST if "apply" in request.POST else None)
+        if form.is_bound and form.is_valid():
+            data = form.cleaned_data
+            changed = sum(
+                services.set_payment(
+                    team, data["payment_status"],
+                    amount=data["payment_amount"] or None,
+                    reference=data["payment_reference"] or None,
+                    actor=request.user,
+                )
+                for team in teams
+            )
+            messages.success(request, f"Updated payment for {changed} team{'s' if changed != 1 else ''}.")
+            return None
+        rows = [(t, f"Payment now {t.get_payment_status_display()}", []) for t in teams]
+        return self._bulk_page(
+            request, queryset, f"Change payment for {len(teams)} teams", form, rows,
+            action_name="bulk_payment", submit_label=f"Update {len(teams)} team{'s' if len(teams) != 1 else ''}",
+            intro="Blank amount or reference leaves each team's current value.",
+        )
 
     @action(description="Export selected teams as CSV", icon="download")
     def export_csv(self, request, queryset):
@@ -646,6 +762,46 @@ class TransitionForm(forms.Form):
             self.fields["override"].required = True
         else:
             del self.fields["override"]
+
+
+class BulkStatusForm(forms.Form):
+    to_state = forms.TypedChoiceField(label="New status", coerce=int, widget=UnfoldAdminSelectWidget)
+    override = forms.BooleanField(
+        required=False, label="I've reviewed the warnings and want to continue", widget=UnfoldBooleanWidget,
+    )
+    reason = forms.CharField(
+        label="Note (optional)", required=False, widget=UnfoldAdminTextareaWidget(attrs={"rows": 3}),
+        help_text="Saved on each team's timeline.",
+    )
+
+    def __init__(self, *args, choices, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields["to_state"].choices = [("", "Choose a status"), *choices]
+        self.has_choice = False
+        del self.fields["override"]  # shown only once there are warnings
+        self._override_field = forms.BooleanField(
+            required=True, label="I've reviewed the warnings and want to continue", widget=UnfoldBooleanWidget,
+        )
+
+    def require(self, *, reason, override):
+        self.has_choice = True
+        if reason:
+            self.fields["reason"].required = True
+            self.fields["reason"].label = "Reason"
+        if override:
+            self.fields["override"] = self._override_field
+
+
+class BulkPaymentForm(forms.Form):
+    payment_status = forms.ChoiceField(
+        label="Payment status", choices=Team.Payment.choices, widget=UnfoldAdminSelectWidget
+    )
+    payment_amount = forms.CharField(
+        label="Amount", max_length=50, required=False, widget=UnfoldAdminTextInputWidget
+    )
+    payment_reference = forms.CharField(
+        label="Reference", max_length=200, required=False, widget=UnfoldAdminTextInputWidget
+    )
 
 
 class StaffTeamForm(forms.Form):

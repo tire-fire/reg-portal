@@ -495,6 +495,18 @@ class PortalSettings(models.Model):
     staff_notification_email = models.EmailField(
         blank=True, help_text="Gets an email when a team is ready for review."
     )
+    home_intro = models.TextField(
+        "Home page intro",
+        blank=True,
+        default=(
+            "Welcome to the Competition Registration Portal. If you have a direct registration "
+            "link, please use it, otherwise team captains can begin registration for their team. "
+            "Further information may be requested once initial registration is processed. "
+            "Ensure you're using valid email addresses to complete registration."
+        ),
+        help_text="Markdown shown under the site name on the home page. {{season}} becomes the "
+        "current season's name. Blank shows nothing.",
+    )
     events_page_title = models.CharField(max_length=100, default="Upcoming events")
     events_intro = models.TextField(
         blank=True, help_text="Markdown shown at the top of the public events page."

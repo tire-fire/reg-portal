@@ -1,3 +1,4 @@
+import nh3
 from django.db.models import Q
 from django.shortcuts import get_object_or_404, redirect, render
 
@@ -11,11 +12,24 @@ def home(request):
         if is_staff_member(request.user):
             return redirect("staff:home")  # sends Viewers and up on to the admin portal
         return redirect("teams:dashboard")
-    count = PortalSettings.load().home_events_count
+    portal = PortalSettings.load()
+    season = Season.current()
     events = []
-    if count:
-        events = _public_events().filter(is_featured=True).upcoming()[:count]
-    return render(request, "home.html", {"season": Season.current(), "events": events})
+    if portal.home_events_count:
+        events = _public_events().filter(is_featured=True).upcoming()[: portal.home_events_count]
+    return render(
+        request,
+        "home.html",
+        {"season": season, "events": events, "intro": home_intro(portal.home_intro, season)},
+    )
+
+
+def home_intro(text, season):
+    """The home page intro, with {{season}} filled in (escaped, like payment pages)."""
+    if not text.strip():
+        return ""
+    text = text.replace("{{season}}", nh3.clean_text(season.name) if season else "")
+    return render_markdown(text)
 
 
 def _public_events():

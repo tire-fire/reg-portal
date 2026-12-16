@@ -323,3 +323,21 @@ class QuestionChoicesTests(TestCase):
         self.client.force_login(User.objects.create_superuser(email="root@example.org", password="x" * 20))
         page = self.client.get(reverse("admin:core_customfield_add")).content.decode()
         self.assertIn("admin/js/question_choices", page)
+
+
+class HomeIntroTests(TestCase):
+    def test_intro_comes_from_portal_settings(self):
+        from core.models import PortalSettings, Season
+
+        PortalSettings.objects.filter(pk=1).update(home_intro="Sign up for **{{season}}** <script>x</script>")
+        response = self.client.get(reverse("home"))
+        self.assertContains(response, f"<strong>{Season.current().name}</strong>")
+        self.assertNotContains(response, "<script>x")
+        self.assertNotContains(response, "region leaders")
+
+    def test_blank_intro_shows_nothing(self):
+        from core.models import PortalSettings
+
+        PortalSettings.objects.filter(pk=1).update(home_intro="")
+        response = self.client.get(reverse("home"))
+        self.assertNotContains(response, "Team registration for")

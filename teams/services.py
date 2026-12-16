@@ -819,6 +819,32 @@ def checklist(team):
     return items
 
 
+def set_payment(team, status, *, amount=None, reference=None, actor=None):
+    """Staff record a payment change. None for amount/reference keeps the current value."""
+    changes = []
+    if status != team.payment_status:
+        old = team.get_payment_status_display()
+        team.payment_status = status
+        changes.append(f"Payment: {old} → {team.get_payment_status_display()}")
+    for field, label, value in (("payment_amount", "Amount", amount), ("payment_reference", "Reference", reference)):
+        if value is not None and value != getattr(team, field):
+            changes.append(f"{label}: {getattr(team, field) or '—'} → {value or '—'}")
+            setattr(team, field, value)
+    if not changes:
+        return False
+    team.save(update_fields=["payment_status", "payment_amount", "payment_reference", "updated_at"])
+    log_event("team.updated", "Updated " + "; ".join(changes) + ".", team=team, actor=actor)
+    return True
+
+
+def transition_to(team, to_state, user):
+    """The transition this user may use to move the team to `to_state`, or None."""
+    for transition in available_transitions(team, user):
+        if transition.to_state_id == to_state.pk:
+            return transition
+    return None
+
+
 def transition_warnings(team, transition):
     warnings = []
     if transition.check_verified and not all_verified(team):

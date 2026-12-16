@@ -211,7 +211,8 @@ class PortalSettingsAdmin(ModelAdmin):
             "fields": ["min_team_members", "max_team_members", "max_alternates", "max_graduates", "one_team_per_school", "min_coaches", "max_coaches"],
         }),
         ("Notifications", {"fields": ["staff_notification_email"]}),
-        ("Events page", {"fields": ["events_page_title", "events_intro", "home_events_count"]}),
+        ("Home page", {"fields": ["home_intro", "home_events_count"]}),
+        ("Events page", {"fields": ["events_page_title", "events_intro"]}),
     ]
 
     def has_add_permission(self, request):
