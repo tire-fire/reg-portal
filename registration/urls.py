@@ -13,6 +13,7 @@ urlpatterns = [
     path("", include("accounts.urls")),
     path("", include("teams.urls")),
     path("", include("documents.urls")),
+    path("", include("competitions.urls")),
     path("staff/", include("teams.staff_urls")),
     # The Teams app has one page that matters, so skip Django's app index.
     path("admin/teams/", RedirectView.as_view(pattern_name="admin:teams_team_changelist", query_string=True)),

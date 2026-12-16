@@ -30,8 +30,10 @@
             {% component "unfold/components/text.html" %}Rules for {{ team.region }}: {{ rules.summary }}.{% endcomponent %}
             {% url 'documents:team' team.team_id as documents_url %}
             {% url 'admin:teams_team_roster_csv' team.pk as roster_csv_url %}
+            {% url 'competitions:team_list' team.team_id as competitions_url %}
             <div class="flex flex-row gap-2">
                 {% component "unfold/components/button.html" with href=documents_url variant="default" size="sm" %}Documents{% endcomponent %}
+                {% component "unfold/components/button.html" with href=competitions_url variant="default" size="sm" %}Competitions{% endcomponent %}
                 {% component "unfold/components/button.html" with href=roster_csv_url variant="default" size="sm" %}Export roster{% endcomponent %}
             </div>
             {% if can_manage %}

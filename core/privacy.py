@@ -129,7 +129,7 @@ def erase_person(email, *, actor=None):
 
 @transaction.atomic
 def purge_season(season, *, dry_run=True):
-    """Retention: delete a past season's uploaded documents and sensitive answers.
+    """Retention: delete a past season's uploaded documents, competition submissions and sensitive answers.
 
     Teams, names and emails stay (for history and next season's checks);
     resumes, media releases and answers marked sensitive (e.g. medical) go.
@@ -138,18 +138,21 @@ def purge_season(season, *, dry_run=True):
     from documents.models import Document
     from teams.models import Team, TeamMember
 
+    from competitions.models import Submission
+
     documents = Document.objects.filter(team__season=season)
+    submissions = Submission.objects.filter(team__season=season)
     sensitive = list(CustomField.objects.filter(sensitive=True).values_list("key", flat=True))
     people = [
         m for m in TeamMember.objects.filter(team__season=season)
         if any(k in (m.answers or {}) for k in sensitive)
     ]
     teams = [t for t in Team.objects.filter(season=season) if any(k in (t.answers or {}) for k in sensitive)]
-    counts = (documents.count(), len(people) + len(teams))
+    counts = (documents.count() + submissions.count(), len(people) + len(teams))
     if dry_run:
         return counts
-    for doc in documents:
-        doc.delete()
+    for doc in [*documents, *submissions]:
+        doc.delete()  # files are removed by each app's post_delete signal
     for obj in [*people, *teams]:
         obj.answers = {k: v for k, v in obj.answers.items() if k not in sensitive}
         obj.save(update_fields=["answers"])

@@ -88,6 +88,7 @@ INSTALLED_APPS = [
     "core",
     "teams",
     "documents",
+    "competitions",
 ]
 
 MIDDLEWARE = [
@@ -342,6 +343,13 @@ UNFOLD = {
                     {"title": "Region schedules", "icon": "event_upcoming", "link": _admin_link("core_regionschedule"), "permission": ORGANIZERS},
                     {"title": "Payment pages", "icon": "payments", "link": _admin_link("core_paymentpage"), "permission": ORGANIZERS},
                     {"title": "Audit log", "icon": "history", "link": _admin_link("core_auditevent"), "permission": ADMIN_ONLY},
+                ],
+            },
+            {
+                "title": "Competitions",
+                "items": [
+                    {"title": "Competitions", "icon": "emoji_events", "link": _admin_link("competitions_competition"), "permission": ORGANIZERS},
+                    {"title": "Submissions", "icon": "upload", "link": _admin_link("competitions_submission"), "permission": ORGANIZERS},
                 ],
             },
             {
