@@ -264,10 +264,62 @@ class RegionScheduleAdmin(CsvAdminMixin, ModelAdmin):
         return super().has_delete_permission(request, obj) and self._allowed(request, obj)
 
 
+class PaymentPageForm(forms.ModelForm):
+    def clean_region(self):
+        region = self.cleaned_data.get("region")
+        if region is None and not self.all_regions:
+            raise ValidationError("Choose your region. The season's default page is set by administrators.")
+        return region
+
+
 @admin.register(PaymentPage)
 class PaymentPageAdmin(ModelAdmin):
-    list_display = ["season", "region", "amount"]
-    list_filter = ["season"]
+    """Each region writes its own payment instructions; teams see their region's page,
+    or the season's default page if their region has none."""
+
+    form = PaymentPageForm
+    list_display = ["season", "page_for", "amount"]
+    list_filter = ["season", "region"]
+    fields = ["season", "region", "amount", "body"]
+
+    @admin.display(description="Region", ordering="region__name")
+    def page_for(self, obj):
+        return obj.region or "Default (regions without their own page)"
+
+    def _scope(self, request):
+        return region_scope(request.user, Role.ORGANIZER)
+
+    def get_queryset(self, request):
+        qs = super().get_queryset(request).select_related("season", "region")
+        scope = self._scope(request)
+        return qs if scope is ALL_REGIONS else qs.filter(region_id__in=scope)
+
+    def get_form(self, request, obj=None, **kwargs):
+        form = super().get_form(request, obj, **kwargs)
+        form.all_regions = self._scope(request) is ALL_REGIONS
+        return form
+
+    def formfield_for_foreignkey(self, db_field, request, **kwargs):
+        if db_field.name == "region":
+            scope = self._scope(request)
+            regions = Region.objects.filter(active=True)
+            kwargs["queryset"] = regions if scope is ALL_REGIONS else regions.filter(id__in=scope)
+        if db_field.name == "season" and "initial" not in kwargs:
+            kwargs["initial"] = Season.current()
+        return super().formfield_for_foreignkey(db_field, request, **kwargs)
+
+    def _allowed(self, request, obj):
+        if obj is None:
+            return True
+        if obj.region_id is None:
+            return self._scope(request) is ALL_REGIONS
+        return has_role(request.user, Role.ORGANIZER, obj.region)
+
+    def has_change_permission(self, request, obj=None):
+        return super().has_change_permission(request, obj) and self._allowed(request, obj)
+
+    def has_delete_permission(self, request, obj=None):
+        return super().has_delete_permission(request, obj) and self._allowed(request, obj)
 
 
 @admin.register(PortalSettings)

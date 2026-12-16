@@ -1310,3 +1310,59 @@ class DoubleSubmitTests(TestCase):
     def test_pages_block_a_second_submit(self):
         response = self.client.get(reverse("teams:register"))
         self.assertContains(response, "js/forms.js")
+
+
+class RegionPaymentPageTests(TestCase):
+    """Region organizers write their own region's payment instructions."""
+
+    def setUp(self):
+        from core.models import PaymentPage
+
+        self.season = Season.current()
+        self.west = Region.objects.get(code="western")
+        self.east = Region.objects.get(code="eastern")
+        PaymentPage.objects.filter(season=self.season).delete()
+        self.default = PaymentPage.objects.create(season=self.season, body="Default instructions")
+        self.east_page = PaymentPage.objects.create(season=self.season, region=self.east, body="Pay Eastern")
+        self.client.force_login(west_organizer())
+
+    def post_page(self, region, body="Pay Western by check to WRCCDC, {{amount}}."):
+        return self.client.post(reverse("admin:core_paymentpage_add"), {
+            "season": self.season.pk, "region": region.pk if region else "", "amount": "$150", "body": body,
+        })
+
+    def test_organizer_adds_their_region_page_and_teams_see_it(self):
+        from core.models import PaymentPage
+
+        self.assertEqual(self.post_page(self.west).status_code, 302)
+        page = PaymentPage.objects.get(season=self.season, region=self.west)
+        team = services.register_team(self.season, registration())
+        self.assertEqual(team.region, self.west)
+        self.assertEqual(PaymentPage.for_team(team), page)
+        self.client.force_login(team.captain.user)
+        self.assertContains(self.client.get(reverse("teams:payment", args=[team.team_id])), "by check to WRCCDC, $150")
+
+    def test_organizer_cannot_touch_other_regions_or_the_default(self):
+        from core.models import PaymentPage
+
+        listing = self.client.get(reverse("admin:core_paymentpage_changelist"))
+        self.assertEqual(listing.status_code, 200)
+        self.assertNotContains(listing, "Pay Eastern")
+        self.assertNotContains(listing, "Default (regions")
+        for page in (self.east_page, self.default):
+            url = reverse("admin:core_paymentpage_change", args=[page.pk])
+            response = self.client.post(url, {"season": self.season.pk, "body": "hijacked"})
+            self.assertNotEqual(response.get("Location"), reverse("admin:core_paymentpage_changelist"))
+            page.refresh_from_db()
+            self.assertNotEqual(page.body, "hijacked")
+        self.assertEqual(self.post_page(self.east).status_code, 200)  # not a choice for them
+        self.assertContains(self.post_page(None), "set by administrators")
+        self.assertFalse(PaymentPage.objects.filter(body__startswith="Pay Western").exists())
+
+    def test_admin_still_edits_the_default(self):
+        self.client.force_login(staff_user("admin@wccomps.org", "circus-admins"))
+        url = reverse("admin:core_paymentpage_change", args=[self.default.pk])
+        response = self.client.post(url, {"season": self.season.pk, "region": "", "amount": "", "body": "New default"})
+        self.assertEqual(response.status_code, 302)
+        self.default.refresh_from_db()
+        self.assertEqual(self.default.body, "New default")
