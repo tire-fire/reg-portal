@@ -13,6 +13,7 @@ staticfiles
 media
 private_media
 charts
+deploy
 docs
 .DS_Store
 Dockerfile
