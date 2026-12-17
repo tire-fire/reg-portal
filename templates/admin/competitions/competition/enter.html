@@ -1,0 +1,9 @@
+{% extends "admin/teams/team/_action_page.html" %}
+{% load unfold %}
+{% block intro %}
+    <div class="mb-6 flex flex-col gap-2">
+        {% component "unfold/components/text.html" %}Teams from {% for r in competition.regions.all %}<strong>{{ r }}</strong>{% if not forloop.last %}, {% endif %}{% endfor %} in a state that takes part, and not entered yet. Untick any that aren't playing this one.{% endcomponent %}
+        {% component "unfold/components/text.html" %}Entered teams see the competition on their dashboard once it's published.{% endcomponent %}
+    </div>
+{% endblock %}
+{% block submit_label %}Enter teams{% endblock %}

@@ -13,12 +13,12 @@ from django.urls import reverse
 from django.utils import timezone
 
 from accounts.models import RoleMapping
-from core.models import AuditEvent, Region, Season, TeamState
+from core.models import AuditEvent, EventCategory, Region, Season, TeamState
 from teams import services as team_services
 from teams.tests import registration, staff_user, west_organizer
 
 from . import services
-from .models import Competition, Submission
+from .models import Competition, CompetitionEntry, Submission, SubmissionSlot
 
 PDF = b"%PDF-1.7\n%test\n"
 
@@ -61,6 +61,7 @@ class CompetitionTestCase(TestCase):
             deadline=timezone.now() + timedelta(days=1),
         )
         self.competition.regions.add(self.west)
+        CompetitionEntry.objects.create(competition=self.competition, team=self.team)
         services.add_default_slots(self.competition)
         self.report = self.competition.slots.get(name="Report")
         self.slides = self.competition.slots.get(name="Presentation")
@@ -73,17 +74,19 @@ class CompetitionTestCase(TestCase):
 
 
 class EligibilityTests(CompetitionTestCase):
-    def test_region_state_and_extra_teams(self):
+    def test_entered_teams_in_a_state_that_takes_part(self):
         self.assertEqual(services.competitions_for_team(self.team), [self.competition])
         self.team.state = TeamState.objects.get(slug="pending")
         self.team.save()
         self.assertEqual(services.competitions_for_team(self.team), [])
         self.team.state = TeamState.objects.get(slug="playing")
-        self.team.region = self.east
         self.team.save()
-        self.assertEqual(services.competitions_for_team(self.team), [])
-        self.competition.extra_teams.add(self.team)
-        self.assertEqual(services.competitions_for_team(self.team), [self.competition])
+        other = team_services.register_team(self.season, registration(
+            school_name="Second College", captain_email="cap2@example.edu", coach_email="coach2@example.edu"))
+        other.state = TeamState.objects.get(slug="registered")
+        other.save()
+        self.assertEqual(services.competitions_for_team(other), [])  # same region, not entered
+        self.assertEqual(list(services.teams_to_enter(self.competition)), [other])
 
     def test_drafts_are_hidden_from_teams(self):
         self.competition.status = Competition.Status.DRAFT
@@ -163,6 +166,28 @@ class SubmitTests(CompetitionTestCase):
 
 
 class PageTests(CompetitionTestCase):
+    def test_no_upload_wording_once_every_slot_is_gone(self):
+        self.competition.instructions = "Submit your report as one PDF."
+        self.competition.save()
+        self.competition.slots.update(retired=True)
+        self.client.force_login(self.captain)
+        page = self.client.get(reverse("competitions:team_detail", args=[self.team.team_id, self.competition.pk]))
+        self.assertContains(page, "nothing to upload for this competition")
+        self.assertNotContains(page, "Submit your report")
+        self.assertNotContains(page, "Every upload is kept")
+        listing = self.client.get(reverse("competitions:team_list", args=[self.team.team_id]))
+        self.assertContains(listing, "nothing to upload for this competition")
+        # It says what the team still owes, or that it's all set.
+        from teams import services as team_services
+
+        outstanding = [label for label, done in team_services.checklist(self.team) if not done]
+        if outstanding:
+            self.assertContains(listing, "your team isn")
+            self.assertContains(listing, outstanding[0])
+        else:
+            self.assertContains(listing, "Your team is all set.")
+        self.assertContains(self.client.get(reverse("teams:dashboard")), "nothing to upload")
+
     def test_team_uploads_through_the_page(self):
         self.client.force_login(self.captain)
         self.assertContains(self.client.get(reverse("teams:dashboard")), "Western Regional")
@@ -201,9 +226,11 @@ class AdminTests(CompetitionTestCase):
     def test_new_competition_gets_default_slots_and_organizer_region(self):
         self.client.force_login(west_organizer())
         response = self.client.post(reverse("admin:competitions_competition_add"), {
-            "name": "West practice", "season": self.season.pk, "kind": "practice", "status": "draft",
+            "name": "West practice", "season": self.season.pk, "status": "draft",
+            "category": EventCategory.objects.get(name="Practice").pk,
             "late_policy": "block", "require_ai_disclosure": "on",
             "slots-TOTAL_FORMS": 0, "slots-INITIAL_FORMS": 0,
+            "entries-TOTAL_FORMS": 0, "entries-INITIAL_FORMS": 0,
         })
         self.assertEqual(response.status_code, 302, response.content[:2000])
         created = Competition.objects.get(name="West practice")
@@ -233,9 +260,17 @@ class AdminTests(CompetitionTestCase):
         form = SlotFormSetHelper(self.competition)
         form.mark_deleted(self.report)
         response = self.client.post(reverse("admin:competitions_competition_change", args=[self.competition.pk]),
-                                    form.data)
-        self.assertContains(response, "protected related objects")
-        self.assertTrue(self.competition.slots.filter(pk=self.report.pk).exists())
+                                    form.data, follow=True)
+        self.assertContains(response, "already has uploads, so it")
+        self.report.refresh_from_db()
+        self.assertTrue(self.report.retired)  # kept, with its upload, but gone from the competition
+        self.assertTrue(Submission.objects.filter(slot=self.report).exists())
+        self.assertNotIn(self.report, [s.slot for s in services.slot_status(self.competition, self.team)])
+        empty = SubmissionSlot.objects.create(competition=self.competition, name="Spare")
+        form = SlotFormSetHelper(self.competition)
+        form.mark_deleted(empty)
+        self.client.post(reverse("admin:competitions_competition_change", args=[self.competition.pk]), form.data)
+        self.assertFalse(SubmissionSlot.objects.filter(pk=empty.pk).exists())  # no uploads: really deleted
 
     def test_retention_purge_deletes_submissions(self):
         from core.privacy import purge_season
@@ -255,11 +290,15 @@ class SlotFormSetHelper:
     def __init__(self, competition):
         c = competition
         self.data = {
-            "name": c.name, "season": c.season_id, "kind": c.kind, "status": c.status,
+            "name": c.name, "season": c.season_id, "category": c.category_id or "", "status": c.status,
             "regions": [r.pk for r in c.regions.all()], "late_policy": c.late_policy,
             "deadline_0": "", "deadline_1": "", "require_ai_disclosure": "on",
         }
-        slots = list(c.slots.all())
+        entries = list(c.entries.all())
+        self.data.update({"entries-TOTAL_FORMS": len(entries), "entries-INITIAL_FORMS": len(entries)})
+        for i, e in enumerate(entries):
+            self.data.update({f"entries-{i}-id": e.pk, f"entries-{i}-competition": c.pk, f"entries-{i}-team": e.team_id})
+        slots = list(c.slots.filter(retired=False))
         self.slots = slots
         self.data.update({"slots-TOTAL_FORMS": len(slots), "slots-INITIAL_FORMS": len(slots)})
         for i, s in enumerate(slots):
@@ -289,3 +328,262 @@ class DeleteTeamTests(CompetitionTestCase):
         kept = AuditEvent.objects.filter(team_label=label)
         self.assertTrue(kept.filter(kind="submission.uploaded").exists())
         self.assertTrue(kept.filter(kind="team.deleted").exists())
+
+
+class TreeCase(CompetitionTestCase):
+    """National CCDC > Western Regional (the fixture) > a Western invitational."""
+
+    def setUp(self):
+        super().setUp()
+        self.nationals_region = Region.objects.get(code="nationals")
+        self.national = Competition.objects.create(name="National Test", season=self.season)
+        self.national.regions.add(self.nationals_region)
+        self.competition.parent = self.national
+        self.competition.save()
+        self.invitational = Competition.objects.create(name="West Invitational", season=self.season,
+                                                       parent=self.competition)
+        self.invitational.regions.add(self.west)
+
+
+class TreeTests(TreeCase):
+    def test_paths_follow_the_tree(self):
+        self.invitational.refresh_from_db()
+        self.assertEqual(self.invitational.depth, 2)
+        self.assertEqual(list(self.national.descendants()), [self.competition, self.invitational])
+        # Re-parenting moves everything under it.
+        self.competition.parent = None
+        self.competition.save()
+        self.invitational.refresh_from_db()
+        self.assertEqual(self.invitational.depth, 1)
+        self.assertEqual(list(self.national.descendants()), [])
+
+    def test_no_loops_and_same_season(self):
+        from django.core.exceptions import ValidationError as DjangoValidationError
+
+        self.national.parent = self.invitational
+        with self.assertRaises(DjangoValidationError):
+            self.national.full_clean()
+
+    def test_managing_a_competition_means_managing_everything_under_it(self):
+        west = west_organizer()
+        self.assertTrue(services.can_manage(west, self.competition))
+        self.assertTrue(services.can_manage(west, self.invitational))
+        self.assertFalse(services.can_manage(west, self.national))
+        mapping = RoleMapping.objects.create(group_name="nationals-org", role="organizer")
+        mapping.regions.add(self.nationals_region)
+        national_org = staff_user("nat@wccomps.org", "nationals-org")
+        self.assertTrue(all(services.can_manage(national_org, c)
+                            for c in (self.national, self.competition, self.invitational)))
+        self.assertLessEqual({self.national.pk, self.competition.pk, self.invitational.pk},
+                             services.manageable_ids(national_org))
+        self.assertNotIn(self.national.pk, services.manageable_ids(west))
+        self.client.force_login(national_org)
+        listing = self.client.get(reverse("admin:competitions_competition_changelist"))
+        self.assertContains(listing, "West Invitational")
+        # A Western organizer edits Western Regional but can't change what it's part of.
+        self.client.force_login(west)
+        change = self.client.get(reverse("admin:competitions_competition_change", args=[self.competition.pk]))
+        self.assertEqual(change.status_code, 200)
+        self.assertNotContains(change, 'name="parent"')
+        listed = self.client.get(reverse("admin:competitions_competition_changelist")).context["cl"].result_list
+        self.assertNotIn(self.national, list(listed))  # named as Part of, but not listed itself
+
+    def test_entries_only_from_its_regions(self):
+        from django.core.exceptions import ValidationError as DjangoValidationError
+
+        entry = CompetitionEntry(competition=self.national, team=self.team)
+        with self.assertRaises(DjangoValidationError):
+            entry.full_clean()
+
+    def test_enter_teams_from_its_regions(self):
+        self.client.force_login(west_organizer())
+        url = reverse("admin:competitions_competition_enter", args=[self.invitational.pk])
+        page = self.client.get(url)
+        self.assertContains(page, self.team.team_id)
+        self.client.post(url, {"teams": [self.team.pk]})
+        self.assertTrue(CompetitionEntry.objects.filter(competition=self.invitational, team=self.team).exists())
+        self.assertTrue(AuditEvent.objects.filter(team=self.team, kind="competition.entered").exists())
+
+    def test_advance_within_the_region(self):
+        services.enter_teams(self.invitational, [self.team], actor=None)
+        CompetitionEntry.objects.filter(competition=self.competition).delete()
+        self.client.force_login(west_organizer())
+        url = reverse("admin:competitions_competition_advance", args=[self.invitational.pk])
+        self.client.post(url, {"teams": [self.team.pk]})
+        entry = CompetitionEntry.objects.get(competition=self.competition, team=self.team)
+        self.assertEqual(entry.advanced_from, self.invitational)
+        self.team.refresh_from_db()
+        self.assertEqual(self.team.region, self.west)
+
+    def test_advancing_to_nationals_moves_the_team(self):
+        admin_user = staff_user("admin@wccomps.org", "circus-admins")
+        self.client.force_login(admin_user)
+        url = reverse("admin:competitions_competition_advance", args=[self.competition.pk])
+        self.assertContains(self.client.get(url), "moves from Western to")
+        with self.captureOnCommitCallbacks(execute=True):
+            self.client.post(url, {"teams": [self.team.pk]})
+        self.team.refresh_from_db()
+        self.assertEqual(self.team.region, self.nationals_region)
+        self.assertTrue(CompetitionEntry.objects.filter(competition=self.national, team=self.team).exists())
+        self.assertTrue(self.team.events.filter(kind="team.moved").exists())
+        self.assertTrue(CompetitionEntry.objects.filter(competition=self.competition, team=self.team).exists())
+
+    def test_organizers_cant_move_teams_to_nationals(self):
+        mapping = RoleMapping.objects.create(group_name="west-and-nat", role="organizer")
+        mapping.regions.add(self.west, self.nationals_region)
+        self.client.force_login(staff_user("both@wccomps.org", "west-and-nat"))
+        url = reverse("admin:competitions_competition_advance", args=[self.competition.pk])
+        response = self.client.post(url, {"teams": [self.team.pk]})
+        self.assertEqual(response.status_code, 200)  # the form again, with the error
+        self.team.refresh_from_db()
+        self.assertEqual(self.team.region, self.west)
+        self.assertFalse(CompetitionEntry.objects.filter(competition=self.national).exists())
+
+
+class CalendarTests(CompetitionTestCase):
+    def test_competition_keeps_its_calendar_entry_in_step(self):
+        regional = EventCategory.objects.get(name="Regional")
+        self.competition.category = regional
+        self.competition.starts_at = timezone.now() + timedelta(days=30)
+        self.competition.save()
+        event = services.sync_calendar(self.competition, create=True)
+        self.assertFalse(event.is_published)
+        self.assertEqual((event.title, event.category, list(event.regions.all())),
+                         ("Western Regional", regional, [self.west]))
+        self.competition.name = "WRCCDC Regionals"
+        self.competition.regions.add(self.east)
+        self.competition.save()
+        services.sync_calendar(self.competition)
+        event.refresh_from_db()
+        self.assertEqual(event.title, "WRCCDC Regionals")
+        self.assertEqual({r.code for r in event.regions.all()}, {"western", "eastern"})
+
+    def test_event_admin_leaves_competition_fields_to_the_competition(self):
+        self.competition.starts_at = timezone.now() + timedelta(days=30)
+        self.competition.save()
+        event = services.sync_calendar(self.competition, create=True)
+        self.client.force_login(staff_user("admin@wccomps.org", "circus-admins"))
+        page = self.client.get(reverse("admin:core_event_change", args=[event.pk]))
+        self.assertContains(page, "calendar entry")
+        self.assertNotContains(page, 'name="title"')
+        self.assertContains(page, 'name="summary"')
+
+    def test_new_competition_in_admin_gets_an_unpublished_calendar_entry(self):
+        self.client.force_login(west_organizer())
+        self.client.post(reverse("admin:competitions_competition_add"), {
+            "name": "West Invitational 9", "season": self.season.pk, "status": "draft",
+            "category": EventCategory.objects.get(name="Invitational").pk,
+            "starts_at_0": "2027-02-20", "starts_at_1": "09:00",
+            "late_policy": "block", "require_ai_disclosure": "on",
+            "slots-TOTAL_FORMS": 0, "slots-INITIAL_FORMS": 0,
+            "entries-TOTAL_FORMS": 0, "entries-INITIAL_FORMS": 0,
+        })
+        created = Competition.objects.get(name="West Invitational 9")
+        self.assertIsNotNone(created.calendar_event)
+        self.assertFalse(created.calendar_event.is_published)
+        self.assertEqual(created.calendar_event.category.name, "Invitational")
+
+
+class ReviewFixTests(TreeCase):
+    """Regression tests for the competition-tree review."""
+
+    def test_inherited_manager_can_save_a_competition_in_another_region(self):
+        mapping = RoleMapping.objects.create(group_name="nationals-only", role="organizer")
+        mapping.regions.add(self.nationals_region)
+        self.client.force_login(staff_user("nat-only@wccomps.org", "nationals-only"))
+        data = SlotFormSetHelper(self.competition).data
+        data["parent"] = self.national.pk
+        response = self.client.post(reverse("admin:competitions_competition_change", args=[self.competition.pk]), data)
+        self.assertEqual(response.status_code, 302, getattr(response, "context", None) and
+                         response.context["adminform"].form.errors)
+        self.assertEqual(list(self.competition.regions.all()), [self.west])
+
+    def test_organizers_keep_uploads_of_teams_that_advanced(self):
+        upload = self.submit()
+        services.advance(self.competition, [self.team], actor=staff_user("admin@wccomps.org", "circus-admins"))
+        self.team.refresh_from_db()
+        self.assertEqual(self.team.region, self.nationals_region)
+        west = west_organizer()
+        self.client.force_login(west)
+        self.assertEqual(self.client.get(reverse("competitions:download", args=[upload.pk])).status_code, 200)
+        listing = self.client.get(reverse("admin:competitions_submission_changelist"))
+        self.assertContains(listing, self.team.team_id)
+
+    def test_entries_are_checked_against_the_regions_being_saved(self):
+        east_team = team_services.register_team(self.season, registration(
+            school_name="East College", captain_email="cap-e@example.edu", coach_email="coach-e@example.edu",
+            region=self.east))
+        self.client.force_login(staff_user("admin@wccomps.org", "circus-admins"))
+        response = self.client.post(reverse("admin:competitions_competition_add"), {
+            "name": "West only", "season": self.season.pk, "status": "draft", "regions": [self.west.pk],
+            "late_policy": "block", "require_ai_disclosure": "on",
+            "slots-TOTAL_FORMS": 0, "slots-INITIAL_FORMS": 0,
+            "entries-TOTAL_FORMS": 1, "entries-INITIAL_FORMS": 0, "entries-0-team": east_team.pk,
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "this competition is for Western")
+        self.assertFalse(Competition.objects.filter(name="West only").exists())
+
+    def test_entering_twice_skips_teams_already_entered(self):
+        services.enter_teams(self.invitational, [self.team], actor=None)
+        self.assertEqual(services.enter_teams(self.invitational, [self.team], actor=None), [])
+
+    def test_advance_link_only_for_those_who_can_advance(self):
+        url = reverse("admin:competitions_competition_change", args=[self.competition.pk])
+        self.client.force_login(west_organizer())
+        self.assertNotContains(self.client.get(url), "Advance teams to")
+        self.client.force_login(staff_user("admin@wccomps.org", "circus-admins"))
+        self.assertContains(self.client.get(url), "Advance teams to")
+
+    def test_deleting_a_competition_unpublishes_its_calendar_entry(self):
+        self.invitational.starts_at = timezone.now() + timedelta(days=10)
+        self.invitational.save()
+        event = services.sync_calendar(self.invitational, create=True)
+        event.is_published = True
+        event.save()
+        self.invitational.delete()
+        event.refresh_from_db()
+        self.assertFalse(event.is_published)
+
+    def test_a_type_no_longer_offered_stays_valid_on_its_competitions(self):
+        qualifier = EventCategory.objects.get(name="Qualifier")
+        self.competition.category = qualifier
+        self.competition.save()
+        EventCategory.objects.filter(pk=qualifier.pk).update(is_competition_type=False)
+        self.client.force_login(staff_user("admin@wccomps.org", "circus-admins"))
+        data = SlotFormSetHelper(self.competition).data
+        data["parent"] = self.national.pk
+        response = self.client.post(reverse("admin:competitions_competition_change", args=[self.competition.pk]), data)
+        self.assertEqual(response.status_code, 302)
+
+    def test_calendar_entry_follows_renames_without_a_start_date(self):
+        self.competition.starts_at = timezone.now() + timedelta(days=10)
+        self.competition.save()
+        event = services.sync_calendar(self.competition, create=True)
+        self.competition.starts_at = None
+        self.competition.name = "Western Regional Round"
+        self.competition.save()
+        services.sync_calendar(self.competition)
+        event.refresh_from_db()
+        self.assertEqual(event.title, "Western Regional Round")
+
+
+class ConversionSeasonTests(TestCase):
+    def test_events_before_the_last_finished_nationals_are_left_alone(self):
+        import importlib
+
+        from django.apps import apps
+
+        from core.models import Event
+
+        convert = importlib.import_module("competitions.migrations.0003_events_to_competitions").forwards
+        nationals = EventCategory.objects.get(name="Nationals")
+        regional = EventCategory.objects.get(name="Regional")
+        now = timezone.now()
+        Event.objects.create(title="Old Nationals", category=nationals, starts_at=now - timedelta(days=200),
+                             ends_at=now - timedelta(days=199))
+        Event.objects.create(title="Old Regionals", category=regional, starts_at=now - timedelta(days=250))
+        Event.objects.create(title="New Regionals", category=regional, starts_at=now + timedelta(days=90))
+        convert(apps, None)
+        self.assertFalse(Competition.objects.filter(name__in=["Old Nationals", "Old Regionals"]).exists())
+        self.assertTrue(Competition.objects.filter(name="New Regionals").exists())

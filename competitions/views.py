@@ -5,6 +5,7 @@ from django.core.exceptions import PermissionDenied, ValidationError
 from django.http import FileResponse
 from django.shortcuts import get_object_or_404, redirect, render
 
+from accounts.roles import Role, has_role
 from core.markdown import render_markdown
 from teams import services as team_services
 from teams.views import load_team
@@ -16,7 +17,7 @@ AI_CHOICES = [("no", "No, we didn't use AI tools"), ("yes", "Yes, we used AI too
 
 
 class SubmissionForm(forms.Form):
-    slot = forms.ModelChoiceField(queryset=SubmissionSlot.objects.all(), widget=forms.HiddenInput)
+    slot = forms.ModelChoiceField(queryset=SubmissionSlot.objects.filter(retired=False), widget=forms.HiddenInput)
     file = forms.FileField()
     ai_used = forms.ChoiceField(label="Did you use AI tools for this?", choices=AI_CHOICES,
                                 widget=forms.RadioSelect, required=False)
@@ -35,6 +36,11 @@ def _competition_for(team, pk):
     return competition
 
 
+def still_to_do(team):
+    """What the team still owes before it's ready: the Team Info checklist items not done yet."""
+    return [label for label, done in team_services.checklist(team) if not done]
+
+
 @login_required
 def team_list(request, team_id):
     team = load_team(team_id)
@@ -44,7 +50,8 @@ def team_list(request, team_id):
     for competition in services.competitions_for_team(team):
         statuses = services.slot_status(competition, team)
         rows.append((competition, competition.window(), sum(s.done for s in statuses), len(statuses)))
-    return render(request, "competitions/team_list.html", {"team": team, "rows": rows})
+    return render(request, "competitions/team_list.html", {"team": team, "rows": rows,
+                                                           "still_to_do": still_to_do(team)})
 
 
 @login_required
@@ -85,7 +92,29 @@ def team_detail(request, team_id, pk):
         "can_submit": can_submit,
         "window_message": window_message,
         "is_team": is_team,
+        "still_to_do": still_to_do(team),
         "form": SubmissionForm(),
+    })
+
+
+@login_required
+def grading(request):
+    """Graders: the competitions they grade."""
+    competitions = services.grading_competitions(request.user)
+    if not competitions and not has_role(request.user, Role.GRADER):
+        raise PermissionDenied
+    return render(request, "competitions/grading.html", {"competitions": competitions})
+
+
+@login_required
+def grading_detail(request, pk):
+    """One competition's current submissions by team ID: no schools, people or team documents."""
+    competition = get_object_or_404(Competition, pk=pk)
+    if not services.can_grade(request.user, competition):
+        raise PermissionDenied
+    slots, rows = services.grading_overview(competition)
+    return render(request, "competitions/grading_detail.html", {
+        "competition": competition, "slots": slots, "rows": rows,
     })
 
 
@@ -94,9 +123,14 @@ def download(request, pk):
     submission = get_object_or_404(
         Submission.objects.select_related("team__region", "team__season", "competition", "slot"), pk=pk
     )
+    grader_only = False
     if not services.can_view_submissions(request.user, submission.competition, submission.team):
-        raise PermissionDenied
-    response = FileResponse(submission.file.open("rb"), as_attachment=True, filename=submission.download_name,
+        if not (submission.is_current and services.can_grade(request.user, submission.competition)
+                and services.is_eligible(submission.competition, submission.team)):
+            raise PermissionDenied
+        grader_only = True
+    name = submission.grading_name if grader_only else submission.download_name
+    response = FileResponse(submission.file.open("rb"), as_attachment=True, filename=name,
                             content_type=submission.content_type)
     response["X-Content-Type-Options"] = "nosniff"
     return response

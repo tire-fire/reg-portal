@@ -1,8 +1,16 @@
-"""Competitions (regionals, nationals, practice rounds) and what teams submit for them.
+"""Competitions (invitationals, qualifiers, regionals, Nationals) and what teams submit for them.
 
-A competition lists submission slots (Report, Presentation, MSA, ...). Teams
-upload into a slot as often as they like until the deadline; every upload is
-kept and the newest is the one that counts.
+Competitions form a tree: National CCDC, a Regionals under it for each region, and that
+region's invitationals and qualifiers under its Regionals. Whoever manages a competition
+manages everything under it.
+
+Teams take part by being entered (CompetitionEntry), by hand or by advancing from a
+competition under it. A competition lists submission slots (Report, Presentation, MSA, ...).
+Teams upload into a slot as often as they like until the deadline; every upload is kept and
+the newest is the one that counts.
+
+Each competition can have a calendar entry (calendar_event): the public events page shows it
+with the competition's name, dates, type and regions.
 """
 
 import uuid
@@ -30,11 +38,6 @@ def submission_path(instance, filename):
 
 
 class Competition(models.Model):
-    class Kind(models.TextChoices):
-        REGIONAL = "regional", "Regional"
-        NATIONAL = "national", "National"
-        PRACTICE = "practice", "Practice"
-
     class Status(models.TextChoices):
         DRAFT = "draft", "Draft (staff only)"
         PUBLISHED = "published", "Published"
@@ -47,22 +50,42 @@ class Competition(models.Model):
 
     name = models.CharField(max_length=200)
     season = models.ForeignKey("core.Season", on_delete=models.PROTECT, related_name="competitions")
-    kind = models.CharField(max_length=10, choices=Kind.choices, default=Kind.REGIONAL)
+    category = models.ForeignKey(
+        "core.EventCategory", on_delete=models.PROTECT, null=True, blank=True, related_name="competitions",
+        verbose_name="type",
+        help_text="e.g. Invitational, Qualifier, Regional, Nationals. Add types under Event categories.",
+    )
+    parent = models.ForeignKey(
+        "self", on_delete=models.PROTECT, null=True, blank=True, related_name="children",
+        verbose_name="part of",
+        help_text="The competition this leads to, e.g. a qualifier is part of its Regionals, and "
+        "Regionals are part of National CCDC. Its organizers manage this one too.",
+    )
+    # Ancestors' ids then this one's, e.g. "0003/0007/0012": orders the list as a tree.
+    tree_path = models.CharField(max_length=255, editable=False, default="", db_index=True)
     status = models.CharField(
         max_length=10, choices=Status.choices, default=Status.DRAFT,
-        help_text="Teams see Published and Archived competitions. Only drafts can be deleted.",
+        help_text="Entered teams see Published and Archived competitions. Only drafts can be deleted.",
     )
     regions = models.ManyToManyField(
         "core.Region", blank=True, related_name="competitions",
-        help_text="Teams from these regions take part.",
+        help_text="Where it's held: these regions' organizers manage it, the calendar lists it under "
+        "them, and their teams can be entered.",
     )
-    extra_teams = models.ManyToManyField(
-        "teams.Team", blank=True, related_name="extra_competitions", verbose_name="also these teams",
-        help_text="Teams from other regions, e.g. those that advanced to Nationals.",
+    graders = models.ManyToManyField(
+        settings.AUTH_USER_MODEL, blank=True, related_name="graded_competitions",
+        help_text="Who grades its submissions. Leave empty for everyone with the Grader role for one of "
+        "its regions. Graders see team IDs and submissions only.",
     )
+    reminded_at = models.DateTimeField("Last reminder", null=True, blank=True, editable=False)
     eligible_states = models.ManyToManyField(
         "core.TeamState", blank=True, related_name="+",
-        help_text="Team states that take part. Leave empty for Registered and Playing.",
+        help_text="Entered teams in these states take part. Leave empty for Registered and Playing.",
+    )
+    calendar_event = models.OneToOneField(
+        "core.Event", on_delete=models.SET_NULL, null=True, blank=True, related_name="competition",
+        editable=False,
+        help_text="Its entry on the public calendar, kept in step with the competition.",
     )
     starts_at = models.DateTimeField("Competition starts", null=True, blank=True)
     ends_at = models.DateTimeField("Competition ends", null=True, blank=True)
@@ -82,12 +105,52 @@ class Competition(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
-        ordering = ["-season__name", "deadline", "name"]
+        ordering = ["-season__name", "tree_path"]
 
     def __str__(self):
         return self.name
 
+    @property
+    def depth(self):
+        return self.tree_path.count("/")
+
+    def ancestors(self):
+        """Parent, grandparent, ... (nearest first)."""
+        result, node, seen = [], self.parent, set()
+        while node is not None and node.pk not in seen:
+            seen.add(node.pk)
+            result.append(node)
+            node = node.parent
+        return result
+
+    def descendants(self):
+        """Every competition under this one, in tree order."""
+        if not self.pk:
+            return Competition.objects.none()
+        return Competition.objects.filter(tree_path__startswith=self.tree_path + "/").order_by("tree_path")
+
+    def _compute_path(self):
+        own = f"{self.pk:06d}"
+        return f"{self.parent.tree_path}/{own}" if self.parent_id else own
+
+    def save(self, *args, **kwargs):
+        super().save(*args, **kwargs)
+        path = self._compute_path()
+        if path != self.tree_path:
+            old = self.tree_path
+            Competition.objects.filter(pk=self.pk).update(tree_path=path)
+            self.tree_path = path
+            if old:  # moved: re-root everything under it
+                for child in Competition.objects.filter(tree_path__startswith=old + "/"):
+                    child.tree_path = path + child.tree_path[len(old):]
+                    Competition.objects.filter(pk=child.pk).update(tree_path=child.tree_path)
+
     def clean(self):
+        if self.parent_id:
+            if self.pk and (self.parent_id == self.pk or self.pk in {a.pk for a in self.parent.ancestors()}):
+                raise ValidationError({"parent": "A competition can't be part of itself or of one under it."})
+            if self.season_id and self.parent.season_id != self.season_id:
+                raise ValidationError({"parent": "Pick a competition in the same season."})
         if self.starts_at and self.ends_at and self.ends_at < self.starts_at:
             raise ValidationError({"ends_at": "The competition can't end before it starts."})
         if self.submissions_open_at and self.deadline and self.deadline <= self.submissions_open_at:
@@ -117,6 +180,44 @@ class Competition(models.Model):
         return True, ""
 
 
+class CompetitionEntry(models.Model):
+    """A team taking part in a competition."""
+
+    competition = models.ForeignKey(Competition, on_delete=models.CASCADE, related_name="entries")
+    team = models.ForeignKey("teams.Team", on_delete=models.CASCADE, related_name="competition_entries")
+    advanced_from = models.ForeignKey(
+        Competition, on_delete=models.SET_NULL, null=True, blank=True, related_name="+",
+        help_text="The competition under this one the team advanced from, if it did.",
+    )
+    added_at = models.DateTimeField(default=timezone.now)
+    added_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+
+    class Meta:
+        ordering = ["team__region__name", "team__school_name"]
+        constraints = [models.UniqueConstraint(fields=["competition", "team"], name="one_entry_per_team")]
+        verbose_name = "team entry"
+        verbose_name_plural = "teams entered"
+
+    def __str__(self):
+        return f"{self.team.team_id} in {self.competition}"
+
+    def clean(self):
+        team, competition = getattr(self, "team", None), getattr(self, "competition", None)
+        if team is None or competition is None:
+            return
+        if team.season_id != competition.season_id:
+            raise ValidationError({"team": f"{team.team_id} is in another season."})
+        # The admin sets _pending_regions: the regions being saved in the same form.
+        regions = getattr(competition, "_pending_regions", None)
+        if regions is None:
+            regions = list(competition.regions.all()) if competition.pk else []
+        if not any(r.pk == team.region_id for r in regions):
+            names = ", ".join(r.name for r in regions) or "no regions yet"
+            raise ValidationError({"team": f"{team.team_id} is in {team.region}; this competition is for {names}."})
+
+
 class SubmissionSlot(models.Model):
     competition = models.ForeignKey(Competition, on_delete=models.CASCADE, related_name="slots")
     name = models.CharField(max_length=100, help_text="e.g. Report, Presentation, MSA.")
@@ -128,6 +229,10 @@ class SubmissionSlot(models.Model):
     )
     max_size_mb = models.PositiveIntegerField("Max size (MB)", default=25)
     order = models.PositiveIntegerField(default=0)
+    retired = models.BooleanField(
+        default=False, editable=False,
+        help_text="Removed from the competition after teams had uploaded to it; the uploads are kept.",
+    )
 
     class Meta:
         ordering = ["order", "id"]
@@ -189,6 +294,12 @@ class Submission(models.Model):
     @property
     def content_type(self):
         return FILE_TYPES.get(self.extension, ("", "application/octet-stream"))[1]
+
+    @property
+    def grading_name(self):
+        """e.g. 'CCD27-ABCDE - Report.pdf': nothing but the team ID, for blind grading."""
+        return f"{self.team.team_id} - {self.slot.name}".translate({ord(c): None for c in '\\/:*?"<>|'}) + \
+            f".{self.extension}"
 
     @property
     def download_name(self):

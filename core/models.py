@@ -2,7 +2,7 @@ from datetime import date
 from pathlib import Path
 
 from django.conf import settings
-from django.core.exceptions import ValidationError
+from django.core.exceptions import ObjectDoesNotExist, ValidationError
 from django.core.validators import RegexValidator
 from django.db import models
 from django.db.models import Q
@@ -121,7 +121,7 @@ class Region(models.Model):
         from django.conf import settings
         from django.urls import reverse
 
-        return settings.SITE_URL + reverse("teams:register_region", args=[self.registration_code])
+        return site_url() + reverse("teams:register_region", args=[self.registration_code])
 
     @property
     def state_codes(self):
@@ -280,11 +280,19 @@ class PaymentPage(models.Model):
 
 
 class EventCategory(models.Model):
-    """Kinds of public event, e.g. Regional, Deadline, Info session."""
+    """Kinds of public event, e.g. Regional, Deadline, Info session.
+
+    Categories marked as a competition type are also the types competitions pick from
+    (Invitational, Qualifier, Wildcard, Regional, Nationals, Practice).
+    """
 
     name = models.CharField(max_length=50, unique=True)
     color = models.CharField(max_length=7, default="#6b7280", help_text="Hex color.")
     order = models.PositiveIntegerField(default=0)
+    is_competition_type = models.BooleanField(
+        "Competition type", default=False,
+        help_text="Offered as a type on competitions. Their calendar entries use this category.",
+    )
 
     class Meta:
         ordering = ["order", "name"]
@@ -313,7 +321,11 @@ class EventQuerySet(models.QuerySet):
 
 
 class Event(models.Model):
-    """A public calendar entry: competitions, deadlines, info sessions."""
+    """A public calendar entry: competitions, deadlines, info sessions.
+
+    A competition's own entry (event.competition) takes its title, dates, category and
+    regions from the competition; only the public text, link and visibility are set here.
+    """
 
     title = models.CharField(max_length=200)
     category = models.ForeignKey(
@@ -354,6 +366,14 @@ class Event(models.Model):
     def clean(self):
         if self.ends_at and self.starts_at and self.ends_at < self.starts_at:
             raise ValidationError({"ends_at": "The end must be after the start."})
+
+    @property
+    def linked_competition(self):
+        """The competition this is the calendar entry of, or None."""
+        try:
+            return self.competition
+        except ObjectDoesNotExist:
+            return None
 
     @property
     def is_multi_day(self):
@@ -580,6 +600,12 @@ class PortalSettings(models.Model):
         default=3,
         help_text="How many featured upcoming events the home page shows. 0 hides the section.",
     )
+    base_url = models.URLField(
+        "Base URL",
+        blank=True,
+        help_text="Where links in emails and on the site point, e.g. https://registration.ccdc.io. "
+        "Its hostname must be one the portal answers on. Blank uses the server's SITE_URL.",
+    )
 
     class Meta:
         verbose_name = "portal settings"
@@ -588,10 +614,48 @@ class PortalSettings(models.Model):
     def __str__(self):
         return "Portal settings"
 
+    def clean(self):
+        from urllib.parse import urlsplit
+
+        from django.http.request import validate_host
+
+        self.base_url = self.base_url.strip().rstrip("/")
+        if not self.base_url:
+            return
+        parts = urlsplit(self.base_url)
+        if parts.path or parts.query or parts.fragment:
+            raise ValidationError({"base_url": "Just the scheme and hostname, e.g. https://registration.ccdc.io."})
+        if not validate_host(parts.hostname or "", settings.ALLOWED_HOSTS):
+            raise ValidationError({"base_url": f"The portal doesn't answer on {parts.hostname}. Allowed hostnames: "
+                                               f"{', '.join(settings.ALLOWED_HOSTS)} (DJANGO_ALLOWED_HOSTS)."})
+
     @classmethod
     def load(cls):
         obj, _ = cls.objects.get_or_create(pk=1)
         return obj
+
+    def save(self, *args, **kwargs):
+        from django.core.cache import cache
+
+        super().save(*args, **kwargs)
+        cache.delete(BASE_URL_CACHE_KEY)
+
+
+BASE_URL_CACHE_KEY = "portal-base-url"
+
+
+def site_url():
+    """The base of every absolute link: Portal settings' Base URL, else SITE_URL. No trailing slash.
+
+    The setting is cached (PortalSettings.save clears it), so building many links doesn't query each time.
+    """
+    from django.core.cache import cache
+
+    base = cache.get(BASE_URL_CACHE_KEY)
+    if base is None:
+        base = PortalSettings.load().base_url
+        cache.set(BASE_URL_CACHE_KEY, base, 300)
+    return (base or settings.SITE_URL).rstrip("/")
 
 
 class AuditEvent(models.Model):

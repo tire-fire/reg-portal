@@ -13,11 +13,14 @@ from teams.models import TeamMember
 from teams.views import load_team
 
 from . import services
-from .models import Document, DocumentType
+from .models import Document, DocumentRequirement
 
 
 class UploadForm(forms.Form):
-    doc_type = forms.ModelChoiceField(queryset=DocumentType.objects.filter(active=True), widget=forms.HiddenInput)
+    requirement = forms.ModelChoiceField(
+        queryset=DocumentRequirement.objects.filter(doc_type__active=True).select_related("doc_type", "schedule__region"),
+        widget=forms.HiddenInput,
+    )
     member = forms.ModelChoiceField(queryset=TeamMember.objects.all(), required=False, widget=forms.HiddenInput)
     file = forms.FileField(widget=forms.ClearableFileInput(attrs={"accept": "application/pdf,.pdf"}))
 
@@ -30,15 +33,19 @@ def pdf_response(file_field, filename):
     return response
 
 
-def _upload(request, team, *, member=None, via):
+def _upload(request, team, *, member=None, via, staff=False):
     """Handle an UploadForm POST; returns an error message or None."""
     form = UploadForm(request.POST, request.FILES)
     if not form.is_valid():
         return "Choose a PDF file to upload."
+    requirement = form.cleaned_data["requirement"]
+    if not staff:
+        open_, message = services.upload_window(requirement, team)
+        if not open_:
+            return message
     target = member if member is not None else form.cleaned_data["member"]
     try:
-        services.store(team, form.cleaned_data["doc_type"], target, form.cleaned_data["file"],
-                       actor=request.user, via=via)
+        services.store(team, requirement, target, form.cleaned_data["file"], actor=request.user, via=via)
     except ValidationError as exc:
         return " ".join(exc.messages)
     return None
@@ -50,26 +57,27 @@ def _upload(request, team, *, member=None, via):
 @login_required
 def team_documents(request, team_id):
     team = load_team(team_id)
-    if not team_services.can_view_team(request.user, team):
+    staff = services.is_document_staff(request.user, team)
+    if not (staff or team_services.can_view_team(request.user, team)):
         raise PermissionDenied
     can_upload = services.can_upload(request.user, team)
     if request.method == "POST":
         if not can_upload:
             raise PermissionDenied
         via = Document.Via.TEAM if team_services.member_role_for(request.user, team) else Document.Via.STAFF
-        error = _upload(request, team, via=via)
+        error = _upload(request, team, via=via, staff=staff)
         if error:
             messages.error(request, error)
         else:
             messages.success(request, "Uploaded.")
         return redirect("documents:team", team.team_id)
-    slots = services.slots(team, types=services.visible_types(request.user, team))
+    slots = services.mark_uploadable(
+        services.slots(team, types=services.visible_types(request.user, team)), request.user, team)
     is_team_member = bool(team_services.member_role_for(request.user, team))
     return render(request, "documents/team.html", {
         "team": team,
         "slots": slots,
         "can_upload": can_upload,
-        "roster_open": team_services.roster_status(team, for_staff=not is_team_member),
         "link_people": [m for m in team.roster if m.kind == TeamMember.Kind.MEMBER],
         "is_team_member": is_team_member,
         "link_days": settings.DOCUMENT_LINK_MAX_AGE // 86400,
@@ -101,10 +109,10 @@ def download(request, pk):
 
 def template_download(request, pk):
     """Blank forms (e.g. an unsigned media release) aren't sensitive."""
-    doc_type = get_object_or_404(DocumentType, pk=pk, active=True)
-    if not doc_type.template:
+    requirement = get_object_or_404(DocumentRequirement.objects.select_related("doc_type", "schedule__region"), pk=pk)
+    if not requirement.template:
         raise Http404
-    return pdf_response(doc_type.template, f"{doc_type.name} (blank).pdf")
+    return pdf_response(requirement.template, f"{requirement.schedule.region} - {requirement.doc_type} (blank).pdf")
 
 
 # Students, through their upload link ------------------------------------------------------
@@ -115,24 +123,21 @@ def link_page(request, token):
     if member is None:
         return render(request, "documents/link_invalid.html", status=400)
     team = member.team
-    open_, status_message = team_services.roster_status(team)
     if request.method == "POST":
-        if not open_:
-            messages.error(request, status_message)
+        error = _upload(request, team, member=member, via=Document.Via.LINK)
+        if error:
+            messages.error(request, error)
         else:
-            error = _upload(request, team, member=member, via=Document.Via.LINK)
-            if error:
-                messages.error(request, error)
-            else:
-                messages.success(request, "Uploaded. Thank you!")
+            messages.success(request, "Uploaded. Thank you!")
         return redirect("documents:link", token)
+    slots = services.slots(team, member=member)
+    for slot in slots:
+        slot.can_upload, slot.upload_message = services.upload_window(slot.requirement, team)
     return render(request, "documents/link.html", {
         "member": member,
         "team": team,
         "token": token,
-        "slots": services.slots(team, member=member),
-        "can_upload": open_,
-        "roster_message": status_message,
+        "slots": slots,
     })
 
 

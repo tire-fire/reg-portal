@@ -1,4 +1,11 @@
-"""Documents teams upload: resumes, media releases and the like (PDF only)."""
+"""Documents teams upload: resumes, media releases and the like (PDF only).
+
+A DocumentType is the kind of document (who provides it, size limit, who can see it). Each
+region asks for the types it needs in a season (DocumentRequirement, on its region schedule),
+with its own due date and, optionally, its own blank form. One upload of a type covers every
+request for that type, except a request with its own form: that needs an upload of its own,
+which stays with the team (under that region) if the team moves, e.g. to Nationals.
+"""
 
 import uuid
 
@@ -40,27 +47,18 @@ class DocumentType(models.Model):
         TEAM = "team", "Once per team"
 
     name = models.CharField(max_length=100, help_text="e.g. Resume, Media release.")
-    instructions = models.TextField(blank=True, help_text="Shown above the upload button.")
+    instructions = models.TextField(blank=True, help_text="Shown with every competition's request for it.")
     applies_to = models.CharField(max_length=10, choices=AppliesTo.choices, default=AppliesTo.PERSON)
     ask_coach = models.BooleanField(
         default=False, help_text="Person documents are for every student; tick to ask the coach too."
     )
     include_alternates = models.BooleanField(default=True, help_text="Ask alternates too.")
-    required = models.BooleanField(
-        default=False, help_text="Missing or rejected documents show on the team's checklist."
-    )
-    template = models.FileField(
-        storage=get_private_storage,
-        upload_to=template_path,
-        blank=True,
-        help_text="Optional blank form to download, fill in or sign, and upload (PDF).",
-    )
     max_size_mb = models.PositiveIntegerField("Max size (MB)", default=10)
     viewers_can_see = models.BooleanField(
         default=False,
         help_text="Viewers can open these. Otherwise only Organizers for the region and Administrators.",
     )
-    active = models.BooleanField(default=True, help_text="Turn off to stop asking. Uploads are kept.")
+    active = models.BooleanField(default=True)
     order = models.PositiveIntegerField(default=0)
 
     class Meta:
@@ -81,6 +79,64 @@ class DocumentType(models.Model):
         return self.include_alternates or not member.is_alternate
 
 
+class DocumentRequirement(models.Model):
+    """A region asking its teams for a type of document in one season."""
+
+    schedule = models.ForeignKey(
+        "core.RegionSchedule", on_delete=models.CASCADE, related_name="document_requirements",
+        verbose_name="region schedule",
+    )
+    doc_type = models.ForeignKey(
+        DocumentType, on_delete=models.PROTECT, related_name="requirements", verbose_name="document"
+    )
+    required = models.BooleanField(default=True, help_text="Untick to ask for it as optional.")
+    due_by_registration = models.BooleanField(
+        "Due by registration close", default=True,
+        help_text="Due at this schedule's roster deadline (or registration close). These count toward "
+        "the team's registration checklist. Untick to set a date instead.",
+    )
+    due_at = models.DateTimeField(
+        "Due", null=True, blank=True,
+        help_text="When it isn't due by registration close. Blank: no due date. Teams can't upload after it.",
+    )
+    template = models.FileField(
+        "Blank form", storage=get_private_storage, upload_to=template_path, blank=True,
+        help_text="This region's own form to fill in or sign (PDF). Teams upload one just for this "
+        "region, separate from the same document for other regions.",
+    )
+    instructions = models.TextField(blank=True, help_text="Shown with the document type's own instructions.")
+
+    class Meta:
+        ordering = ["doc_type__order", "doc_type__name"]
+        constraints = [
+            models.UniqueConstraint(fields=["schedule", "doc_type"], name="one_requirement_per_type")
+        ]
+        verbose_name = "document requested"
+        verbose_name_plural = "documents requested"
+
+    def __str__(self):
+        return f"{self.doc_type} for {self.schedule.region}"
+
+    @property
+    def region(self):
+        return self.schedule.region
+
+    def clean(self):
+        if self.due_by_registration and self.due_at:
+            raise ValidationError({"due_at": "Untick \"Due by registration close\" to set a date."})
+        if self.template and not self.template.name.lower().endswith(".pdf"):
+            raise ValidationError({"template": "Upload the blank form as a PDF."})
+
+    @property
+    def has_own_form(self):
+        return bool(self.template)
+
+    def due_for(self, team=None):
+        if self.due_by_registration:
+            return self.schedule.roster_deadline or self.schedule.registration_closes
+        return self.due_at
+
+
 class Document(models.Model):
     class Status(models.TextChoices):
         SUBMITTED = "submitted", "Submitted"
@@ -93,6 +149,12 @@ class Document(models.Model):
         STAFF = "staff", "Staff"
 
     doc_type = models.ForeignKey(DocumentType, on_delete=models.PROTECT, related_name="documents", verbose_name="type")
+    requirement = models.ForeignKey(
+        DocumentRequirement, on_delete=models.SET_NULL, null=True, blank=True, related_name="documents",
+        verbose_name="region's own form",
+        help_text="Set when the upload is for a region's own form; otherwise it counts for every "
+        "region asking for this type.",
+    )
     team = models.ForeignKey("teams.Team", on_delete=models.CASCADE, related_name="documents")
     member = models.ForeignKey(
         "teams.TeamMember", on_delete=models.CASCADE, null=True, blank=True, related_name="documents",

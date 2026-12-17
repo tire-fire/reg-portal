@@ -341,7 +341,6 @@ UNFOLD = {
                     {"title": "Teams", "icon": "groups", "link": _admin_link("teams_team")},
                     {"title": "Documents", "icon": "description", "link": _admin_link("documents_document")},
                     {"title": "Region schedules", "icon": "event_upcoming", "link": _admin_link("core_regionschedule"), "permission": ORGANIZERS},
-                    {"title": "Payment pages", "icon": "payments", "link": _admin_link("core_paymentpage"), "permission": ORGANIZERS},
                     {"title": "Audit log", "icon": "history", "link": _admin_link("core_auditevent"), "permission": ADMIN_ONLY},
                 ],
             },
@@ -360,7 +359,7 @@ UNFOLD = {
                 ],
             },
             {
-                "title": "Season setup",
+                "title": "Season",
                 "items": [
                     {"title": "Seasons", "icon": "calendar_month", "link": _admin_link("core_season"), "permission": ADMIN_ONLY},
                     {"title": "Regions", "icon": "map", "link": _admin_link("core_region"), "permission": ADMIN_ONLY},
@@ -369,12 +368,13 @@ UNFOLD = {
                     {"title": "Document types", "icon": "upload_file", "link": _admin_link("documents_documenttype"), "permission": ADMIN_ONLY},
                     {"title": "Registration questions", "icon": "dynamic_form", "link": _admin_link("core_customfield"), "permission": ADMIN_ONLY},
                     {"title": "Presentation roles", "icon": "badge", "link": _admin_link("core_presentationrole"), "permission": ADMIN_ONLY},
-                    {"title": "Portal settings", "icon": "settings", "link": _admin_link("core_portalsettings"), "permission": ADMIN_ONLY},
+                    {"title": "Payment pages", "icon": "payments", "link": _admin_link("core_paymentpage"), "permission": ORGANIZERS},
                 ],
             },
             {
-                "title": "Access",
+                "title": "Settings and Access",
                 "items": [
+                    {"title": "Portal settings", "icon": "settings", "link": _admin_link("core_portalsettings"), "permission": ADMIN_ONLY},
                     {"title": "Role mappings", "icon": "admin_panel_settings", "link": _admin_link("accounts_rolemapping"), "permission": ADMIN_ONLY},
                     {"title": "Users", "icon": "person", "link": _admin_link("accounts_user"), "permission": ADMIN_ONLY},
                 ],

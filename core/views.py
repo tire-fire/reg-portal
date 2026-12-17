@@ -51,7 +51,18 @@ def home_intro(text, season):
 
 
 def _public_events():
-    return Event.objects.published().select_related("category").prefetch_related("regions")
+    return (Event.objects.published().select_related("category", "competition__parent__calendar_event")
+            .prefetch_related("regions"))
+
+
+def _leads_to(region):
+    """Ids of competitions above any competition held in `region`."""
+    from competitions.models import Competition
+
+    ids = set()
+    for path in Competition.objects.filter(regions=region).values_list("tree_path", flat=True):
+        ids.update(int(part) for part in path.split("/")[:-1])
+    return ids
 
 
 def event_list(request):
@@ -62,8 +73,11 @@ def event_list(request):
 
     region = Region.objects.filter(active=True, code=request.GET.get("region", "")).first()
     if region:
-        # Events with no regions apply to everyone.
-        events = events.filter(Q(regions=region) | Q(regions__isnull=True)).distinct()
+        # Events with no regions apply to everyone, and a region's view includes the competitions
+        # its own competitions lead to (Western sees National CCDC, which WRCCDC Regionals is part of).
+        events = events.filter(
+            Q(regions=region) | Q(regions__isnull=True) | Q(competition__in=_leads_to(region))
+        ).distinct()
     try:
         category_id = int(request.GET.get("category", ""))
     except ValueError:
@@ -92,8 +106,17 @@ def event_list(request):
 
 def event_detail(request, pk):
     event = get_object_or_404(_public_events(), pk=pk)
+    competition = event.linked_competition
+    part_of, includes = None, []
+    if competition is not None:
+        # Where it sits in the tree, as far as those competitions are on the calendar.
+        parent = competition.parent
+        if parent is not None and parent.calendar_event and parent.calendar_event.is_published:
+            part_of = parent.calendar_event
+        includes = list(_public_events().filter(competition__parent=competition).order_by("starts_at"))
     return render(
         request,
         "events/detail.html",
-        {"event": event, "body": render_markdown(event.body) if event.body else ""},
+        {"event": event, "body": render_markdown(event.body) if event.body else "",
+         "part_of": part_of, "includes": includes},
     )

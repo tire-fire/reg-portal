@@ -205,7 +205,7 @@ class TeamAdmin(ModelAdmin):
     list_filter = ["season", "state", "region", "payment_status"]
     search_fields = ["team_id", "school_name", "members__email", "members__full_name"]
     list_per_page = 50
-    actions = ["bulk_status", "bulk_payment", "bulk_move", "export_csv", "export_people_csv"]
+    actions = ["bulk_status", "bulk_payment", "bulk_move", "bulk_remind", "export_csv", "export_people_csv"]
     actions_list = ["export_all_csv", "import_csv"]
     readonly_fields = ["team_id", "season", "state", "created_at"]
     fieldsets = [
@@ -386,6 +386,36 @@ class TeamAdmin(ModelAdmin):
             intro="Blank amount or reference leaves each team's current value.",
         )
 
+    @action(description="Remind selected teams about missing documents and submissions", icon="notifications",
+            permissions=["change"])
+    def bulk_remind(self, request, queryset):
+        from documents import services as document_services
+
+        teams = [t for t in queryset.select_related("region", "season", "state")
+                 if services.can_manage_team(request.user, t)]
+        plans = document_services.plan_reminders(teams)
+        form = BulkReminderForm(request.POST if "apply" in request.POST else None)
+        if form.is_bound and form.is_valid():
+            sent = document_services.send_reminders(plans, message=form.cleaned_data["message"], actor=request.user)
+            messages.success(request, f"Sent {sent} email{'s' if sent != 1 else ''} to {len(plans)} "
+                                      f"team{'s' if len(plans) != 1 else ''}.")
+            return None
+        waiting = {p.team.pk: p for p in plans}
+        rows = []
+        for team in teams:
+            plan = waiting.get(team.pk)
+            if plan is None:
+                rows.append((team, "Skipped: nothing missing", []))
+            else:
+                rows.append((team, "; ".join(f"{i.group}: {i.name}" + (f" ({i.who})" if i.who else "")
+                                             + f" · {i.status_label}" for i in plan.items), []))
+        return self._bulk_page(
+            request, queryset, f"Remind {len(plans)} of {len(teams)} teams", form, rows,
+            action_name="bulk_remind", submit_label=f"Send to {len(plans)} team{'s' if len(plans) != 1 else ''}",
+            intro="Each team's captain and coaches get its own list of what's missing, rejected or overdue, with "
+                  "due dates and links; students who owe a document get their own upload link.",
+        )
+
     def has_move_permission(self, request):
         return has_role(request.user, Role.ADMINISTRATOR)
 
@@ -451,7 +481,9 @@ class TeamAdmin(ModelAdmin):
         fieldsets = list(super().get_fieldsets(request, obj))
         names = question_names(self._questions(request, obj))
         if names:
-            fieldsets.append(("Team details", {"fields": names}))
+            # Right under School, above Payment.
+            at = next((i + 1 for i, (title, _) in enumerate(fieldsets) if title == "School"), len(fieldsets))
+            fieldsets.insert(at, ("Team details", {"fields": names}))
         return fieldsets
 
     def get_form(self, request, obj=None, **kwargs):
@@ -581,11 +613,11 @@ class TeamAdmin(ModelAdmin):
         # A team's members, documents and submissions are part of the team: whoever may delete
         # the team may delete them with it (their files go too), even without permission to
         # delete them one by one. Audit events aren't deleted at all; they outlive the team.
-        from competitions.models import Submission
+        from competitions.models import CompetitionEntry, Submission
         from documents.models import Document
 
         deleted, counts, perms_needed, protected = super().get_deleted_objects(objs, request)
-        owned = {str(model._meta.verbose_name) for model in (TeamMember, Document, Submission)}
+        owned = {str(model._meta.verbose_name) for model in (TeamMember, Document, Submission, CompetitionEntry)}
         return deleted, counts, perms_needed - owned, protected
 
     @transaction.atomic
@@ -696,8 +728,22 @@ class TeamAdmin(ModelAdmin):
                 "roster_open": services.roster_status(team, for_staff=True),
                 "rules": team_rules_mod.team_rules(team),
                 "events": team.events.select_related("actor")[:200],
+                **self._documents_context(request, team),
             })
         return super().change_view(request, object_id, form_url, extra_context)
+
+    def _documents_context(self, request, team):
+        """The Documents card: what the team's region asks for, and what's uploaded."""
+        from documents import services as document_services
+
+        slots = document_services.slots(team, types=document_services.visible_types(request.user, team))
+        outstanding = [s for s in slots if s.status in ("missing", "overdue", "rejected")]
+        return {
+            "document_slots": slots,
+            "documents_outstanding": len(outstanding),
+            "documents_waiting": sum(1 for s in slots if s.status == "waiting"),
+            "documents_done": sum(1 for s in slots if s.status == "done"),
+        }
 
     def get_urls(self):
         view = self.admin_site.admin_view
@@ -961,6 +1007,13 @@ class BulkPaymentForm(forms.Form):
     )
     payment_reference = forms.CharField(
         label="Reference", max_length=200, required=False, widget=UnfoldAdminTextInputWidget
+    )
+
+
+class BulkReminderForm(forms.Form):
+    message = forms.CharField(
+        label="Your message", required=False, max_length=4000, widget=UnfoldAdminTextareaWidget(attrs={"rows": 5}),
+        help_text="At the top of the email, above the team's list.",
     )
 
 

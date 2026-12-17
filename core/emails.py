@@ -14,12 +14,16 @@ logger = logging.getLogger(__name__)
 
 
 def absolute_url(path):
-    return f"{settings.SITE_URL}{path}"
+    from core.models import site_url
+
+    return f"{site_url()}{path}"
 
 
 def send_system_email(to, subject, template, context):
     recipients = [to] if isinstance(to, str) else list(to)
-    context = {"site_name": settings.SITE_NAME, "site_url": settings.SITE_URL, **context}
+    from core.models import site_url
+
+    context = {"site_name": settings.SITE_NAME, "site_url": site_url(), **context}
     body = render_to_string(f"emails/{template}.txt", context)
     sent = send_mail(
         subject=f"[{settings.SITE_NAME}] {subject}",

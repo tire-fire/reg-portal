@@ -1,0 +1,15 @@
+{% autoescape off %}Hello {{ member.full_name }},
+{% if message %}
+{{ message }}
+{% endif %}
+Your team {{ team.team_id }} ({{ team.school_name }}) still needs these from you:
+{% for item in items %}
+- {{ item.group }}: {{ item.name }} · {{ item.status_label }}{% if item.due %} · due {{ item.due|date:"M j, Y g:i A T" }}{% endif %}{% if item.note %}
+  {{ item.note }}{% endif %}{% endfor %}
+
+Upload them here. You don't need an account:
+
+{{ link }}
+
+This link is private to you and works for {{ days }} days.
+{% endautoescape %}

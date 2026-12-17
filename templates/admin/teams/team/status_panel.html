@@ -74,5 +74,30 @@
             {% endif %}
         </div>
     {% endcomponent %}
+
+    {% component "unfold/components/card.html" with title="Documents" title_icon="description" %}
+        <div class="flex flex-col gap-3">
+            {% if document_slots %}
+                {% component "unfold/components/text.html" %}<strong>{% if documents_outstanding %}{{ documents_outstanding }} missing or rejected{% else %}Nothing missing{% endif %}</strong> · {{ documents_waiting }} waiting for review · {{ documents_done }} accepted{% endcomponent %}
+                {% regroup document_slots by region as groups %}
+                {% for group in groups %}
+                    <div class="flex flex-col gap-1">
+                        {% if groups|length > 1 %}{% component "unfold/components/text.html" %}<strong>{{ group.grouper }}</strong>{% endcomponent %}{% endif %}
+                        {% for slot in group.list %}
+                            {% component "unfold/components/text.html" %}
+                                {% if slot.status == "done" %}✓{% elif slot.status == "waiting" %}◐{% elif slot.status == "optional" %}·{% else %}○{% endif %}
+                                {{ slot.doc_type.name }}{% if slot.member %} · {{ slot.member.full_name }}{% endif %} ·
+                                {% if slot.document %}<a class="text-primary-600" href="{% url 'admin:documents_document_change' slot.document.pk %}">{% include "documents/_status.html" with status=slot.status %}</a>{% else %}{% include "documents/_status.html" with status=slot.status %}{% endif %}{% if slot.due and slot.status != "done" and slot.status != "waiting" %} · due {{ slot.due|date:"M j" }}{% endif %}
+                            {% endcomponent %}
+                        {% endfor %}
+                    </div>
+                {% endfor %}
+            {% else %}
+                {% component "unfold/components/text.html" %}{{ team.region }} doesn't ask for any documents (its region schedule's Documents requested).{% endcomponent %}
+            {% endif %}
+            {% url 'documents:team' team.team_id as documents_url %}
+            <div>{% component "unfold/components/button.html" with href=documents_url variant="default" size="sm" %}Open documents and upload{% endcomponent %}</div>
+        </div>
+    {% endcomponent %}
 </div>
 {% endif %}
