@@ -4,13 +4,16 @@ import shutil
 import tempfile
 import zipfile
 from datetime import timedelta
+from unittest.mock import patch
 
 from django.core import mail
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.db import transaction
 from django.test import TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
+from django.utils.formats import localize
 
 from accounts.models import RoleMapping
 from core.models import AuditEvent, EventCategory, Region, Season, TeamState
@@ -19,6 +22,7 @@ from teams.tests import registration, staff_user, west_organizer
 
 from . import services
 from .models import Competition, CompetitionEntry, Submission, SubmissionSlot
+from .views import SubmissionForm
 
 PDF = b"%PDF-1.7\n%test\n"
 
@@ -110,6 +114,30 @@ class SubmitTests(CompetitionTestCase):
         self.assertTrue(self.team.events.filter(kind="submission.uploaded").exists())
         self.assertEqual([s.name for s in services.missing_required(self.competition, self.team)],
                          ["MSA", "SOW", "Final invoice"])
+
+    def test_out_of_order_completion_preserves_newest_admission(self):
+        now = timezone.now()
+        newest = self.submit(now=now, upload=pdf("final.pdf"))
+        older = self.submit(now=now - timedelta(seconds=1), upload=pdf("draft.pdf"))
+        self.assertFalse(older.is_current)
+        self.assertEqual(Submission.objects.get(is_current=True), newest)
+        tied = self.submit(now=now, upload=pdf("corrected.pdf"))
+        self.assertEqual(Submission.objects.get(is_current=True), tied)
+        self.assertEqual(list(Submission.objects.all()), [tied, newest, older])
+
+    def test_team_deleted_during_staff_upload_leaves_no_file(self):
+        upload = pdf()
+        chunks = upload.chunks
+
+        def delete_then_read():
+            type(self.team).objects.filter(pk=self.team.pk).delete()
+            yield from chunks()
+
+        with patch.object(upload, "chunks", delete_then_read):
+            with self.assertRaisesMessage(ValidationError, "team no longer exists"):
+                self.submit(upload=upload, actor=west_organizer())
+        self.assertFalse(Submission.objects.exists())
+        self.assertFalse(os.listdir(self.media))
 
     def test_content_is_checked_not_just_the_name(self):
         with self.assertRaisesRegex(ValidationError, "real PDF"):
@@ -207,6 +235,49 @@ class PageTests(CompetitionTestCase):
         self.assertEqual(download["Content-Type"], "application/pdf")
         self.assertIn("attachment", download["Content-Disposition"])
 
+    def test_deleted_team_redirects_to_a_working_page(self):
+        self.client.force_login(self.captain)
+        url = reverse("competitions:team_detail", args=[self.team.team_id, self.competition.pk])
+        validate = services.validate_upload
+
+        def delete_during_upload(upload, slot):
+            self.team.delete()
+            return validate(upload, slot)
+
+        with patch.object(services, "validate_upload", delete_during_upload):
+            response = self.client.post(url, {
+                "slot": self.report.pk, "file": pdf(), "ai_used": "no", "confirm": "on",
+            }, follow=True)
+        self.assertContains(response, "This team no longer exists.")
+        self.assertFalse(os.listdir(self.media))
+
+    def test_upload_crossing_deadline_uses_admission_time(self):
+        self.client.force_login(self.captain)
+        url = reverse("competitions:team_detail", args=[self.team.team_id, self.competition.pk])
+        received_at = timezone.now()
+        self.competition.deadline = received_at + timedelta(minutes=1)
+        self.competition.save(update_fields=["deadline"])
+        now = received_at
+        is_valid = SubmissionForm.is_valid
+
+        def validate_form(form):
+            nonlocal now
+            result = is_valid(form)
+            now = self.competition.deadline
+            return result
+
+        data = {"slot": self.report.pk, "file": pdf(), "ai_used": "no", "confirm": "on"}
+        with patch("django.utils.timezone.now", side_effect=lambda: now), \
+                patch.object(SubmissionForm, "is_valid", validate_form), \
+                self.captureOnCommitCallbacks(execute=True):
+            response = self.client.post(url, data)
+        self.assertRedirects(response, url, fetch_redirect_response=False)
+        submission = Submission.objects.get(team=self.team)
+        self.assertEqual(submission.uploaded_at, received_at)
+        self.assertFalse(submission.is_late)
+        self.assertIn(f"Received: {localize(timezone.localtime(received_at))}", mail.outbox[-1].body)
+        self.assertNotIn("marked late", mail.outbox[-1].body)
+
     def test_downloads_are_limited_to_the_team_and_its_region(self):
         submission = self.submit()
         url = reverse("competitions:download", args=[submission.pk])
@@ -277,10 +348,10 @@ class AdminTests(CompetitionTestCase):
 
         upload = self.submit()
         path = upload.file.path
-        purge_season(self.season, dry_run=False)
-        self.assertFalse(Submission.objects.exists())
-        import os
-
+        with self.captureOnCommitCallbacks(execute=True):
+            purge_season(self.season, dry_run=False)
+            self.assertFalse(Submission.objects.exists())
+            self.assertTrue(os.path.exists(path))
         self.assertFalse(os.path.exists(path))
 
 
@@ -322,13 +393,25 @@ class DeleteTeamTests(CompetitionTestCase):
         self.client.force_login(admin_user)
         url = reverse("admin:teams_team_delete", args=[self.team.pk])
         self.assertNotContains(self.client.get(url), "doesn't have permission")
-        self.client.post(url, {"post": "yes"})
-        self.assertFalse(Submission.objects.exists())
+        with self.captureOnCommitCallbacks(execute=True):
+            self.client.post(url, {"post": "yes"})
+            self.assertFalse(Submission.objects.exists())
+            self.assertTrue(os.path.exists(path))
         self.assertFalse(os.path.exists(path))
         kept = AuditEvent.objects.filter(team_label=label)
         self.assertTrue(kept.filter(kind="submission.uploaded").exists())
         self.assertTrue(kept.filter(kind="team.deleted").exists())
 
+    def test_rolled_back_deletion_keeps_submission_file(self):
+        submission = self.submit()
+        pk, path = submission.pk, submission.file.path
+        with self.captureOnCommitCallbacks(execute=True):
+            with transaction.atomic():
+                Submission.objects.filter(pk=pk).delete()
+                self.assertFalse(Submission.objects.filter(pk=pk).exists())
+                transaction.set_rollback(True)
+        self.assertTrue(Submission.objects.filter(pk=pk).exists())
+        self.assertTrue(os.path.exists(path))
 
 class TreeCase(CompetitionTestCase):
     """National CCDC > Western Regional (the fixture) > a Western invitational."""

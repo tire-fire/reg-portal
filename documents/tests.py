@@ -1,11 +1,15 @@
+import os
 import shutil
 import tempfile
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import timedelta
+from unittest.mock import patch
 
 from django.core import mail
 from django.core.cache import cache
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.test import TestCase, override_settings
+from django.db import DatabaseError, IntegrityError, connections, transaction
+from django.test import TestCase, TransactionTestCase, override_settings, skipUnlessDBFeature
 from django.urls import reverse
 from django.utils import timezone
 
@@ -16,11 +20,11 @@ from teams.models import Team, TeamMember
 from teams.services import TeamRuleError
 from teams.tests import PASSWORD, links_in, path_of, registration, staff_user
 
-from . import services
 from competitions.models import Competition, CompetitionEntry, Submission, SubmissionSlot
 from core.models import AuditEvent
 
-from .models import Document, DocumentRequirement, DocumentType, private_storage
+from . import services
+from .models import Document, DocumentRequirement, DocumentType, PendingFileDeletion, private_storage
 
 PDF = b"%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n"
 
@@ -209,6 +213,23 @@ class DocumentTests(DocumentCase):
         self.assertEqual(Document.objects.filter(member=self.ana).count(), 2)
         self.assertEqual(Document.objects.filter(member=self.ana, is_current=True).count(), 1)
 
+    def test_database_rejects_second_current_document_in_each_slot(self):
+        team_type = DocumentType.objects.create(name="Team form", applies_to=DocumentType.AppliesTo.TEAM)
+        team_req = DocumentRequirement.objects.create(schedule=self.west_schedule, doc_type=team_type)
+        own_form = DocumentRequirement.objects.create(
+            schedule=set_schedule(self.season, Region.objects.get(code="nationals")), doc_type=self.resume)
+        own_form.template.save("form.pdf", pdf(), save=True)
+        for requirement, member in [(self.resume_req, self.ana), (team_req, None)]:
+            with self.subTest(doc_type=requirement.doc_type):
+                current = services.store(self.team, requirement, member, pdf())
+                current.pk = None
+                with self.assertRaises(IntegrityError), transaction.atomic():
+                    current.save(force_insert=True)
+        # Another region's own form is its own slot, so both stay current.
+        Document.objects.create(team=self.team, doc_type=self.resume, member=self.ana, requirement=own_form,
+                                file="documents/x.pdf", original_name="x.pdf", size=1, sha256="0")
+        self.assertEqual(Document.objects.filter(member=self.ana, doc_type=self.resume, is_current=True).count(), 2)
+
     def test_upload_link_for_student(self):
         self.client.post(reverse("documents:send_link", args=[self.team.team_id, self.ana.pk]))
         link = path_of(links_in(mail.outbox[-1])[0])
@@ -245,9 +266,72 @@ class DocumentTests(DocumentCase):
         self.assertContains(listing, "Media release")
         self.assertNotContains(listing, ">Resume<")
         admin = staff_user("admin@wccomps.org", "circus-admins")
-        services.review(resume, Document.Status.REJECTED, note="Use your full name", actor=admin)
-        self.assertIn("needs a new upload", mail.outbox[-1].subject)
-        self.assertIn("ana@example.edu", mail.outbox[-1].to)
+        with self.captureOnCommitCallbacks(execute=True):
+            services.review(resume, Document.Status.REJECTED, note="Use your full name", actor=admin)
+            self.assertFalse(mail.outbox)
+        team_mail, student_mail = mail.outbox
+        self.assertCountEqual(team_mail.to, ["captain@example.edu", "coach@example.edu"])
+        self.assertEqual([path_of(link) for link in links_in(team_mail)], [self.url])
+        self.assertEqual(student_mail.to, [self.ana.email])
+        for message in mail.outbox:
+            self.assertIn("needs a new upload", message.subject)
+            self.assertIn("Use your full name", message.body)
+        student_link, = links_in(student_mail)
+        self.client.logout()
+        self.assertContains(self.client.get(path_of(student_link)), "Ana Ruiz")
+
+    def test_failed_contact_email_does_not_suppress_student_link(self):
+        resume = services.store(self.team, self.resume_req, self.ana, pdf())
+        send = services.send_system_email
+
+        def deliver(recipients, *args):
+            if self.team.captain.email in recipients:
+                raise ConnectionError("Contact delivery failed")
+            return send(recipients, *args)
+
+        with patch.object(services, "send_system_email", deliver), self.assertLogs(level="ERROR"):
+            with self.captureOnCommitCallbacks(execute=True):
+                services.review(resume, Document.Status.REJECTED)
+        message, = mail.outbox
+        self.assertEqual(message.to, [self.ana.email])
+        self.assertContains(self.client.get(path_of(links_in(message)[0])), "Ana Ruiz")
+
+    def test_rejection_of_captains_document_only_sends_team_link(self):
+        resume = services.store(self.team, self.resume_req, self.team.captain, pdf())
+        with self.captureOnCommitCallbacks(execute=True):
+            services.review(resume, Document.Status.REJECTED)
+        message, = mail.outbox
+        self.assertCountEqual(message.to, ["captain@example.edu", "coach@example.edu"])
+        self.assertEqual([path_of(link) for link in links_in(message)], [self.url])
+
+    def test_review_of_replaced_upload_does_not_email(self):
+        old = services.store(self.team, self.resume_req, self.ana, pdf())
+        current = services.store(self.team, self.resume_req, self.ana, pdf())
+        with self.captureOnCommitCallbacks(execute=True):
+            services.review(old, Document.Status.REJECTED)
+        self.assertFalse(mail.outbox)
+        old.refresh_from_db()
+        current.refresh_from_db()
+        self.assertFalse(old.is_current)
+        self.assertEqual(old.status, Document.Status.REJECTED)
+        self.assertTrue(current.is_current)
+        self.assertEqual(current.status, Document.Status.SUBMITTED)
+
+    def test_replacement_before_commit_suppresses_queued_rejection(self):
+        original = services.store(self.team, self.resume_req, self.ana, pdf())
+        with self.captureOnCommitCallbacks(execute=True):
+            services.review(original, Document.Status.REJECTED)
+            services.store(self.team, self.resume_req, self.ana, pdf())
+        self.assertFalse(mail.outbox)
+
+    def test_rolled_back_review_does_not_email(self):
+        original = services.store(self.team, self.resume_req, self.ana, pdf())
+        with self.captureOnCommitCallbacks(execute=True), transaction.atomic():
+            services.review(original, Document.Status.REJECTED)
+            transaction.set_rollback(True)
+        self.assertFalse(mail.outbox)
+        original.refresh_from_db()
+        self.assertEqual(original.status, Document.Status.SUBMITTED)
 
     def test_resume_book_zip(self):
         self.upload(self.resume, self.ana)
@@ -265,11 +349,92 @@ class DocumentTests(DocumentCase):
     def test_files_deleted_with_member(self):
         self.upload(self.resume, self.ana)
         path = Document.objects.get().file.path
-        team_services.remove_member(self.ana)
-        import os
-
+        with self.captureOnCommitCallbacks(execute=True):
+            team_services.remove_member(self.ana)
+            self.assertTrue(os.path.exists(path))
         self.assertFalse(os.path.exists(path))
 
+    def test_storage_failure_is_retryable_after_commit(self):
+        from django.core.management import call_command
+
+        self.upload(self.resume, self.ana)
+        doc = Document.objects.get()
+        path = doc.file.path
+        with patch.object(private_storage, "delete", side_effect=OSError("Unavailable")), self.assertLogs(level="ERROR"):
+            with self.captureOnCommitCallbacks(execute=True):
+                doc.delete()
+        self.assertFalse(Document.objects.exists())
+        self.assertTrue(os.path.exists(path))
+        self.assertEqual(PendingFileDeletion.objects.get().name, doc.file.name)
+        call_command("retry_file_deletions")
+        self.assertFalse(os.path.exists(path))
+        self.assertFalse(PendingFileDeletion.objects.exists())
+
+    def test_missing_volume_preserves_one_retry_for_duplicate_deletions(self):
+        from django.core.management import call_command
+
+        doc = services.store(self.team, self.resume_req, self.ana, pdf())
+        path = doc.file.path
+        offline = self.media + ".offline"
+        os.rename(self.media, offline)
+        try:
+            with self.assertLogs(level="ERROR"), self.captureOnCommitCallbacks(execute=True):
+                doc.delete()
+                PendingFileDeletion.schedule(doc.file, "default")
+            self.assertEqual(PendingFileDeletion.objects.get().name, doc.file.name)
+        finally:
+            os.rename(offline, self.media)
+        self.assertTrue(os.path.exists(path))
+        call_command("retry_file_deletions")
+        self.assertFalse(os.path.exists(path))
+        self.assertFalse(PendingFileDeletion.objects.exists())
+
+    def test_files_kept_when_member_removal_rolls_back(self):
+        doc = services.store(self.team, self.resume_req, self.ana, pdf())
+        with self.captureOnCommitCallbacks(execute=True), transaction.atomic():
+            team_services.remove_member(self.ana)
+            transaction.set_rollback(True)
+        doc.refresh_from_db()
+        with doc.file.open("rb") as handle:
+            self.assertEqual(handle.read(), PDF)
+
+
+@skipUnlessDBFeature("has_select_for_update_nowait", "has_select_for_no_key_update")
+class ConcurrentUploadTests(PrivateMediaMixin, TransactionTestCase):
+    serialized_rollback = True
+
+    def test_first_team_upload_serializes_a_competing_upload(self):
+        team = team_services.register_team(Season.current(), registration())
+        doc_type = DocumentRequirement.objects.create(
+            schedule=set_schedule(Season.current(), team.region),
+            doc_type=DocumentType.objects.create(name="Team form", applies_to=DocumentType.AppliesTo.TEAM))
+        team_locked = Future()
+
+        def upload_second():
+            try:
+                # Verify the first upload holds the stable row lock without relying on sleeps.
+                try:
+                    with transaction.atomic():
+                        Team.objects.select_for_update(nowait=True, no_key=True).get(pk=team.pk)
+                except DatabaseError:
+                    team_locked.set_result(True)
+                else:
+                    team_locked.set_result(False)
+                return services.store(team, doc_type, None, pdf("second.pdf"))
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with transaction.atomic():
+                first = services.store(team, doc_type, None, pdf("first.pdf"))
+                second_upload = pool.submit(upload_second)
+                self.assertTrue(team_locked.result(timeout=5))
+            second = second_upload.result(timeout=5)
+
+        first.refresh_from_db()
+        second.refresh_from_db()
+        self.assertFalse(first.is_current)
+        self.assertTrue(second.is_current)
 
 class RegionDocumentTests(DocumentCase):
     """Documents asked for by regions: own forms, moves, due dates, What's due, reminders."""
@@ -513,7 +678,8 @@ class BlankFormFileTests(DocumentCase):
         path = self.resume_req.template.path
         self.resume_req.delete()
         self.assertTrue(os.path.exists(path))
-        copy.delete()
+        with self.captureOnCommitCallbacks(execute=True):  # files go once the deletion commits
+            copy.delete()
         self.assertFalse(os.path.exists(path))
         self.resume.delete()  # a type with no requests left can go
 

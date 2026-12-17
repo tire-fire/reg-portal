@@ -26,8 +26,12 @@ helm install portal oci://ghcr.io/wccomps/charts/reg-portal --version 0.1.0 -n p
   (`migrations.enabled`).
 - **Uploaded documents:** they're stored on the `/data` volume. The volume is kept if the
   release is uninstalled.
-- **One replica:** the default is one, because the volume is ReadWriteOnce and login throttling
-  uses a per-process cache.
+- **One replica:** the default volume is ReadWriteOnce. Workers share Django's database cache.
+  If migrations are disabled, run `manage.py migrate` and `manage.py createcachetable` before startup.
+- **Probes:** startup and liveness check the TCP listener by default, including on older
+  images without `/livez`. Set `liveProbePath: /livez` for an HTTP process check on images
+  that support it. Readiness uses `/healthz` so a database outage takes the pod out of
+  service without restarting it.
 - **Images:** they're published to `ghcr.io/wccomps/reg-portal`. Releases are tagged with
   their version and `latest`. Every other push is tagged only with its short commit hash
   (e.g. `sha-6168900`), which never changes. To run an unreleased build from this directory,

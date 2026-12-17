@@ -13,8 +13,12 @@ nameOverride: ""
 fullnameOverride: ""
 
 # One replica by default: uploaded documents (and SQLite, if used) live on a
-# ReadWriteOnce volume, and login throttling uses a per-process cache.
+# ReadWriteOnce volume. Workers share the database cache.
 replicaCount: 1
+
+# Empty uses a TCP probe compatible with older images. Set to /livez for
+# application-level probes when the deployed image supports that endpoint.
+liveProbePath: ""
 
 # Public settings, passed to the app as environment variables. Any setting
 # from .env.example / portal.ini.example can go here by its variable name.

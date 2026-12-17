@@ -456,7 +456,8 @@ def member_edit(request, team_id, member_id):
     if member.kind == TeamMember.Kind.COACH:
         # The coach row only edits the coach's answers; Change coach replaces them.
         for name in ("full_name", "email", "presentation_role"):
-            form.fields[name].disabled = True
+            if name in form.fields:
+                form.fields[name].disabled = True
     if request.method == "POST" and form.is_valid():
         try:
             services.update_member(

@@ -85,11 +85,9 @@ def when(value, *, column, end_of_day=False):
     return parsed
 
 
-def fmt_when(value, *, date_only=False):
-    if value is None:
-        return ""
-    local = timezone.localtime(value)
-    return local.strftime("%Y-%m-%d") if date_only else local.strftime("%Y-%m-%d %H:%M")
+def fmt_when(value):
+    """Preserve the instant, including the offset across daylight-saving changes."""
+    return timezone.localtime(value).isoformat(sep=" ") if value is not None else ""
 
 
 def fmt_bool(value):

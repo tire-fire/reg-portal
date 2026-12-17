@@ -139,7 +139,13 @@ def purge_season(season, *, dry_run=True):
     from teams.models import Team, TeamMember
 
     from competitions.models import Submission
+    from teams.services import lock_seasons
 
+    season_teams = Team.objects.filter(season=season)
+    if not dry_run:
+        lock_seasons([season.pk])
+        # Acquire parent locks in the same order as bulk team deletion before removing files.
+        season_teams = season_teams.select_for_update(no_key=True).order_by("pk")
     documents = Document.objects.filter(team__season=season)
     submissions = Submission.objects.filter(team__season=season)
     sensitive = list(CustomField.objects.filter(sensitive=True).values_list("key", flat=True))
@@ -147,7 +153,7 @@ def purge_season(season, *, dry_run=True):
         m for m in TeamMember.objects.filter(team__season=season)
         if any(k in (m.answers or {}) for k in sensitive)
     ]
-    teams = [t for t in Team.objects.filter(season=season) if any(k in (t.answers or {}) for k in sensitive)]
+    teams = [t for t in season_teams if any(k in (t.answers or {}) for k in sensitive)]
     counts = (documents.count() + submissions.count(), len(people) + len(teams))
     if dry_run:
         return counts
@@ -156,5 +162,5 @@ def purge_season(season, *, dry_run=True):
     for obj in [*people, *teams]:
         obj.answers = {k: v for k, v in obj.answers.items() if k not in sensitive}
         obj.save(update_fields=["answers"])
-    log_event("privacy.purged", f"Deleted {counts[0]} documents and sensitive answers for {season}.")
+    log_event("privacy.purged", f"Removed {counts[0]} upload records and sensitive answers for {season}.")
     return counts
