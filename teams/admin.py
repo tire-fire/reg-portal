@@ -555,23 +555,29 @@ class TeamAdmin(ModelAdmin):
 
     @action(description="Import CSV", url_path="import-csv", icon="upload", permissions=["add"])
     def import_csv(self, request):
-        season = Season.current()
         if request.GET.get("template"):
             response = HttpResponse(csv_import.TEMPLATE, content_type="text/csv")
             response["Content-Disposition"] = 'attachment; filename="teams-template.csv"'
             return response
+        season = Season.current()
         form = ImportForm(request.POST or None, request.FILES or None)
         results = text = None
+        commit = request.POST.get("step") == "import"
         if request.method == "POST" and form.is_valid():
             text = form.cleaned_data["csv_text"]
-            commit = request.POST.get("step") == "import"
             try:
+                if commit and (season is None or request.POST.get("preview_season") != str(season.pk)):
+                    raise TeamRuleError(csv_import.PREVIEW_EXPIRED)
+                if season is None:
+                    raise TeamRuleError("Select a current season before checking the file.")
                 results = csv_import.run(
                     season, text, staff=request.user, commit=commit,
                     send_invites=form.cleaned_data["send_invites"],
                 )
             except csv_import.ImportFileError as exc:
                 form.add_error("file", str(exc))
+            except TeamRuleError as exc:
+                form.add_error(None, str(exc))
             else:
                 if commit:
                     created = [r for r in results if r.team]
@@ -592,7 +598,7 @@ class TeamAdmin(ModelAdmin):
         return self._admin_page(
             request, "admin/teams/team/import.html", "Import teams from CSV",
             form=form, results=results, ok_count=len(ok), csv_text=text,
-            committed=request.POST.get("step") == "import",
+            committed=commit,
             columns=csv_import.COLUMNS, season=season,
         )
 
@@ -623,7 +629,8 @@ class TeamAdmin(ModelAdmin):
     @transaction.atomic
     def delete_model(self, request, obj):
         services.lock_seasons([obj.season_id])
-        team = Team.objects.filter(pk=obj.pk).first()
+        # Match document review's team-before-document order before cascading.
+        team = Team.objects.select_for_update().filter(pk=obj.pk).first()
         if team is not None:
             if not self.has_delete_permission(request, team):
                 raise PermissionDenied
@@ -635,7 +642,7 @@ class TeamAdmin(ModelAdmin):
         # Use the exact selection Django logged, even if filters match new rows later.
         candidates = {team.pk: team.season_id for team in queryset}
         services.lock_seasons(set(candidates.values()))
-        teams = Team.objects.filter(pk__in=candidates)
+        teams = Team.objects.select_for_update().filter(pk__in=candidates).order_by("pk")
         if any(not self.has_delete_permission(request, team) for team in teams):
             raise PermissionDenied
         self._log_deleted(request, teams)

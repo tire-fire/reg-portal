@@ -13,6 +13,16 @@ def label_existing(apps, schema_editor):
         AuditEvent.objects.filter(team=team).update(team_label=f"{team.team_id} – {team.school_name}"[:250])
 
 
+def clear_deleted_references(apps, schema_editor):
+    """Restore nullable foreign keys before the old constraints are reinstated."""
+    db = schema_editor.connection.alias
+    events = apps.get_model("core", "AuditEvent").objects.using(db)
+    teams = apps.get_model("teams", "Team").objects.using(db)
+    actors = apps.get_model(settings.AUTH_USER_MODEL).objects.using(db)
+    events.filter(team_id__isnull=False).exclude(team_id__in=teams.values("pk")).update(team_id=None)
+    events.filter(actor_id__isnull=False).exclude(actor_id__in=actors.values("pk")).update(actor_id=None)
+
+
 class Migration(migrations.Migration):
 
     dependencies = [
@@ -37,5 +47,5 @@ class Migration(migrations.Migration):
             name='team',
             field=models.ForeignKey(blank=True, db_constraint=False, null=True, on_delete=django.db.models.deletion.DO_NOTHING, related_name='events', to='teams.team'),
         ),
-        migrations.RunPython(label_existing, migrations.RunPython.noop),
+        migrations.RunPython(label_existing, clear_deleted_references),
     ]

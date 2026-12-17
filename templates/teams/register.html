@@ -51,11 +51,12 @@
     {% if form.captain_is_graduate %}{% include "_field.html" with field=form.captain_is_graduate %}{% endif %}
     {% for field in form.captain_question_fields %}{% include "_field.html" %}{% endfor %}
   </article>
+  {{ coaches.management_form }}
+  {{ members.management_form }}
   {% if coaches.max_num %}
   <article id="coaches-section">
     <header><hgroup><h2>Coaches</h2><p id="coach-rule">The coach is the team's point of contact. Each coach gets an email to confirm.{% if coaches.max_num > 1 %} Up to {{ coaches.max_num }}, depending on your region.{% endif %}</p></hgroup></header>
     {% if coach_error %}<p role="alert"><small>{{ coach_error }}</small></p>{% endif %}
-    {{ coaches.management_form }}
     <div id="coaches-rows">{% for c in coaches %}{% include "teams/_register_coach.html" %}{% endfor %}</div>
     <template id="coaches-template">{% include "teams/_register_coach.html" with c=coaches.empty_form %}</template>
     <button type="button" class="secondary" id="coaches-add">+ Add coach</button>
@@ -64,7 +65,6 @@
   {% if members.max_num %}
   <article id="members-section">
     <header><hgroup><h2>Other team members</h2><p>Optional. Add teammates now, or after registering share your team's private join link so they can add themselves. You can change members until your region's roster deadline.</p></hgroup></header>
-    {{ members.management_form }}
     <div id="members-rows">{% for m in members %}{% include "teams/_register_member.html" %}{% endfor %}</div>
     <template id="members-template">{% include "teams/_register_member.html" with m=members.empty_form %}</template>
     <button type="button" class="secondary" id="members-add">+ Add team member</button>

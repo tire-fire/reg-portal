@@ -249,14 +249,29 @@ class LocalStaffTests(TestCase):
 
         admin = User.objects.create_superuser(email="root@localhost.test", password=self.PASSWORD)
         self.client.force_login(admin)
-        response = self.client.post(reverse("admin:accounts_user_add"), {
-            "email": "new@wccomps.org", "full_name": "New Lead", "staff_groups": ["circus-org-west"],
-        })
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.post(reverse("admin:accounts_user_add"), {
+                "email": "new@wccomps.org", "full_name": "New Lead", "staff_groups": ["circus-org-west"],
+            })
+            self.assertFalse(mail.outbox)
         self.assertEqual(response.status_code, 302)
         new = User.objects.get(email="new@wccomps.org")
         self.assertEqual(new.staff_groups, ["circus-org-west"])
         self.assertFalse(new.has_usable_password())
         self.assertIn("/password/reset/", mail.outbox[-1].body)
+
+    def test_rolled_back_staff_creation_sends_no_link(self):
+        from django.core import mail
+
+        self.client.force_login(User.objects.create_superuser(email="root@localhost.test"))
+        with self.captureOnCommitCallbacks(execute=True), transaction.atomic():
+            response = self.client.post(reverse("admin:accounts_user_add"), {
+                "email": "new@wccomps.org", "full_name": "New Lead", "staff_groups": ["circus-org-west"],
+            })
+            self.assertEqual(response.status_code, 302)
+            transaction.set_rollback(True)
+        self.assertFalse(mail.outbox)
+        self.assertFalse(User.objects.filter(email="new@wccomps.org").exists())
 
     def test_addstaff_command(self):
         from io import StringIO

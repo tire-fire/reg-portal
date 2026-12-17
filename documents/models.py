@@ -8,11 +8,12 @@ which stays with the team (under that region) if the team moves, e.g. to Nationa
 """
 
 import uuid
+from pathlib import Path
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.files.storage import FileSystemStorage
-from django.db import models
+from django.db import models, transaction
 from django.utils.functional import LazyObject
 
 
@@ -30,6 +31,26 @@ def get_private_storage():
     """Passed to FileFields as a callable, so migrations record this function
     rather than the storage's absolute path (which differs per machine)."""
     return private_storage
+
+
+class PendingFileDeletion(models.Model):
+    """Private upload paths are unique and never reused. Retain until unlink succeeds."""
+
+    name = models.CharField(max_length=255, primary_key=True)
+
+    @classmethod
+    def schedule(cls, file, using):
+        if file:
+            pending, created = cls.objects.using(using).get_or_create(name=file.name)
+            if created:
+                transaction.on_commit(pending.remove_file, using=using, robust=True)
+
+    def remove_file(self):
+        # FileSystemStorage treats ENOENT as success even if the volume is offline.
+        # These uploads create their parent directories; deletion never removes them.
+        Path(private_storage.path(self.name)).parent.stat()
+        private_storage.delete(self.name)
+        self.delete()
 
 
 def document_path(instance, filename):
@@ -180,6 +201,30 @@ class Document(models.Model):
     class Meta:
         ordering = ["-uploaded_at"]
         indexes = [models.Index(fields=["team", "doc_type", "member", "is_current"])]
+        constraints = [
+            # One current upload per slot: a person (or the team) and a document, kept apart for each
+            # region's own form; shared uploads (no own form) have no requirement.
+            models.UniqueConstraint(
+                fields=["team", "doc_type", "member"],
+                condition=models.Q(is_current=True, member__isnull=False, requirement__isnull=True),
+                name="documents_one_current_per_member",
+            ),
+            models.UniqueConstraint(
+                fields=["team", "doc_type"],
+                condition=models.Q(is_current=True, member__isnull=True, requirement__isnull=True),
+                name="documents_one_current_per_team",
+            ),
+            models.UniqueConstraint(
+                fields=["team", "requirement", "member"],
+                condition=models.Q(is_current=True, member__isnull=False, requirement__isnull=False),
+                name="documents_one_current_per_member_form",
+            ),
+            models.UniqueConstraint(
+                fields=["team", "requirement"],
+                condition=models.Q(is_current=True, member__isnull=True, requirement__isnull=False),
+                name="documents_one_current_per_team_form",
+            ),
+        ]
 
     def __str__(self):
         who = self.member.full_name if self.member else self.team.team_id

@@ -46,7 +46,9 @@
     </table>
     {% if not committed %}
       <form method="post" class="mt-6">{% csrf_token %}
+        <p class="mb-2 text-sm">Import into {{ season }}.</p>
         <input type="hidden" name="csv_text" value="{{ csv_text }}">
+        <input type="hidden" name="preview_season" value="{{ season.pk }}">
         <input type="hidden" name="step" value="import">
         {% if form.cleaned_data.send_invites %}<input type="hidden" name="send_invites" value="on">{% endif %}
         {% if ok_count %}

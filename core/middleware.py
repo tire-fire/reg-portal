@@ -7,7 +7,7 @@ from django.http import JsonResponse
 
 
 class HealthCheckMiddleware:
-    """GET /healthz: 200 if the app and its database answer, else 503.
+    """GET /livez checks the process; /healthz also checks database readiness.
 
     Runs before ALLOWED_HOSTS checks, because probes come by pod IP.
     """
@@ -16,6 +16,8 @@ class HealthCheckMiddleware:
         self.get_response = get_response
 
     def __call__(self, request):
+        if request.path == "/livez":
+            return JsonResponse({"status": "ok"})
         if request.path != "/healthz":
             return self.get_response(request)
         try:

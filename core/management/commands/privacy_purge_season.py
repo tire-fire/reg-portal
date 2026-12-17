@@ -3,6 +3,7 @@ from django.db.models import Q
 
 from core.models import Season
 from core.privacy import purge_season
+from documents.models import PendingFileDeletion
 
 
 class Command(BaseCommand):
@@ -19,7 +20,9 @@ class Command(BaseCommand):
         if found == Season.current():
             raise CommandError("That's the current season; purge only past seasons.")
         docs, people = purge_season(found, dry_run=not yes)
-        verb = "Deleted" if yes else "Would delete"
-        self.stdout.write(f"{verb} {docs} documents and sensitive answers for {people} people/teams in {found}.")
+        verb = "Removed" if yes else "Would remove"
+        self.stdout.write(f"{verb} {docs} upload records and sensitive answers for {people} people/teams in {found}.")
+        if yes and PendingFileDeletion.objects.exists():
+            self.stderr.write("File cleanup is pending on this portal. Run manage.py retry_file_deletions.")
         if not yes:
             self.stdout.write("Dry run: run again with --yes to delete.")

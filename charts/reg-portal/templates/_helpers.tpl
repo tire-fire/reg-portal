@@ -44,6 +44,14 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- .Values.persistence.existingClaim | default (printf "%s-data" (include "reg-portal.fullname" .)) }}
 {{- end }}
 
+{{- define "reg-portal.liveProbe" -}}
+{{- with .Values.liveProbePath }}
+httpGet: {path: {{ . | quote }}, port: http}
+{{- else }}
+tcpSocket: {port: http}
+{{- end }}
+{{- end }}
+
 {{/* Environment shared by the app and the migrations init container. */}}
 {{- define "reg-portal.env" -}}
 envFrom:
