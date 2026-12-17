@@ -67,6 +67,10 @@ ROLE_PERMISSIONS = {
         "competitions.view_submission",
         "documents.view_document",
         "documents.change_document",
+        "documents.view_documentrequirement",
+        "documents.add_documentrequirement",
+        "documents.change_documentrequirement",
+        "documents.delete_documentrequirement",
     },
     Role.VIEWER: {"teams.view_team", "teams.view_teammember", "documents.view_document"},
 }

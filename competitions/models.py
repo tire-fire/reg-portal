@@ -72,6 +72,12 @@ class Competition(models.Model):
         help_text="Where it's held: these regions' organizers manage it, the calendar lists it under "
         "them, and their teams can be entered.",
     )
+    graders = models.ManyToManyField(
+        settings.AUTH_USER_MODEL, blank=True, related_name="graded_competitions",
+        help_text="Who grades its submissions. Leave empty for everyone with the Grader role for one of "
+        "its regions. Graders see team IDs and submissions only.",
+    )
+    reminded_at = models.DateTimeField("Last reminder", null=True, blank=True, editable=False)
     eligible_states = models.ManyToManyField(
         "core.TeamState", blank=True, related_name="+",
         help_text="Entered teams in these states take part. Leave empty for Registered and Playing.",
@@ -223,6 +229,10 @@ class SubmissionSlot(models.Model):
     )
     max_size_mb = models.PositiveIntegerField("Max size (MB)", default=25)
     order = models.PositiveIntegerField(default=0)
+    retired = models.BooleanField(
+        default=False, editable=False,
+        help_text="Removed from the competition after teams had uploaded to it; the uploads are kept.",
+    )
 
     class Meta:
         ordering = ["order", "id"]
@@ -284,6 +294,12 @@ class Submission(models.Model):
     @property
     def content_type(self):
         return FILE_TYPES.get(self.extension, ("", "application/octet-stream"))[1]
+
+    @property
+    def grading_name(self):
+        """e.g. 'CCD27-ABCDE - Report.pdf': nothing but the team ID, for blind grading."""
+        return f"{self.team.team_id} - {self.slot.name}".translate({ord(c): None for c in '\\/:*?"<>|'}) + \
+            f".{self.extension}"
 
     @property
     def download_name(self):

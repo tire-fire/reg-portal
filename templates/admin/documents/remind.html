@@ -1,0 +1,42 @@
+{% extends "admin/base_site.html" %}
+{% load unfold %}
+
+{% block breadcrumbs %}{% endblock %}
+
+{% block content %}
+<div class="max-w-3xl">
+    {% component "unfold/components/card.html" with title=title %}
+        <form method="post" novalidate>{% csrf_token %}
+            <div class="mb-6">
+                {% component "unfold/components/text.html" %}{{ intro }} Students who still owe a document get their own upload link. Preview first to see who gets it.{% endcomponent %}
+            </div>
+            {% if form.non_field_errors %}
+                <div class="mb-4">{% include "unfold/helpers/messages/error.html" with errors=form.non_field_errors %}</div>
+            {% endif %}
+            {% for field in form %}{% include "unfold/helpers/field.html" %}{% endfor %}
+
+            {% if preview is not None %}
+            <div class="mb-6">
+                {% if preview %}
+                    {% component "unfold/components/text.html" %}<strong>{{ preview|length }} team{{ preview|length|pluralize }}</strong> will get this:{% endcomponent %}
+                    <ul class="list-disc ml-6 mt-2">
+                    {% for plan in preview %}
+                        <li><strong>{{ plan.team.team_id }}</strong> {{ plan.team.school_name }} · {{ plan.items|length }} item{{ plan.items|length|pluralize }} · {{ plan.recipients|length }} captain/coach email{{ plan.recipients|length|pluralize }}{% if plan.people %} · {{ plan.people|length }} student{{ plan.people|length|pluralize }}{% endif %}
+                            <br><small>{% for item in plan.items %}{{ item.name }}{% if item.who %} ({{ item.who }}){% endif %}: {{ item.status_label }}{% if not forloop.last %}; {% endif %}{% endfor %}</small></li>
+                    {% endfor %}
+                    </ul>
+                {% else %}
+                    {% component "unfold/components/text.html" %}Nobody to remind: every team is done with these.{% endcomponent %}
+                {% endif %}
+            </div>
+            {% endif %}
+
+            <div class="flex flex-row gap-2">
+                {% component "unfold/components/button.html" with submit=1 name="preview" variant="default" %}Preview{% endcomponent %}
+                {% if preview %}{% component "unfold/components/button.html" with submit=1 name="send" %}Send to {{ preview|length }} team{{ preview|length|pluralize }}{% endcomponent %}{% endif %}
+                {% component "unfold/components/button.html" with href=change_url variant="default" %}Cancel{% endcomponent %}
+            </div>
+        </form>
+    {% endcomponent %}
+</div>
+{% endblock %}

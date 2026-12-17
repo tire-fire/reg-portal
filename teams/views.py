@@ -297,7 +297,6 @@ def dashboard(request):
     team = load_team(team.team_id)
     team_qs = custom_fields.team_questions()
     attach_answers(team)
-    slots = document_services.slots(team)
     return render(
         request,
         "teams/dashboard.html",
@@ -312,8 +311,7 @@ def dashboard(request):
             "roster_open": services.roster_status(team),
             "has_payment_page": PaymentPage.for_team(team) is not None,
             "team_questions": team_qs,
-            "document_slots": slots,
-            "documents_done": sum(1 for s in slots if s.done),
+            "whats_due": document_services.whats_due(team),
             "team_answers": custom_fields.answer_rows(team_qs, team.answers),
             "competitions": competition_rows(team),
         },

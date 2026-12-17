@@ -1,0 +1,15 @@
+{% autoescape off %}Hello,
+{% if message %}
+{{ message }}
+{% endif %}
+Here's what team {{ team.team_id }} ({{ team.school_name }}) still needs to do:
+{% for item in items %}
+- {{ item.group }}: {{ item.name }}{% if item.who %} for {{ item.who }}{% endif %} · {{ item.status_label }}{% if item.due %} · due {{ item.due|date:"M j, Y g:i A T" }}{% endif %}{% if item.note %}
+  {{ item.note }}{% endif %}{% endfor %}
+
+See everything and upload here:
+
+{{ link }}
+
+Students can upload their own documents with the upload links on the team's Documents page.
+{% endautoescape %}

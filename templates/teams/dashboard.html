@@ -28,12 +28,26 @@
   </article>
 </div>
 
-{% if document_slots %}
+{% if whats_due %}
 <article>
-  <header><h2>Documents</h2></header>
-  <p>{{ documents_done }} of {{ document_slots|length }} uploaded.
-    {% for s in document_slots %}{% if s.document.status == "rejected" %}<br><small>✗ {{ s.label }} needs a new upload.</small>{% endif %}{% endfor %}
-  </p>
+  <header><h2>What's due</h2></header>
+  {% for group, items in whats_due %}
+  <h3>{{ group }}</h3>
+  <div class="overflow-auto">
+  <table>
+    <thead><tr><th>What</th><th>Due</th><th>Status</th></tr></thead>
+    <tbody>
+    {% for item in items %}
+      <tr>
+        <td><a href="{{ item.url }}">{{ item.name }}</a>{% if item.who %} · {{ item.who }}{% endif %}</td>
+        <td>{% if item.due %}{{ item.due|date:"M j, g:i A T" }}{% if item.outstanding and item.status != "overdue" %}<br><small>in {{ item.due|timeuntil }}</small>{% endif %}{% else %}<small>No due date</small>{% endif %}</td>
+        <td>{% include "documents/_status.html" with status=item.status %}{% if item.note %}<br><small>{{ item.note }}</small>{% endif %}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  {% endfor %}
   <a href="{% url 'documents:team' team.team_id %}" role="button" class="secondary">Documents and upload links</a>
 </article>
 {% endif %}
@@ -41,7 +55,7 @@
 {% if competitions %}
 <article>
   <header><h2>Competitions</h2></header>
-  <ul>{% for c, done, total in competitions %}<li><a href="{% url 'competitions:team_detail' team.team_id c.pk %}">{{ c.name }}</a> · {{ done }} of {{ total }} uploaded{% if c.deadline %} · due {{ c.deadline|date:"M j, g:i A T" }}{% endif %}</li>{% endfor %}</ul>
+  <ul>{% for c, done, total in competitions %}<li><a href="{% url 'competitions:team_detail' team.team_id c.pk %}">{{ c.name }}</a> {% if total %} · {{ done }} of {{ total }} uploaded{% if c.deadline %} · due {{ c.deadline|date:"M j, g:i A T" }}{% endif %}{% else %} · nothing to upload{% endif %}</li>{% endfor %}</ul>
   <a href="{% url 'competitions:team_list' team.team_id %}" role="button" class="secondary">Competitions and submissions</a>
 </article>
 {% endif %}

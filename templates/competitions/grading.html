@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+{% block title %}Grading · {{ portal_name }}{% endblock %}
+{% block content %}
+<hgroup><h1>Grading</h1><p>Competitions you grade. You see team IDs and their submissions only.</p></hgroup>
+{% if competitions %}
+<ul>
+{% for c in competitions %}
+  <li><a href="{% url 'competitions:grading_detail' c.pk %}">{{ c.name }}</a> · {{ c.season }}{% if c.deadline %} · due {{ c.deadline|date:"M j, g:i A T" }}{% endif %}</li>
+{% endfor %}
+</ul>
+{% else %}
+<article><p>You aren't grading any competitions yet. The organizers assign graders to each competition.</p></article>
+{% endif %}
+{% endblock %}

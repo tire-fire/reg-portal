@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% block title %}Grading: {{ competition }} · {{ portal_name }}{% endblock %}
+{% block content %}
+<p><a href="{% url 'competitions:grading' %}">← All competitions you grade</a></p>
+<hgroup><h1>{{ competition.name }}</h1><p>Current submissions by team ID{% if competition.deadline %} · due {{ competition.deadline|date:"M j, g:i A T" }}{% endif %}</p></hgroup>
+{% if rows %}
+<div class="overflow-auto">
+<table>
+  <thead><tr><th>Team</th>{% for slot in slots %}<th>{{ slot.name }}</th>{% endfor %}</tr></thead>
+  <tbody>
+  {% for team_id, cells in rows %}
+    <tr>
+      <td><code>{{ team_id }}</code></td>
+      {% for cell in cells %}
+      <td>{% if cell %}<a href="{% url 'competitions:download' cell.pk %}">Download</a>
+        <br><small>{{ cell.uploaded_at|date:"M j, g:i A" }}{% if cell.is_late %} · <strong>late</strong>{% endif %}{% if cell.ai_used %} · AI tools used{% endif %}</small>
+        {% if cell.ai_used and cell.ai_description %}<br><small>{{ cell.ai_description }}</small>{% endif %}
+      {% else %}—{% endif %}</td>
+      {% endfor %}
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{% else %}
+<article><p>No teams take part yet.</p></article>
+{% endif %}
+{% endblock %}

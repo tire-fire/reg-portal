@@ -12,6 +12,7 @@ from django import forms
 from django.contrib import admin, messages
 from django.db.models import Q
 from django.core.exceptions import PermissionDenied, ValidationError
+from django.forms.models import BaseInlineFormSet
 from django.http import FileResponse
 from django.shortcuts import get_object_or_404, redirect
 from django.template.response import TemplateResponse
@@ -22,21 +23,45 @@ from django.utils.safestring import mark_safe
 from unfold.admin import ModelAdmin, TabularInline
 from unfold.decorators import action, display
 
+from accounts.models import User
 from accounts.roles import ALL_REGIONS, Role, has_role, region_scope
 from core.models import EventCategory, Region, Season
+from documents.admin import reminder_page
 from teams.models import Team
 
 from . import services
 from .models import Competition, CompetitionEntry, Submission, SubmissionSlot
 
 
-class SlotInline(TabularInline):
-    """Slots that already have uploads can't be deleted (Django refuses: they're protected)."""
+class SlotFormSet(BaseInlineFormSet):
+    """Deleting a slot that has uploads retires it instead: teams stop seeing it, and its uploads
+    stay under Submissions."""
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.retired = []
+        for form in self.forms:
+            if form.instance.pk and form.instance.submissions.exists():
+                form.hand_clean_DELETE = lambda: None  # don't refuse: delete_existing retires it
+
+    def delete_existing(self, obj, commit=True):
+        if obj.submissions.exists():
+            self.retired.append(obj.name)
+            if commit:
+                SubmissionSlot.objects.filter(pk=obj.pk).update(retired=True)
+            return
+        super().delete_existing(obj, commit)
+
+
+class SlotInline(TabularInline):
     model = SubmissionSlot
+    formset = SlotFormSet
     extra = 0
     fields = ["name", "instructions", "required", "file_types", "max_size_mb", "order"]
     tab = True
+
+    def get_queryset(self, request):
+        return super().get_queryset(request).filter(retired=False)
 
 
 class EntryInline(TabularInline):
@@ -70,12 +95,13 @@ class TeamChoiceForm(forms.Form):
 
 @admin.register(Competition)
 class CompetitionAdmin(ModelAdmin):
-    list_display = ["tree_name", "season", "category", "status", "region_list", "starts_at", "entered", "submitted"]
+    list_display = ["name", "parent_link", "season", "category", "status", "region_list", "starts_at", "entered",
+                    "submitted"]
     list_filter = ["season", "category", "status", "regions"]
     search_fields = ["name"]
-    filter_horizontal = ["regions", "eligible_states"]
+    filter_horizontal = ["regions", "eligible_states", "graders"]
     inlines = [EntryInline, SlotInline]
-    readonly_fields = ["calendar_entry", "children_list", "entry_tools", "submission_overview"]
+    readonly_fields = ["calendar_entry", "children_list", "entry_tools", "reminder_tools", "submission_overview"]
     fieldsets = [
         ("Settings", {"fields": ["name", "season", "category", "parent", "status"]}),
         ("Who takes part", {
@@ -84,11 +110,13 @@ class CompetitionAdmin(ModelAdmin):
                            "another region moves the team there.",
             "fields": ["regions", "eligible_states", "entry_tools"],
         }),
+        ("Reminders", {"fields": ["reminder_tools"]}),
         ("Dates", {"fields": ["starts_at", "ends_at", "submissions_open_at", "deadline", "late_policy", "late_penalty"]}),
         ("Public calendar", {"fields": ["calendar_entry"]}),
         ("For teams", {"fields": ["instructions", "require_ai_disclosure"]}),
         ("Competitions under this one", {"fields": ["children_list"]}),
         ("Submissions", {"fields": ["submission_overview"]}),
+        ("Grading", {"fields": ["graders"]}),
     ]
 
     def _scope(self, request):
@@ -106,6 +134,8 @@ class CompetitionAdmin(ModelAdmin):
             path("<int:pk>/enter/", self.admin_site.admin_view(self.enter_view), name="competitions_competition_enter"),
             path("<int:pk>/advance/", self.admin_site.admin_view(self.advance_view),
                  name="competitions_competition_advance"),
+            path("<int:pk>/remind/", self.admin_site.admin_view(self.remind_view),
+                 name="competitions_competition_remind"),
             *super().get_urls(),
         ]
 
@@ -153,6 +183,13 @@ class CompetitionAdmin(ModelAdmin):
             scope = self._scope(request)
             regions = Region.objects.filter(active=True)
             kwargs["queryset"] = regions if scope is ALL_REGIONS else regions.filter(id__in=scope)
+        if db_field.name == "graders":
+            # Staff with the Grader role (they appear once they've signed in), and anyone already listed.
+            object_id = request.resolver_match.kwargs.get("object_id") if request.resolver_match else None
+            ids = {u.pk for u in User.objects.all() if has_role(u, Role.GRADER)}
+            if object_id:
+                ids |= set(User.objects.filter(graded_competitions=object_id).values_list("pk", flat=True))
+            kwargs["queryset"] = User.objects.filter(pk__in=ids).order_by("email")
         return super().formfield_for_manytomany(db_field, request, **kwargs)
 
     def formfield_for_foreignkey(self, db_field, request, **kwargs):
@@ -165,7 +202,7 @@ class CompetitionAdmin(ModelAdmin):
             kwargs["queryset"] = EventCategory.objects.filter(is_competition_type=True)
         field = super().formfield_for_foreignkey(db_field, request, **kwargs)
         if db_field.name == "parent":
-            field.label_from_instance = lambda c: f"{'— ' * c.depth}{c.name} ({c.season})"
+            field.label_from_instance = lambda c: f"{c.name} ({c.season})"
         return field
 
     def has_change_permission(self, request, obj=None):
@@ -179,6 +216,10 @@ class CompetitionAdmin(ModelAdmin):
 
     def save_related(self, request, form, formsets, change):
         super().save_related(request, form, formsets, change)
+        for formset in formsets:
+            for name in getattr(formset, "retired", []):
+                messages.info(request, f"{name} already has uploads, so it's removed from the competition instead "
+                                       "of deleted. Its uploads stay under Submissions.")
         competition = form.instance
         if self._scope(request) is not ALL_REGIONS and not competition.regions.exists():
             competition.regions.set(self._scope(request))
@@ -194,9 +235,9 @@ class CompetitionAdmin(ModelAdmin):
 
     # List ---------------------------------------------------------------------------------
 
-    @display(description="Competition", ordering="tree_path")
-    def tree_name(self, obj):
-        return format_html("{}{}", mark_safe("&mdash;&nbsp;" * obj.depth), obj.name)
+    @display(description="Part of", ordering="parent__name")
+    def parent_link(self, obj):
+        return obj.parent.name if obj.parent_id else "—"
 
     @display(description="Regions")
     def region_list(self, obj):
@@ -230,12 +271,13 @@ class CompetitionAdmin(ModelAdmin):
     def children_list(self, obj):
         if not obj.pk:
             return "—"
-        rows = [(reverse("admin:competitions_competition_change", args=[c.pk]), "— " * (c.depth - obj.depth - 1), c.name,
-                 c.category or "", c.entries.count()) for c in obj.descendants().select_related("category")]
+        rows = [(reverse("admin:competitions_competition_change", args=[c.pk]), c.name,
+                 c.category or "", "" if c.parent_id == obj.pk else f" · part of {c.parent.name}", c.entries.count())
+                for c in obj.descendants().select_related("category", "parent")]
         if not rows:
             return "None yet. Create one and pick this as its Part of."
         return format_html("<ul>{}</ul>", format_html_join(
-            "", "<li><a class='text-primary-600' href='{}'>{}{}</a> · {} · {} entered</li>", rows))
+            "", "<li><a class='text-primary-600' href='{}'>{}</a> · {}{} · {} entered</li>", rows))
 
     @display(description="Enter or advance teams")
     def entry_tools(self, obj):
@@ -252,7 +294,17 @@ class CompetitionAdmin(ModelAdmin):
                                      reverse("admin:competitions_competition_advance", args=[obj.pk]), obj.parent))
         return format_html_join(mark_safe(" · "), "{}", ((link,) for link in links)) or "Every team from its regions is entered."
 
-    @display(description="Who has submitted what")
+    @display(description="Remind teams")
+    def reminder_tools(self, obj):
+        if not obj.pk:
+            return "Save the competition first."
+        last = (f"Last sent {timezone.localtime(obj.reminded_at).strftime('%b %-d, %Y %-I:%M %p')}."
+                if obj.reminded_at else "None sent yet.")
+        return format_html(
+            "<a class='text-primary-600' href='{}'>Send a reminder</a> about its submissions, with your own "
+            "message. {}", reverse("admin:competitions_competition_remind", args=[obj.pk]), last)
+
+    @display(description="Team Submissions")
     def submission_overview(self, obj):
         if not obj.pk:
             return "Save the competition first."
@@ -336,6 +388,24 @@ class CompetitionAdmin(ModelAdmin):
                 return redirect("admin:competitions_competition_change", competition.pk)
         return self._page(request, competition, f"Advance teams: {competition} → {parent}",
                           "admin/competitions/competition/advance.html", form=form, parent=parent, plan=plan)
+
+    def remind_view(self, request, pk):
+        competition = self._managed(request, pk)
+        items = [(f"slot:{s.pk}", s.name) for s in competition.slots.filter(retired=False)]
+        if not items:
+            messages.warning(request, "This competition doesn't have any submission slots yet.")
+            return redirect("admin:competitions_competition_change", competition.pk)
+        if not competition.visible_to_teams:
+            messages.warning(request, "Teams can't see this competition's submissions while it's a draft.")
+        teams = Team.objects.filter(competition_entries__competition=competition)
+        return reminder_page(
+            self, request, title=f"Send a reminder: {competition}", items=items, teams=teams,
+            back_url=reverse("admin:competitions_competition_change", args=[competition.pk]),
+            intro=f"Emails teams entered in {competition}: the captain and coaches get the team's status for "
+                  "the submissions you pick, with the deadline and a link.",
+            subject=f"Reminder from {competition}",
+            on_sent=lambda: Competition.objects.filter(pk=competition.pk).update(reminded_at=timezone.now()),
+        )
 
 
 @admin.register(Submission)

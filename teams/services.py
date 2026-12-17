@@ -900,8 +900,8 @@ def checklist(team):
         items.insert(3, (label, not missing))
     from documents.services import missing_required  # documents builds on teams
 
-    from documents.models import DocumentType
-    if DocumentType.objects.filter(active=True, required=True).exists():
+    from documents.services import has_registration_documents
+    if has_registration_documents(team):
         missing_docs = missing_required(team)
         label = "Required documents uploaded"
         if missing_docs:

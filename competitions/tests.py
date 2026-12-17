@@ -18,7 +18,7 @@ from teams import services as team_services
 from teams.tests import registration, staff_user, west_organizer
 
 from . import services
-from .models import Competition, CompetitionEntry, Submission
+from .models import Competition, CompetitionEntry, Submission, SubmissionSlot
 
 PDF = b"%PDF-1.7\n%test\n"
 
@@ -166,6 +166,28 @@ class SubmitTests(CompetitionTestCase):
 
 
 class PageTests(CompetitionTestCase):
+    def test_no_upload_wording_once_every_slot_is_gone(self):
+        self.competition.instructions = "Submit your report as one PDF."
+        self.competition.save()
+        self.competition.slots.update(retired=True)
+        self.client.force_login(self.captain)
+        page = self.client.get(reverse("competitions:team_detail", args=[self.team.team_id, self.competition.pk]))
+        self.assertContains(page, "nothing to upload for this competition")
+        self.assertNotContains(page, "Submit your report")
+        self.assertNotContains(page, "Every upload is kept")
+        listing = self.client.get(reverse("competitions:team_list", args=[self.team.team_id]))
+        self.assertContains(listing, "nothing to upload for this competition")
+        # It says what the team still owes, or that it's all set.
+        from teams import services as team_services
+
+        outstanding = [label for label, done in team_services.checklist(self.team) if not done]
+        if outstanding:
+            self.assertContains(listing, "your team isn")
+            self.assertContains(listing, outstanding[0])
+        else:
+            self.assertContains(listing, "Your team is all set.")
+        self.assertContains(self.client.get(reverse("teams:dashboard")), "nothing to upload")
+
     def test_team_uploads_through_the_page(self):
         self.client.force_login(self.captain)
         self.assertContains(self.client.get(reverse("teams:dashboard")), "Western Regional")
@@ -238,9 +260,17 @@ class AdminTests(CompetitionTestCase):
         form = SlotFormSetHelper(self.competition)
         form.mark_deleted(self.report)
         response = self.client.post(reverse("admin:competitions_competition_change", args=[self.competition.pk]),
-                                    form.data)
-        self.assertContains(response, "protected related objects")
-        self.assertTrue(self.competition.slots.filter(pk=self.report.pk).exists())
+                                    form.data, follow=True)
+        self.assertContains(response, "already has uploads, so it")
+        self.report.refresh_from_db()
+        self.assertTrue(self.report.retired)  # kept, with its upload, but gone from the competition
+        self.assertTrue(Submission.objects.filter(slot=self.report).exists())
+        self.assertNotIn(self.report, [s.slot for s in services.slot_status(self.competition, self.team)])
+        empty = SubmissionSlot.objects.create(competition=self.competition, name="Spare")
+        form = SlotFormSetHelper(self.competition)
+        form.mark_deleted(empty)
+        self.client.post(reverse("admin:competitions_competition_change", args=[self.competition.pk]), form.data)
+        self.assertFalse(SubmissionSlot.objects.filter(pk=empty.pk).exists())  # no uploads: really deleted
 
     def test_retention_purge_deletes_submissions(self):
         from core.privacy import purge_season
@@ -268,7 +298,7 @@ class SlotFormSetHelper:
         self.data.update({"entries-TOTAL_FORMS": len(entries), "entries-INITIAL_FORMS": len(entries)})
         for i, e in enumerate(entries):
             self.data.update({f"entries-{i}-id": e.pk, f"entries-{i}-competition": c.pk, f"entries-{i}-team": e.team_id})
-        slots = list(c.slots.all())
+        slots = list(c.slots.filter(retired=False))
         self.slots = slots
         self.data.update({"slots-TOTAL_FORMS": len(slots), "slots-INITIAL_FORMS": len(slots)})
         for i, s in enumerate(slots):
@@ -355,7 +385,8 @@ class TreeTests(TreeCase):
         change = self.client.get(reverse("admin:competitions_competition_change", args=[self.competition.pk]))
         self.assertEqual(change.status_code, 200)
         self.assertNotContains(change, 'name="parent"')
-        self.assertNotContains(self.client.get(reverse("admin:competitions_competition_changelist")), "National Test")
+        listed = self.client.get(reverse("admin:competitions_competition_changelist")).context["cl"].result_list
+        self.assertNotIn(self.national, list(listed))  # named as Part of, but not listed itself
 
     def test_entries_only_from_its_regions(self):
         from django.core.exceptions import ValidationError as DjangoValidationError

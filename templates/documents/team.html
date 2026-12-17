@@ -6,7 +6,6 @@
   <p><strong>{{ team.school_name }}</strong> · Team ID <code>{{ team.team_id }}</code> · {{ team.region }}</p>
 </hgroup>
 {% if is_team_member %}<p><a href="{% url 'teams:dashboard' %}?team={{ team.team_id }}">← Back to Team Info</a></p>{% endif %}
-{% if roster_open.1 %}<p><small>{{ roster_open.1 }}</small></p>{% endif %}
 
 <article>
   {% include "documents/_slots.html" %}
@@ -15,15 +14,22 @@
 {% if can_upload and link_people %}
 <article>
   <header><hgroup><h2>Upload links for students</h2><p>Students don't need an account. Each link opens a page where that student uploads only their own documents. Links work for {{ link_days|default:30 }} days.</p></hgroup></header>
-  <ul>
-  {% for m in link_people %}
-    <li>
-      <form method="post" action="{% url 'documents:send_link' team.team_id m.pk %}" style="display:inline">{% csrf_token %}
-        {{ m.full_name }} <small>({{ m.email }})</small> <input type="submit" class="secondary outline" value="Email upload link">
-      </form>
-    </li>
-  {% endfor %}
-  </ul>
+  <div class="overflow-auto">
+  <table>
+    <tbody>
+    {% for m in link_people %}
+      <tr>
+        <td>{{ m.full_name }}<br><small>{{ m.email }}</small></td>
+        <td style="text-align:right">
+          <form method="post" action="{% url 'documents:send_link' team.team_id m.pk %}" style="margin:0">{% csrf_token %}
+            <button type="submit" class="secondary outline" style="margin:0;width:auto">Email upload link</button>
+          </form>
+        </td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
 </article>
 {% endif %}
 {% endblock %}

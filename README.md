@@ -16,7 +16,7 @@ links, and local staff accounts as an alternative to SSO.
 ### CCDC regionals
 
 The regionals are seeded by `core/migrations/0009_ccdc_defaults.py`, and each region's states are
-editable in **Admin → Season setup → Regions**. Registration suggests the regional from the school's
+editable in **Admin → Season → Regions**. Registration suggests the regional from the school's
 state.
 
 | Regional | States |
@@ -159,7 +159,7 @@ email already belongs to a team account is refused.
 
 ## Registration questions
 
-Administrators add extra questions under **Admin → Season setup → Registration
+Administrators add extra questions under **Admin → Season → Registration
 questions**, for example dietary restrictions. Each question:
 
 - is asked **once per team** or of **each person**. Person questions go to every
@@ -233,7 +233,7 @@ export is already in the import format, so you can edit it in a spreadsheet and 
 
 ## Documents (resumes, media releases)
 
-Administrators set up **Document types** under Season setup. A type is either
+Administrators set up **Document types** under Season. A type is either
 needed from each person (students, and optionally the coach) or once per team.
 It can be required, can include a blank form to download, and can be made
 visible to Viewers.

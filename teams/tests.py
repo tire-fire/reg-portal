@@ -426,7 +426,7 @@ class AdminPortalTeamTests(TestCase):
     def test_viewer_cannot_open_configuration(self):
         self.client.force_login(staff_user("view@wccomps.org", "circus-viewers"))
         self.assertEqual(self.client.get("/admin/core/teamstate/").status_code, 403)
-        self.assertNotContains(self.client.get("/admin/"), "Season setup")
+        self.assertNotContains(self.client.get("/admin/"), 'href="/admin/core/teamstate/"')
 
     def test_grader_and_team_user_kept_out(self):
         self.client.force_login(staff_user("grader@wccomps.org", "circus-graders"))
@@ -502,7 +502,8 @@ class AdminPortalTeamTests(TestCase):
         response = self.client.get("/admin/")
         self.assertContains(response, "Teams pending review")
         self.assertContains(response, f"{self.changelist}?season__id__exact=")
-        self.assertContains(response, "Season setup")
+        self.assertContains(response, 'href="/admin/core/teamstate/"')
+        self.assertContains(response, "Settings and Access")
         self.assertEqual(response.context["stats"][0]["value"], 2)  # both setUp teams are pending
 
     def test_dashboard_counts_follow_region_scope(self):
@@ -1523,3 +1524,15 @@ class DeleteTeamKeepsAuditTests(TestCase):
         self.assertEqual(self.client.get(reverse("admin:core_auditevent_change", args=[event.pk])).status_code, 200)
         timeline = self.client.get(reverse("admin:teams_team_change", args=[self.team.pk]))
         self.assertContains(timeline, "Did a thing.")
+
+
+class TeamDetailsPlacementTests(TestCase):
+    def test_team_questions_come_right_after_school(self):
+        from core.models import CustomField
+
+        CustomField.objects.create(label="T-shirt sizes", key="shirts", applies_to="team", field_type="text")
+        team = services.register_team(Season.current(), registration())
+        self.client.force_login(staff_user("admin@wccomps.org", "circus-admins"))
+        page = self.client.get(reverse("admin:teams_team_change", args=[team.pk])).content.decode()
+        self.assertLess(page.index("T-shirt sizes"), page.index("Payment status"))
+        self.assertLess(page.index("School name"), page.index("T-shirt sizes"))

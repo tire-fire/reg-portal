@@ -5,6 +5,10 @@
   <h1>{{ competition.name }}</h1>
   <p><strong>{{ team.school_name }}</strong> · Team ID <code>{{ team.team_id }}</code> · <a href="{% url 'competitions:team_list' team.team_id %}">All competitions</a></p>
 </hgroup>
+{% if not statuses %}
+{% if competition.starts_at %}<p>Competition: {{ competition.starts_at|date:"M j, Y g:i A" }}{% if competition.ends_at %} – {{ competition.ends_at|date:"M j, Y g:i A T" }}{% endif %}</p>{% endif %}
+{% include "competitions/_readiness.html" %}
+{% else %}
 <p>
   {% if competition.starts_at %}Competition: {{ competition.starts_at|date:"M j, Y g:i A" }}{% if competition.ends_at %} – {{ competition.ends_at|date:"M j, Y g:i A T" }}{% endif %}<br>{% endif %}
   {% if competition.deadline %}<strong>Submission deadline: {{ competition.deadline|date:"M j, Y g:i A T" }}</strong>{% endif %}
@@ -54,4 +58,5 @@
 </article>
 {% endfor %}
 <p><small>Every upload is kept, and the newest one counts. You'll get an email receipt for each upload. Uploads are kept privately and seen only by your team and the organizers. See the <a href="{% url 'privacy' %}">privacy policy</a>.</small></p>
+{% endif %}
 {% endblock %}

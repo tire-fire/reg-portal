@@ -593,3 +593,16 @@ class SiteUrlCacheTests(TestCase):
         with self.settings(ALLOWED_HOSTS=["example.test"]):
             portal.save()
             self.assertEqual(site_url(), "https://example.test")
+
+
+class AdminHelpTextTests(TestCase):
+    def test_no_hold_down_control_hint_on_multi_selects(self):
+        from django.urls import reverse
+
+        from teams.tests import staff_user
+
+        self.client.force_login(staff_user("admin@wccomps.org", "circus-admins"))
+        for name in ["admin:competitions_competition_add", "admin:core_event_add", "admin:accounts_rolemapping_add"]:
+            page = self.client.get(reverse(name))
+            self.assertEqual(page.status_code, 200)
+            self.assertNotContains(page, "Hold down")

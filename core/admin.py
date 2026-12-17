@@ -207,7 +207,9 @@ class RegionScheduleAdmin(CsvAdminMixin, ModelAdmin):
     """Deadlines and team rules per region. Region leaders edit their own regions."""
 
     csv_spec = RegionScheduleCsv
-    list_display = ["region", "season", "registration_opens", "registration_closes", "roster_deadline", "rules", "competitions", "link"]
+    list_display = ["region", "season", "registration_opens", "registration_closes", "roster_deadline", "rules",
+                    "documents", "competitions", "link"]
+    readonly_fields = ["reminder_tools"]
     list_filter = ["season", "region"]
     fieldsets = [
         (None, {"fields": ["season", "region"]}),
@@ -216,7 +218,56 @@ class RegionScheduleAdmin(CsvAdminMixin, ModelAdmin):
             "description": "Leave blank to use the portal defaults (Portal settings).",
             "fields": ["min_members", "max_members", "max_alternates", "max_graduates", "one_team_per_school", "min_coaches", "max_coaches"],
         }),
+        ("Reminders", {"fields": ["reminder_tools"]}),
     ]
+
+    def get_inlines(self, request, obj):
+        from documents.admin import DocumentRequirementInline
+
+        return [DocumentRequirementInline]
+
+    def get_urls(self):
+        from django.urls import path
+
+        return [
+            path("<int:pk>/remind/", self.admin_site.admin_view(self.remind_view), name="core_regionschedule_remind"),
+            *super().get_urls(),
+        ]
+
+    @admin.display(description="Documents")
+    def documents(self, obj):
+        return ", ".join(r.doc_type.name for r in obj.document_requirements.select_related("doc_type")) or "—"
+
+    @admin.display(description="Remind teams")
+    def reminder_tools(self, obj):
+        if not obj.pk:
+            return "Save the schedule first."
+        return format_html("<a class='text-primary-600' href='{}'>Send a reminder</a> about this region's documents, "
+                           "with your own message.", reverse("admin:core_regionschedule_remind", args=[obj.pk]))
+
+    def remind_view(self, request, pk):
+        from django.contrib import messages
+        from django.core.exceptions import PermissionDenied
+        from django.shortcuts import get_object_or_404, redirect
+
+        from documents.admin import reminder_page
+        from teams.models import Team
+
+        schedule = get_object_or_404(RegionSchedule.objects.select_related("region", "season"), pk=pk)
+        if not has_role(request.user, Role.ORGANIZER, schedule.region):
+            raise PermissionDenied
+        back = reverse("admin:core_regionschedule_change", args=[schedule.pk])
+        items = [(f"doc:{r.pk}", r.doc_type.name) for r in schedule.document_requirements.select_related("doc_type")]
+        if not items:
+            messages.warning(request, f"{schedule.region} doesn't ask for any documents yet (Documents requested).")
+            return redirect(back)
+        return reminder_page(
+            self, request, title=f"Send a reminder: {schedule}", items=items,
+            teams=Team.objects.filter(season=schedule.season, region=schedule.region), back_url=back,
+            intro=f"Emails {schedule.region} teams in {schedule.season}: the captain and coaches get the team's "
+                  "status for the documents you pick, with due dates and links.",
+            subject=f"Reminder from {schedule.region}",
+        )
 
     @admin.display(description="Team rules")
     def rules(self, obj):

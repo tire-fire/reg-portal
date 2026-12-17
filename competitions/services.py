@@ -195,10 +195,39 @@ def manageable_ids(user, competitions=None):
 
 
 def can_view_submissions(user, competition, team):
-    """The team's captain and coaches, Organizers for the team's region, and whoever manages the
-    competition (so a Regionals' organizers keep its uploads after a team advances to Nationals)."""
+    """The team's captain and coaches, Organizers for the team's region, whoever manages the
+    competition (so a Regionals' organizers keep its uploads after a team advances to Nationals).
+    Graders download current submissions through the grading page (see can_grade)."""
     return (bool(team_services.member_role_for(user, team)) or has_role(user, Role.ORGANIZER, team.region)
             or (competition is not None and can_manage(user, competition)))
+
+
+# Grading ----------------------------------------------------------------------------------
+
+
+def can_grade(user, competition):
+    """Its listed graders, or (if it lists none) Graders for one of its regions. Never drafts."""
+    if not getattr(user, "is_authenticated", False) or competition.status == Competition.Status.DRAFT:
+        return False
+    if competition.graders.exists():
+        return competition.graders.filter(pk=user.pk).exists()
+    scope = region_scope(user, Role.GRADER)
+    if scope is ALL_REGIONS:
+        return has_role(user, Role.GRADER)
+    return competition.regions.filter(pk__in=scope).exists()
+
+
+def grading_competitions(user):
+    if not has_role(user, Role.GRADER) and not Competition.objects.filter(graders=user).exists():
+        return []
+    candidates = Competition.objects.exclude(status=Competition.Status.DRAFT).select_related("season")
+    return [c for c in candidates if can_grade(user, c)]
+
+
+def grading_overview(competition):
+    """Like overview(), for graders: team IDs and current submissions only."""
+    slots, rows = overview(competition)
+    return slots, [(team.team_id, cells) for team, cells in rows]
 
 
 def can_submit(user, competition, team):
@@ -249,6 +278,8 @@ def submit(competition, team, slot, upload, *, actor, ai_used=None, ai_descripti
     """Store an upload as the team's current submission for the slot."""
     if slot.competition_id != competition.pk:
         raise ValidationError("That upload slot belongs to another competition.")
+    if slot.retired:
+        raise ValidationError("The organizers have removed that upload slot.")
     team_services.lock_seasons([team.season_id])
     allowed, message = can_submit(actor, competition, team)
     if not allowed:
@@ -312,7 +343,7 @@ def slot_status(competition, team):
         Submission.objects.filter(competition=competition, team=team).select_related("uploaded_by", "slot")
     )
     result = []
-    for slot in competition.slots.all():
+    for slot in competition.slots.filter(retired=False):
         mine = [s for s in uploads if s.slot_id == slot.pk]
         result.append(SlotStatus(slot, next((s for s in mine if s.is_current), None), mine))
     return result
@@ -324,7 +355,7 @@ def missing_required(competition, team):
 
 def overview(competition):
     """[(team, [current submission or None per slot])] for every eligible team."""
-    slots = list(competition.slots.all())
+    slots = list(competition.slots.filter(retired=False))
     current = {
         (s.team_id, s.slot_id): s
         for s in Submission.objects.filter(competition=competition, is_current=True)
