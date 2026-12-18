@@ -1,7 +1,9 @@
 {% extends "base.html" %}
+{% block title %}You're on the team · {{ portal_name }}{% endblock %}
 {% block content %}
-<article>
-  <header><h1>You're on the team</h1></header>
-  <p>{{ member.full_name }} has been added to <strong>{{ team.school_name }}</strong> (team <code>{{ team.team_id }}</code>). Your team captain or coach can change your details if anything is wrong.</p>
-</article>
+<section class="narrow">
+  <h1>You're on the team</h1>
+  <p>{{ member.full_name }} has been added to <strong>{{ team.school_name }}</strong> (team <code>{{ team.team_id }}</code>).</p>
+  <p>You don’t need to log in. Ask your captain or coach about required documents or changes to your details.</p>
+</section>
 {% endblock %}

@@ -192,20 +192,36 @@ def run(season, text, *, staff, commit=False, send_invites=True):
     except csv.Error as exc:
         raise ImportFileError(f"Could not read CSV. Check field sizes and quoting: {exc}") from exc
     results = []
+    candidates = []
+    for key, rows in groups.items():
+        result, reg = build(key, rows, season)
+        results.append(result)
+        if result.region and not has_role(staff, Role.ORGANIZER, result.region):
+            result.errors.insert(0, f"You can't add teams to {result.region}.")
+        elif reg is not None:
+            candidates.append((result, reg))
+
+    current = Season.objects.filter(pk=season.pk, is_current=True)
+    if not candidates:
+        if not current.exists():
+            raise TeamRuleError(PREVIEW_EXPIRED)
+        return results
+
     try:
         with transaction.atomic():
-            # Lock the previewed season before checking it is still current, and
-            # hold that lock for the whole batch so a season change can't race the writes.
-            season = Season.objects.select_for_update().filter(pk=season.pk, is_current=True).first()
+            # Recheck after screening and protect the batch, including preview writes.
+            season = current.select_for_update().first()
             if season is None:
                 raise TeamRuleError(PREVIEW_EXPIRED)
-            for key, rows in groups.items():
-                result, reg = build(key, rows, season)
-                results.append(result)
-                if result.region and not has_role(staff, Role.ORGANIZER, result.region):
-                    result.errors.insert(0, f"You can't add teams to {result.region}.")
-                    continue
-                if reg is None:
+            # Regions may have closed during screening or while we waited for the season.
+            region_ids = {reg.region.pk for _, reg in candidates}
+            active_regions = set(
+                Region.objects.select_for_update(no_key=True).filter(pk__in=region_ids, active=True)
+                .order_by("pk").values_list("pk", flat=True)
+            )
+            for result, reg in candidates:
+                if reg.region.pk not in active_regions:
+                    result.errors.append(f"{reg.region} is no longer available. Choose an active region.")
                     continue
                 try:
                     with transaction.atomic():

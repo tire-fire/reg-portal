@@ -35,7 +35,7 @@ def create_local_staff(email, *, full_name="", groups=(), send_email=True):
 
 
 def send_welcome(user):
-    send_system_email(
+    return send_system_email(
         user.email,
         "Your staff account",
         "staff_welcome",

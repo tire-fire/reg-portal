@@ -1,6 +1,5 @@
 from django import forms
 from django.contrib.auth import password_validation
-from django.urls import reverse
 from django.utils.html import format_html
 
 from core import custom_fields
@@ -8,7 +7,10 @@ from core.models import PresentationRole, Region
 from core.us_states import STATES as US_STATES
 
 from . import services
-from .models import Team
+from .models import Team, TeamMember
+
+TEAM_MEMBER_EMAIL_MAX_LENGTH = TeamMember._meta.get_field("email").max_length
+COACH_ROW_BATCH = 10
 
 SCHOOL_REGISTERED = (
     "A team from this school is already registered this season. If you're on that team, "
@@ -16,18 +18,30 @@ SCHOOL_REGISTERED = (
 )
 
 
-def email_error(problem):
-    """Turn a services.email_problem message into a form error, with a login link if useful."""
-    if problem == services.ACCOUNT_EXISTS:
-        return forms.ValidationError(
-            format_html(
-                'An account already exists for this email. <a href="{}?next={}">Log in</a> '
-                "first, then register your team.",
-                reverse("accounts:login"),
-                reverse("teams:register"),
-            )
-        )
-    return forms.ValidationError(problem)
+def _restore_registration_draft(form, data):
+    """Seed an unbound form from widget values without running its validators."""
+    for name, field in form.fields.items():
+        if not isinstance(field.widget, forms.PasswordInput):
+            form.initial[name] = field.widget.value_from_datadict(data, form.files, form.add_prefix(name))
+
+
+class _RegistrationFormSet(forms.BaseFormSet):
+    _draft_count = None
+
+    def restore_draft(self, data, *, additional=0):
+        try:
+            submitted = min(int(data.get(f"{self.prefix}-TOTAL_FORMS", 0)), self.absolute_max)
+        except ValueError:
+            submitted = 0
+        # Keep submitted rows if limits changed; only append rows up to the current limit.
+        self._draft_count = max(submitted, min(max(self.extra, submitted) + additional, self.max_num))
+        for form in self:
+            _restore_registration_draft(form, data)
+
+    def total_form_count(self):
+        if self._draft_count is not None:
+            return self._draft_count
+        return super().total_form_count()
 
 
 class RegistrationForm(forms.Form):
@@ -40,7 +54,7 @@ class RegistrationForm(forms.Form):
         help_text="Picked from your school's state. Staff may adjust it when they review your registration.",
     )
     captain_name = forms.CharField(label="Your name (team captain)", max_length=200)
-    captain_email = forms.EmailField(label="Your email")
+    captain_email = forms.EmailField(label="Your email", max_length=TEAM_MEMBER_EMAIL_MAX_LENGTH)
     captain_is_graduate = forms.BooleanField(label="I'm a graduate student", required=False)
     password = forms.CharField(
         widget=forms.PasswordInput(attrs={"autocomplete": "new-password"}),
@@ -56,10 +70,11 @@ class RegistrationForm(forms.Form):
         widget=forms.HiddenInput,
     )
 
-    def __init__(self, *args, season=None, user=None, open_regions=None, **kwargs):
+    def __init__(self, *args, season=None, user=None, open_regions=None, login_url, **kwargs):
         super().__init__(*args, **kwargs)
         self.season = season
         self.user = user
+        self.login_url = login_url
         # Only regions whose registration window is open right now.
         self.region_rules = dict(open_regions or [])
         self.fields["region"].queryset = Region.objects.filter(
@@ -105,8 +120,17 @@ class RegistrationForm(forms.Form):
     def clean_captain_email(self):
         email = self.cleaned_data["captain_email"].strip().lower()
         problem = services.email_problem(email, self.season, as_captain=True)
+        if problem == services.ACCOUNT_EXISTS:
+            raise forms.ValidationError(
+                format_html(
+                    'An account already exists for this email. <a href="{}">Log in</a> '
+                    "first, then register your team.",
+                    self.login_url,
+                ),
+                code="registration_email_conflict",
+            )
         if problem:
-            raise email_error(problem)
+            raise forms.ValidationError(problem, code="registration_email_conflict")
         return email
 
     @property
@@ -148,7 +172,11 @@ class RegistrationForm(forms.Form):
 
 class MemberForm(forms.Form):
     full_name = forms.CharField(label="Name", max_length=200, required=False)
-    email = forms.EmailField(required=False, widget=forms.EmailInput(attrs={"data-check": "member_email"}))
+    email = forms.EmailField(
+        required=False,
+        max_length=TEAM_MEMBER_EMAIL_MAX_LENGTH,
+        widget=forms.EmailInput(attrs={"data-check": "member_email"}),
+    )
     presentation_role = forms.ModelChoiceField(
         queryset=PresentationRole.objects.all(), required=False, label="Presentation role"
     )
@@ -221,6 +249,7 @@ class RegistrationCoachForm(forms.Form):
     email = forms.EmailField(
         label="Coach's email",
         required=False,
+        max_length=TEAM_MEMBER_EMAIL_MAX_LENGTH,
         widget=forms.EmailInput(attrs={"data-check": "coach_email"}),
         help_text="We'll email them an invitation to confirm.",
     )
@@ -246,10 +275,12 @@ def check_member_emails(form, members, coaches=()):
         email = member.cleaned_data["email"].strip().lower()
         problem = services.email_problem(email, form.season)
         if problem:
-            member.add_error("email", problem)
+            member.add_error("email", forms.ValidationError(problem, code="registration_email_conflict"))
             ok = False
         elif email in seen:
-            member.add_error("email", "This email is already used elsewhere on this form.")
+            member.add_error("email", forms.ValidationError(
+                "This email is already used elsewhere on this form.", code="registration_duplicate"
+            ))
             ok = False
         seen.add(email)
     return ok
@@ -257,7 +288,7 @@ def check_member_emails(form, members, coaches=()):
 
 class CoachForm(forms.Form):
     full_name = forms.CharField(label="Coach's name", max_length=200)
-    email = forms.EmailField(label="Coach's email")
+    email = forms.EmailField(label="Coach's email", max_length=TEAM_MEMBER_EMAIL_MAX_LENGTH)
 
 
 class AcceptInviteForm(forms.Form):

@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
+from django.db.models import Count, FilteredRelation, Q
 from django.urls import reverse
 from django.utils import timezone
 
@@ -52,7 +53,7 @@ def _eligible_state_ids(competition):
 def eligible_teams(competition):
     """Entered teams in a state that takes part."""
     return (
-        Team.objects.filter(competition_entries__competition=competition,
+        Team.objects.filter(competition_entries__competition=competition, season_id=competition.season_id,
                             state_id__in=_eligible_state_ids(competition))
         .select_related("region", "state")
         .distinct()
@@ -65,11 +66,27 @@ def is_eligible(competition, team):
 
 
 def competitions_for_team(team):
-    """Competitions the team can see: published or archived, and the team is entered."""
-    candidates = Competition.objects.filter(
-        entries__team=team, status__in=[Competition.Status.PUBLISHED, Competition.Status.ARCHIVED],
-    ).distinct()
-    return [c for c in candidates if team.state_id in _eligible_state_ids(c)]
+    """Published or archived competitions the team is entered in and eligible for."""
+    eligible = Q(eligible_states=team.state_id)
+    if team.state.slug in DEFAULT_STATES:
+        eligible |= Q(eligible_states__isnull=True)
+    return Competition.objects.filter(
+        eligible, entries__team=team, season_id=team.season_id,
+        status__in=[Competition.Status.PUBLISHED, Competition.Status.ARCHIVED],
+    )
+
+
+def competition_summaries(team):
+    """Count active slots and current uploads, without loading upload history."""
+    active_slot = Q(slots__retired=False)
+    return competitions_for_team(team).select_related("category").defer("instructions").annotate(
+        current_upload=FilteredRelation(
+            "slots__submissions",
+            condition=Q(slots__submissions__team_id=team.pk, slots__submissions__is_current=True),
+        ),
+        total=Count("slots", filter=active_slot),
+        uploaded=Count("current_upload", filter=active_slot),
+    )
 
 
 def teams_to_enter(competition):
@@ -232,14 +249,15 @@ def grading_overview(competition):
 
 
 def can_submit(user, competition, team, *, now=None):
-    """(allowed?, explanation). Staff may upload for a team even outside the window."""
-    if has_role(user, Role.ORGANIZER, team.region):
-        return True, ""
-    if not team_services.member_role_for(user, team):
+    """(allowed?, explanation). Staff may upload for participating teams outside the window."""
+    staff = has_role(user, Role.ORGANIZER, team.region)
+    if not staff and not team_services.member_role_for(user, team):
         return False, "Only the captain and coaches can submit."
+    if not competition.visible_to_teams:
+        return False, "This competition is no longer available to your team."
     if not is_eligible(competition, team):
         return False, "Your team isn't taking part in this competition."
-    return competition.window(now)
+    return (True, "") if staff else competition.window(now)
 
 
 # Uploads ------------------------------------------------------------------------------
@@ -292,7 +310,7 @@ def _validate_submission_actor(actor, competition, team, now, ai_used, ai_descri
 
 
 def submit(competition, team, slot, upload, *, actor, ai_used=None, ai_description="", now=None):
-    """Store an upload as the team's current submission for the slot."""
+    """Store an upload and mark it current if no newer upload was admitted."""
     now = timezone.now() if now is None else now
     if slot.competition_id != competition.pk:
         raise ValidationError("That upload slot belongs to another competition.")
@@ -304,17 +322,27 @@ def submit(competition, team, slot, upload, *, actor, ai_used=None, ai_descripti
     for chunk in upload.chunks():
         digest.update(chunk)
     upload.seek(0)
-    late = competition.is_late(now)
     with transaction.atomic():
         team_services.lock_seasons([team.season_id])
-        # The team may have changed or been deleted while the file was hashed.
+        # Recheck access and the slot before writing the file; hashing can take time.
         try:
-            team.refresh_from_db()
+            team.refresh_from_db(from_queryset=Team.objects.select_for_update(no_key=True))
         except Team.DoesNotExist as exc:
             raise TeamDeleted("This team no longer exists.") from exc
-        if SubmissionSlot.objects.filter(pk=slot.pk, retired=True).exists():
-            raise ValidationError("The organizers have removed that upload slot.")
+        try:
+            competition.refresh_from_db(from_queryset=Competition.objects.select_for_update(no_key=True))
+        except Competition.DoesNotExist as exc:
+            raise PermissionDenied("This competition is no longer available to your team.") from exc
         staff = _validate_submission_actor(actor, competition, team, now, ai_used, ai_description)
+        active_slot = SubmissionSlot.objects.select_for_update(no_key=True).filter(
+            pk=slot.pk, competition=competition, retired=False,
+        ).first()
+        if active_slot is None:
+            raise ValidationError("The organizers have removed that upload slot.")
+        if (active_slot.file_types, active_slot.max_size_mb) != (slot.file_types, slot.max_size_mb):
+            extension = validate_upload(upload, active_slot)
+        slot = active_slot
+        late = competition.is_late(now)
         # Admission order, not hashing speed, decides which version counts.
         # For equal timestamps the new row wins, matching Submission's -id tie-break.
         current = Submission.objects.filter(competition=competition, team=team, slot=slot, is_current=True)
@@ -363,14 +391,15 @@ class SlotStatus:
 
 
 def slot_status(competition, team):
-    uploads = list(
-        Submission.objects.filter(competition=competition, team=team).select_related("uploaded_by", "slot")
-    )
-    result = []
-    for slot in competition.slots.filter(retired=False):
-        mine = [s for s in uploads if s.slot_id == slot.pk]
-        result.append(SlotStatus(slot, next((s for s in mine if s.is_current), None), mine))
-    return result
+    statuses = {slot.pk: SlotStatus(slot, None, []) for slot in competition.slots.filter(retired=False)}
+    if statuses:
+        uploads = Submission.objects.filter(competition=competition, team=team, slot_id__in=statuses)
+        for submission in uploads.select_related("uploaded_by"):
+            status = statuses[submission.slot_id]
+            status.history.append(submission)
+            if submission.is_current:
+                status.current = submission
+    return list(statuses.values())
 
 
 def missing_required(competition, team):
@@ -382,6 +411,6 @@ def overview(competition):
     slots = list(competition.slots.filter(retired=False))
     current = {
         (s.team_id, s.slot_id): s
-        for s in Submission.objects.filter(competition=competition, is_current=True)
+        for s in Submission.objects.filter(competition=competition, is_current=True, slot__retired=False)
     }
     return slots, [(team, [current.get((team.pk, slot.pk)) for slot in slots]) for team in eligible_teams(competition)]

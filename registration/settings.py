@@ -8,6 +8,7 @@ variables win. Defaults are safe for local development only.
 
 import logging
 import os
+import sys
 from pathlib import Path
 
 import dj_database_url
@@ -141,6 +142,9 @@ if DATABASES["default"]["ENGINE"] == "django.db.backends.sqlite3":
     DATABASES["default"].setdefault("OPTIONS", {})["transaction_mode"] = "IMMEDIATE"
 
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
+
+# Large rosters post two fields per coach plus school, captain and member fields.
+DATA_UPLOAD_MAX_NUMBER_FIELDS = 2000
 
 
 # Authentication
@@ -307,11 +311,10 @@ UNFOLD = {
     "SITE_TITLE": f"{SITE_NAME} admin",
     "SITE_HEADER": SITE_NAME,
     "SITE_SUBHEADER": "Admin portal",
+    "STYLES": [_static("admin/css/portal.css")],
     "SITE_URL": "/",
-    **({
-        "SITE_ICON": _static(SITE_LOGO),
-        "SITE_FAVICONS": [{"rel": "icon", "href": _static(SITE_LOGO)}],
-    } if SITE_LOGO else {}),
+    "SITE_ICON": "core.context_processors.site_logo_url",
+    "SITE_FAVICONS": "core.context_processors.site_favicons",
     "ENVIRONMENT": "registration.admin_site.environment_label",
     "DASHBOARD_CALLBACK": "registration.admin_site.dashboard",
     "SHOW_VIEW_ON_SITE": False,
@@ -399,8 +402,14 @@ STATICFILES_DIRS = [BASE_DIR / "static"]
 STATIC_ROOT = Path(env("STATIC_ROOT", BASE_DIR / "staticfiles"))
 STORAGES = {
     "default": {"BACKEND": "django.core.files.storage.FileSystemStorage"},
-    "staticfiles": {"BACKEND": "whitenoise.storage.CompressedStaticFilesStorage"},
+    "staticfiles": {"BACKEND": "whitenoise.storage.CompressedManifestStaticFilesStorage"},
 }
+
+
+# A clean checkout has no manifest. Use production asset resolution when
+# collectstatic has run and allow Django's test client to render without it.
+if sys.argv[1:2] == ["test"] and not (STATIC_ROOT / "staticfiles.json").is_file():
+    STORAGES["staticfiles"]["BACKEND"] = "django.contrib.staticfiles.storage.StaticFilesStorage"
 
 
 # Uploaded documents (resumes, media releases). Kept outside the web root and

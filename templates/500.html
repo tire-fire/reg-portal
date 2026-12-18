@@ -1,0 +1,6 @@
+{% extends "error_base.html" %}
+{% block content %}
+    <h1>Something went wrong</h1>
+    <p>Try again in a few minutes. If you just submitted a form, check whether your changes were saved before submitting again.</p>
+    <a href="{% url 'home' %}">Return to the portal</a>
+{% endblock %}

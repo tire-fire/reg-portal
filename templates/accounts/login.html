@@ -1,27 +1,48 @@
 {% extends "base.html" %}
 {% block title %}Log in · {{ portal_name }}{% endblock %}
 {% block content %}
-<div class="grid">
-  <article>
-    <header><hgroup><h1>Log in</h1><p>Team captains and coaches</p></hgroup></header>
+<div class="account-login">
+  <section aria-labelledby="login-heading">
+    <header class="account-heading">
+      <h1 id="login-heading">Log in</h1>
+      <p>Team captains and coaches, enter your email and password.</p>
+      {% if oidc_enabled or local_staff or emergency_login %}<a class="staff-jump" href="#staff-login-heading">Staff sign-in</a>{% endif %}
+    </header>
     <form method="post">{% csrf_token %}
       {% include "form_fields.html" %}
       <input type="hidden" name="next" value="{{ next }}">
-      <button type="submit">Log in</button>
+      <div class="actions">
+        <button type="submit">Log in</button>
+        <a href="{% url 'accounts:password_reset' %}">Forgot your password?</a>
+      </div>
     </form>
-    <footer>
-      <a href="{% url 'accounts:password_reset' %}">Forgot your password?</a><br>
-      <small>{% if season and season.can_register %}New team? <a href="{% url 'teams:register' %}">Register here</a>. {% endif %}Coaches get an email invitation from their captain.</small>
-    </footer>
-  </article>
-  <article>
-    <header><hgroup><h2>Staff</h2><p>Organizers, graders and viewers</p></hgroup></header>
+    <div class="account-support">
+      {% if registration_available %}
+        <p>New team? <a href="{% url 'teams:register' %}">Register your team</a>.</p>
+      {% endif %}
+      <p>Invited as a coach or captain? Accept the invitation in your email first.</p>
+      <p>Joining as a team member? Ask your captain or coach for a private join link. No login is needed.</p>
+    </div>
+  </section>
+  <section class="account-staff-path" aria-labelledby="staff-login-heading">
+    <h2 id="staff-login-heading" tabindex="-1">Staff sign-in</h2>
+    <p>For administrators, organizers, graders and viewers.</p>
     {% if oidc_enabled %}
-      <a href="{% url 'oidc_authentication_init' %}?next={{ next|default:'/staff/'|urlencode }}" role="button" class="secondary">Sign in with SSO</a>
+      <p>Use your organization's single sign-on (SSO).</p>
+      <div class="actions">
+        <a href="{% url 'oidc_authentication_init' %}?next={{ staff_next|urlencode }}" class="button-link secondary outline">Sign in with SSO</a>
+      </div>
     {% endif %}
-    {% if local_staff or not oidc_enabled %}
-      <a href="#id_username" role="button" class="secondary{% if oidc_enabled %} outline{% endif %}">Login with Password</a>
+    {% if local_staff %}
+      <p>If you have a staff password for this portal, <a href="#id_username">use the password form</a>.</p>
+    {% elif not oidc_enabled %}
+      {% if emergency_login %}
+        <p class="notice">Only emergency administrator login is available. Other staff should contact their administrator.</p>
+      {% else %}
+        <p class="notice">Staff sign-in is unavailable. Contact your administrator.</p>
+      {% endif %}
     {% endif %}
-  </article>
+    {% if emergency_login %}<p><a href="#id_username">Emergency administrator login</a></p>{% endif %}
+  </section>
 </div>
 {% endblock %}

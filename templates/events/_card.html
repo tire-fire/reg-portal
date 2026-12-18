@@ -1,13 +1,10 @@
 {% load events %}
-<article>
-  <header>
-    {% if event.category %}{% include "teams/_status.html" with color=event.category.color label=event.category.name %}{% endif %}
-    {% if event.is_happening %}<mark>Happening now</mark>{% endif %}
-    <small>{% for r in event.regions.all %}{{ r }}{% if not forloop.last %}, {% endif %}{% empty %}All regions{% endfor %}</small>
-  </header>
-  <hgroup>
-    <h3><a href="{% url 'event_detail' event.pk %}">{{ event.title }}</a></h3>
-    <p>{{ event|event_when }}{% if event.location %} · {{ event.location }}{% endif %}</p>
-  </hgroup>
-  {% if event.summary %}<p>{{ event.summary }}</p>{% endif %}
+<article class="event-row">
+  <div class="day" aria-hidden="true">{{ event.starts_at|date:"M" }}<strong>{{ event.starts_at|date:"j" }}</strong></div>
+  <div>
+    <div class="event-meta">{% include "events/_meta.html" with event=event only %}</div>
+    <{{ heading }}><a href="{% url 'event_detail' event.pk %}{{ calendar_suffix }}">{{ event.title }}</a></{{ heading }}>
+    <p class="muted">{{ event|event_when }}{% if event.location %} · {{ event.location }}{% endif %}</p>
+    {% if event.summary %}<p>{{ event.summary }}</p>{% endif %}
+  </div>
 </article>

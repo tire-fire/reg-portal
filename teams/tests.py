@@ -7,12 +7,14 @@ from django.core import mail
 from django.core.cache import cache
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import connections, transaction
+from django.templatetags.static import static
 from django.test import TestCase, TransactionTestCase, override_settings, skipUnlessDBFeature
 from django.urls import reverse
 
 from accounts.models import RoleMapping, User
 from core.models import (
-    AuditEvent, PaymentPage, PortalSettings, PresentationRole, Region, Season, TeamState, TeamTransition,
+    AuditEvent, PaymentPage, PortalSettings, PresentationRole, Region, RegionSchedule, Season, TeamState,
+    TeamTransition,
 )
 
 from . import csv_import, services, team_ids
@@ -21,6 +23,7 @@ from .models import Team, TeamMember
 from .services import Registration, TeamRuleError
 
 PASSWORD = "correct-horse-battery-staple"
+OVERLONG_TEAM_EMAIL = f"{'a' * 64}@{'b' * 63}.{'c' * 63}.{'d' * 58}.edu"
 
 
 def registration(**overrides):
@@ -276,6 +279,32 @@ class RosterTests(TestCase):
         self.team.save()
         response = self.client.post(url, {"full_name": "Bob", "email": "bob@example.edu"})
         self.assertEqual(response.status_code, 403)
+
+    def test_team_form_back_links_match_the_actors_team_access(self):
+        from core.models import CustomField
+
+        team_id = self.team.team_id
+        CustomField.objects.create(key="hotel", label="Hotel", applies_to="team")
+        pages = (
+            ("member_add", (team_id,), "team-roster"),
+            ("member_edit", (team_id, self.team.captain.pk), "team-roster"),
+            ("coach_add", (team_id,), "team-roster"),
+            ("coach_change", (team_id, self.team.coach.pk), "team-roster"),
+            ("team_details", (team_id,), "team-details"),
+            ("payment", (team_id,), "team-payment"),
+        )
+        for user in (west_organizer(), self.captain):
+            self.client.force_login(user)
+            for name, args, section in pages:
+                with self.subTest(name=name, user=user.email):
+                    if user == self.captain:
+                        back = f"{reverse('teams:dashboard')}?team={team_id}#{section}"
+                    else:
+                        back = reverse("admin:teams_team_change", args=[self.team.pk])
+                    self.assertContains(
+                        self.client.get(reverse(f"teams:{name}", args=args)),
+                        f'class="back-link" href="{back}"',
+                    )
 
     def test_other_teams_cannot_edit(self):
         other = services.register_team(
@@ -545,6 +574,9 @@ class PaymentPageTests(TestCase):
 
 class RegisterViewTests(TestCase):
     def test_full_form(self):
+        TeamState.objects.filter(is_initial=True).update(team_label="Awaiting screening")
+        url = reverse("teams:register")
+        self.assertNotContains(self.client.get(url), "Registration starts as")
         data = {
             "school_name": "Lincoln University", "school_city": "Portland", "school_state": "OR",
             "region": Region.objects.get(code="western").id,
@@ -555,12 +587,15 @@ class RegisterViewTests(TestCase):
             "members-TOTAL_FORMS": "5", "members-INITIAL_FORMS": "0",
             "members-0-full_name": "Ann", "members-0-email": "ann@example.edu",
         }
-        response = self.client.post(reverse("teams:register"), data)
+        response = self.client.post(url, data)
         self.assertEqual(response.status_code, 302)
         team = Team.objects.get()
         self.assertEqual(len(team.roster), 2)
-        # Logged in as the captain afterwards.
-        self.assertContains(self.client.get(response["Location"]), team.team_id)
+        # Logged in as the captain afterwards and shown the configured team-facing status.
+        self.assertContains(
+            self.client.get(response["Location"]),
+            f"Team {team.team_id} created. Registration status: Awaiting screening.",
+        )
 
     def test_captain_only_registration_from_rendered_form(self):
         PortalSettings.objects.update(
@@ -636,20 +671,48 @@ class RegistrationValidationTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.context["coaches"][0].errors["email"], [services.EMAIL_TAKEN])
 
-    def test_existing_account_gets_login_link(self):
+    def test_login_links_keep_the_regional_registration_path(self):
+        region = Region.objects.get(code="western")
+        url = reverse("teams:register_region", args=[region.registration_code])
+        login_url = reverse("accounts:login", query={"next": url})
+        page = self.client.get(f"{url}?unrelated=1")
+        self.assertContains(page, f'href="{login_url}" id="registration-login"')
+        self.assertEqual(page.context["form"]["region"].initial, region.pk)
+
         User.objects.create_user(email="robin@example.edu", password=PASSWORD)
-        response = self.post()
+        response = self.client.post(url, self.form_data())
         self.assertContains(response, "An account already exists for this email.")
-        self.assertContains(response, f'href="{reverse("accounts:login")}?next=')
+        self.assertContains(response, f'<a href="{login_url}">Log in</a> first,')
+        self.assertContains(response, 'href="#id_captain_email"')
+
+    def test_summary_links_to_school_member_and_coach_errors(self):
+        response = self.post(school_name="", **{
+            "coaches-0-email": "",
+            "members-1-full_name": "Ann",
+            "members-1-email": "not-an-email",
+        })
+        self.assertContains(response, 'id="registration-errors" tabindex="-1"')
+        for target in ("id_school_name", "coaches-0-heading", "id_members-1-email"):
+            self.assertContains(response, f'href="#{target}"')
+            self.assertContains(response, f'id="{target}"')
+        self.assertContains(response, 'id="id_members-1-email_error"')
+        self.assertContains(response, "Enter both a name and an email")
 
     def test_taken_member_email_is_flagged_on_its_row(self):
         response = self.post(**{"members-1-full_name": "Ann", "members-1-email": "CAPTAIN@example.edu"})
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.context["members"][1].errors["email"], [services.EMAIL_TAKEN])
 
-    def test_repeated_email_on_form(self):
-        response = self.post(**{"members-0-full_name": "Sam again", "members-0-email": "sam@example.edu"})
+    def test_duplicate_summary_entry_is_separate_from_taken_email(self):
+        response = self.post(**{
+            "members-0-full_name": "Sam again", "members-0-email": "SAM@example.edu",
+            "members-1-full_name": "Existing coach", "members-1-email": "coach@example.edu",
+        })
+        self.assertContains(response, '<li data-duplicate><a href="#id_members-0-email">')
+        self.assertContains(response, '<li data-email-conflict><a href="#id_members-1-email">')
+        self.assertContains(response, 'id="id_members-1-email_error"')
         self.assertIn("already used elsewhere", response.context["members"][0].errors["email"][0])
+        self.assertEqual(response.context["members"][1].errors["email"], [services.EMAIL_TAKEN])
 
     def test_coach_same_as_captain(self):
         response = self.post(**{"coaches-0-email": "robin@example.edu"})
@@ -775,13 +838,15 @@ class CustomFieldTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertIn("cf_dietary", response.context["members"].forms[0].errors)
         self.assertFalse(response.context["members"].forms[1].errors)
+        self.assertContains(response, 'href="#id_members-0-cf_dietary"')
+        self.assertContains(response, 'id="id_members-0-cf_dietary"')
 
     def test_checklist_reports_missing_answers(self):
         team = services.register_team(Season.current(), registration())
-        labels = [label for label, done in services.checklist(team) if not done]
+        labels = [label for _, label, done in services.checklist(team) if not done]
         self.assertTrue(any("Needs a hotel" in label for label in labels))
         services.update_team_answers(team, {"hotel": "no"})
-        labels = [label for label, done in services.checklist(team) if not done]
+        labels = [label for _, label, done in services.checklist(team) if not done]
         self.assertFalse(any("Registration questions" in label for label in labels))
 
     def test_member_edit_and_team_details(self):
@@ -1139,7 +1204,7 @@ def set_coach_rules(min_coaches, max_coaches):
 
 
 class RegisterPageRowsTests(TestCase):
-    """Members and coaches are added one block at a time with buttons."""
+    """Coach rows are usable without JS; buttons can add either kind of row."""
 
     def form_data(self, coaches=(), members=(), **overrides):
         data = {
@@ -1160,15 +1225,140 @@ class RegisterPageRowsTests(TestCase):
     def post(self, **kwargs):
         return self.client.post(reverse("teams:register"), self.form_data(**kwargs))
 
-    def test_page_starts_with_one_coach_block_and_no_member_blocks(self):
+    def test_page_renders_coach_rows_without_javascript(self):
+        set_coach_rules(2, 2)
         response = self.client.get(reverse("teams:register"))
-        self.assertContains(response, "+ Add team member")
-        self.assertContains(response, "+ Add coach")
-        self.assertEqual(response.context["members"].total_form_count(), 0)
-        self.assertEqual(response.context["coaches"].total_form_count(), 1)
-        # The empty blocks the buttons copy carry the member questions.
-        self.assertContains(response, 'id="members-template"')
-        self.assertContains(response, "members-__prefix__-full_name")
+        self.assertContains(response, 'name="coaches-0-email"')
+        self.assertContains(response, 'name="coaches-1-email"')
+        self.assertContains(response, 'name="coaches-TOTAL_FORMS" value="2"')
+        self.assertNotContains(response, 'name="members-0-email"')
+
+    def test_high_required_limit_in_another_region_does_not_expand_initial_rows(self):
+        set_coach_rules(1, 2)
+        region = Region.objects.get(code="southwest")
+        RegionSchedule.objects.update_or_create(
+            season=Season.current(), region=region, defaults={"min_coaches": 500, "max_coaches": 500},
+        )
+        page = self.client.get(reverse("teams:register"))
+        self.assertContains(page, 'name="coaches-TOTAL_FORMS" value="10"')
+        self.assertNotContains(page, 'name="coaches-499-email"')
+        total = page.context["coaches"].total_form_count()
+        response = self.post(coaches=[("Sam", "sam@example.edu")] + [("", "")] * (total - 1))
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual([coach.email for coach in Team.objects.get().coaches], ["sam@example.edu"])
+
+    def test_can_expand_high_optional_limit_without_creating_or_losing_entered_rows(self):
+        set_coach_rules(1, 500)
+        rows = [(f"Coach {i}", f"coach{i}@example.edu") for i in range(12)]
+        expanded = self.post(coaches=rows, add_coach_rows="1")
+        self.assertContains(expanded, 'name="coaches-TOTAL_FORMS" value="22"')
+        self.assertContains(expanded, 'name="coaches-11-email" value="coach11@example.edu"')
+        self.assertFalse(Team.objects.exists())
+
+        invalid = self.post(coaches=rows, school_name="")
+        self.assertContains(invalid, 'name="coaches-TOTAL_FORMS" value="12"')
+        self.assertContains(invalid, 'name="coaches-11-email" value="coach11@example.edu"')
+        self.assertEqual(self.post(coaches=rows).status_code, 302)
+        self.assertCountEqual([coach.email for coach in Team.objects.get().coaches], [email for _, email in rows])
+
+    def test_school_acknowledgment_stays_editable_when_adding_coach_rows(self):
+        set_coach_rules(1, 30)
+        PortalSettings.objects.filter(pk=1).update(one_team_per_school=False)
+        services.register_team(Season.current(), registration())
+        data = self.form_data(school_name="Lincoln University", coaches=[("Sam", "sam@example.edu")])
+        url = reverse("teams:register")
+        warning = self.client.post(url, data)
+        self.assertContains(warning, 'name="another_team_shown"')
+        for checked in (False, True):
+            draft = {**data, "another_team_shown": "1", "add_coach_rows": "1"}
+            if checked:
+                draft["another_team"] = "on"
+            response = self.client.post(url, draft)
+            self.assertContains(response, 'type="checkbox" name="another_team"')
+            self.assertEqual(bool(response.context["form"]["another_team"].value()), checked)
+            self.assertNotContains(response, 'id="registration-errors"')
+        self.assertEqual(Team.objects.count(), 1)
+
+    def test_expanding_coach_rows_round_trips_invalid_draft_without_errors_or_passwords(self):
+        from core.models import CustomField
+
+        set_coach_rules(1, 30)
+        PortalSettings.objects.filter(pk=1).update(max_alternates=1, max_graduates=2)
+        CustomField.objects.create(
+            label="Diet", key="diet", applies_to="person", field_type="multi", choices="Vegan\nKosher",
+        )
+        western = Region.objects.get(code="western")
+        southwest = Region.objects.get(code="southwest")
+        url = reverse("teams:register_region", args=[western.registration_code])
+        data = self.form_data(
+            coaches=[("Sam", "")],
+            members=[("Ann", "not-an-email")],
+            school_name="",
+            region=southwest.pk,
+            another_team="on",
+            captain_is_graduate="on",
+            password="unsubmitted-password",
+            password_confirm="different-password",
+            **{"members-0-is_alternate": "on", "members-0-is_graduate": "on",
+               "members-0-cf_diet": ["Vegan", "Kosher"]},
+        )
+
+        expanded = self.client.post(url, {**data, "add_coach_rows": "1"})
+        self.assertContains(expanded, 'name="coaches-TOTAL_FORMS" value="20"')
+        self.assertContains(expanded, 'name="coaches-0-full_name" value="Sam"')
+        self.assertContains(expanded, 'name="members-TOTAL_FORMS" value="1"')
+        self.assertContains(expanded, 'name="members-0-email" value="not-an-email"')
+        self.assertContains(expanded, 'name="another_team" value="on"')
+        self.assertContains(expanded, f'<option value="{southwest.pk}" selected>')
+        html = expanded.content.decode()
+        for field in ("captain_is_graduate", "members-0-is_alternate", "members-0-is_graduate"):
+            self.assertRegex(html, rf'<input[^>]+name="{field}"[^>]+\bchecked\b')
+        for choice in ("Vegan", "Kosher"):
+            self.assertRegex(html, rf'<input[^>]+name="members-0-cf_diet" value="{choice}"[^>]+\bchecked\b')
+        for unwanted in ('id="registration-errors"', 'class="field-error"', "aria-invalid=",
+                         "Enter both a name and an email", "unsubmitted-password", "different-password"):
+            self.assertNotContains(expanded, unwanted)
+        self.assertFalse(Team.objects.exists())
+
+        submitted = self.client.post(url, {**data, "coaches-TOTAL_FORMS": "20"})
+        for target in ("id_school_name", "id_password_confirm", "coaches-0-heading", "id_members-0-email"):
+            self.assertContains(submitted, f'href="#{target}"')
+        self.assertNotContains(submitted, "unsubmitted-password")
+        self.assertNotContains(submitted, "different-password")
+        self.assertFalse(Team.objects.exists())
+
+    def test_overlong_captain_coach_and_member_emails_are_field_errors(self):
+        response = self.post(
+            captain_email=OVERLONG_TEAM_EMAIL,
+            coaches=[("Sam", OVERLONG_TEAM_EMAIL)],
+            members=[("Ann", OVERLONG_TEAM_EMAIL)],
+        )
+        error = "Ensure this value has at most 254 characters (it has 255)."
+        self.assertFormError(response.context["form"], "captain_email", error)
+        self.assertFormError(response.context["coaches"][0], "email", error)
+        self.assertFormError(response.context["members"][0], "email", error)
+        self.assertFalse(Team.objects.exists())
+
+    def test_short_submission_can_add_required_coach_on_retry_without_js(self):
+        set_coach_rules(2, 2)
+        url = reverse("teams:register")
+        data = self.form_data(coaches=[("Sam", "sam@example.edu")])
+        response = self.client.post(url, data)
+        self.assertContains(response, 'href="#coaches-heading"')
+        self.assertContains(response, 'name="coaches-0-email" value="sam@example.edu"')
+        self.assertContains(response, 'name="coaches-1-email"')
+        total = re.search(r'name="coaches-TOTAL_FORMS" value="(\d+)"', response.content.decode())[1]
+
+        response = self.client.post(url, {
+            **data,
+            "coaches-TOTAL_FORMS": total,
+            "coaches-1-full_name": "Pat",
+            "coaches-1-email": "pat@example.edu",
+        })
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual([coach.email for coach in Team.objects.get().coaches], [
+            "sam@example.edu", "pat@example.edu",
+        ])
 
     def test_two_coaches_are_both_invited(self):
         with self.captureOnCommitCallbacks(execute=True):
@@ -1201,7 +1391,7 @@ class RegisterPageRowsTests(TestCase):
         team = Team.objects.get()
         self.assertEqual(team.coaches, [])
         # No coach to verify, so the captain alone completes verification.
-        labels = [label for label, _ in services.checklist(team)]
+        labels = [label for _, label, _ in services.checklist(team)]
         self.assertFalse(any("Coach" in label for label in labels))
 
     def test_half_filled_coach_row(self):
@@ -1257,7 +1447,7 @@ class CoachRulesTests(TestCase):
         services.add_coach(self.team, full_name="Extra", email="extra@example.edu")
         team = Team.objects.get(pk=self.team.pk)
         self.assertFalse(services.all_verified(team))
-        self.assertIn(("Coach emails verified (1 of 2)", False), services.checklist(team))
+        self.assertIn(("invite", "Coach emails verified (1 of 2)", False), services.checklist(team))
 
     def test_change_a_specific_coach(self):
         extra = services.add_coach(self.team, full_name="Extra", email="extra@example.edu")
@@ -1277,6 +1467,50 @@ class CoachRulesTests(TestCase):
         self.assertContains(response, "Cory Coach")
         self.assertContains(response, "Extra Coach")
         self.assertNotContains(response, ">Add coach<")  # at the limit
+
+
+class CoachRecoveryTests(TestCase):
+    def test_recover_from_multiple_declines_one_coach_at_a_time(self):
+        set_coach_rules(4, 4)
+        team = services.register_team(Season.current(), registration(coaches=(
+            ("Second Coach", "second@example.edu"), ("Third Coach", "third@example.edu"),
+            ("Fourth Coach", "fourth@example.edu"),
+        )))
+        original, to_replace, to_reinvite, abandoned = team.coaches
+        for coach in (original, to_replace, to_reinvite, abandoned):
+            services.decline_coach_invite(coach)
+
+        services.mark_verified(team.captain)
+        captain = team.captain.user
+        added = services.add_coach(team, full_name="New Coach", email="new@example.edu", actor=captain)
+        with self.assertRaisesMessage(TeamRuleError, "at least 4 coaches"):
+            services.remove_coach(added)
+        services.mark_verified(added)
+        self.assertFalse(services.all_verified(team))
+        self.assertIn(("coach", "Coaches: 1 (minimum 4)", False), services.checklist(team))
+
+        with self.captureOnCommitCallbacks(execute=True):
+            replacement = services.change_coach(
+                team, old=to_replace, full_name="Replacement", email="replacement@example.edu", actor=captain,
+            )
+            services.resend(to_reinvite, actor=captain)
+        self.assertEqual([m.to[0] for m in mail.outbox], [replacement.email, to_reinvite.email])
+        # All three recovery paths succeeded below the minimum. Fill the final slot.
+        services.resend(original, actor=captain)
+
+        extra = {"full_name": "Extra", "email": "extra@example.edu", "actor": captain}
+        with self.assertRaisesMessage(TeamRuleError, "at most 4 coaches"):
+            services.add_coach(team, **extra)
+        with self.assertRaisesMessage(TeamRuleError, "at most 4 coaches"):
+            services.change_coach(team, old=abandoned, **extra)
+        with self.assertRaisesMessage(TeamRuleError, "at most 4 coaches"):
+            services.resend(abandoned, actor=captain)
+
+        for coach in (replacement, to_reinvite, original):
+            services.mark_verified(coach)
+        team.refresh_from_db()
+        self.assertTrue(services.all_verified(team))
+        self.assertIsNotNone(team.ready_notified_at)
 
 
 class JoinLinkTests(TestCase):
@@ -1446,7 +1680,7 @@ class DoubleSubmitTests(TestCase):
 
     def test_pages_block_a_second_submit(self):
         response = self.client.get(reverse("teams:register"))
-        self.assertContains(response, "js/forms.js")
+        self.assertContains(response, static("js/forms.js"))
 
 
 class RegionPaymentPageTests(TestCase):

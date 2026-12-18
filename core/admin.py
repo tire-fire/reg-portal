@@ -2,7 +2,7 @@ from django import forms
 from django.contrib import admin
 from django.core.exceptions import ValidationError
 from django.db import transaction
-from django.db.models import Count, Q
+from django.db.models import Count, Prefetch, Q, prefetch_related_objects
 from django.urls import reverse
 from django.utils.html import format_html
 from unfold.admin import ModelAdmin, TabularInline
@@ -107,11 +107,9 @@ class RegionAdmin(CsvAdminMixin, ModelAdmin):
 
     @admin.display(description="")
     def edit(self, obj):
-        from django.urls import reverse
-
         return format_html(
             '<a href="{}" class="border border-base-200 rounded-default px-3 py-1.5 font-medium '
-            'text-primary-600 hover:bg-base-50 whitespace-nowrap">Edit</a>',
+            'portal-link whitespace-nowrap">Edit</a>',
             reverse("admin:core_region_change", args=[obj.pk]),
         )
 
@@ -236,13 +234,13 @@ class RegionScheduleAdmin(CsvAdminMixin, ModelAdmin):
 
     @admin.display(description="Documents")
     def documents(self, obj):
-        return ", ".join(r.doc_type.name for r in obj.document_requirements.select_related("doc_type")) or "—"
+        return ", ".join(r.doc_type.name for r in obj.document_requirements.all()) or "—"
 
     @admin.display(description="Remind teams")
     def reminder_tools(self, obj):
         if not obj.pk:
             return "Save the schedule first."
-        return format_html("<a class='text-primary-600' href='{}'>Send a reminder</a> about this region's documents, "
+        return format_html("<a class='portal-link' href='{}'>Send a reminder</a> about this region's documents, "
                            "with your own message.", reverse("admin:core_regionschedule_remind", args=[obj.pk]))
 
     def remind_view(self, request, pk):
@@ -269,25 +267,39 @@ class RegionScheduleAdmin(CsvAdminMixin, ModelAdmin):
             subject=f"Reminder from {schedule.region}",
         )
 
+    def get_changelist_instance(self, request):
+        from documents.models import DocumentRequirement
+
+        listing = super().get_changelist_instance(request)
+        if listing.result_list:
+            defaults = PortalSettings.load()
+            for schedule in listing.result_list:
+                schedule.portal_defaults = defaults
+            events = Event.objects.filter(category__name__in=["Qualifier", "Wildcard", "Regional"]).select_related(
+                "category"
+            ).only("starts_at", "ends_at", "all_day", "category__name")
+            prefetch_related_objects(
+                listing.result_list,
+                Prefetch("region__events", queryset=events, to_attr="competition_dates"),
+                Prefetch("document_requirements", queryset=DocumentRequirement.objects.select_related("doc_type")),
+            )
+        return listing
+
     @admin.display(description="Team rules")
     def rules(self, obj):
         from .rules import rules_for
 
-        return rules_for(obj.season, obj.region, schedule=obj).summary()
+        return rules_for(obj.season, obj.region, schedule=obj, portal=obj.portal_defaults).summary()
 
     @admin.display(description="Registration link")
     def link(self, obj):
         return registration_link(obj.region)
 
-    @admin.display(description="Qualifiers & regionals")
+    @admin.display(description="Qualifiers, wildcards & regionals")
     def competitions(self, obj):
-        """This region's qualifier and regional dates from the events calendar."""
         from .templatetags.events import event_when
 
-        events = Event.objects.filter(
-            regions=obj.region, category__name__in=["Qualifier", "Regional"]
-        ).select_related("category")
-        return "; ".join(f"{e.category.name} {event_when(e)}" for e in events) or "—"
+        return "; ".join(f"{e.category.name} {event_when(e)}" for e in obj.region.competition_dates) or "—"
 
     def _scope(self, request):
         return region_scope(request.user, Role.ORGANIZER)
@@ -494,7 +506,7 @@ class EventAdmin(CsvAdminMixin, ModelAdmin):
         competition = obj.linked_competition
         if competition is None:
             return "–"
-        return format_html('<a class="text-primary-600" href="{}">{}</a>',
+        return format_html('<a class="portal-link" href="{}">{}</a>',
                            reverse("admin:competitions_competition_change", args=[competition.pk]), competition)
 
     def save_related(self, request, form, formsets, change):

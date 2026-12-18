@@ -1,7 +1,12 @@
 {% extends "base.html" %}
+{% block title %}Upload link unavailable · {{ portal_name }}{% endblock %}
 {% block content %}
-<article>
-  <header><h1>This link doesn't work</h1></header>
-  <p>Upload links expire after a while, and stop working if your email on the team changes. Ask your team captain or coach to send you a new one.</p>
-</article>
+<section class="narrow" aria-labelledby="invalid-upload-link">
+  <h1 id="invalid-upload-link">This upload link doesn't work</h1>
+  {% if request.method == "POST" %}
+  {% include "uploads/_error.html" with target_error="This upload link is no longer valid." only %}
+  {% endif %}
+  <p>Ask your team captain or coach to email you a new upload link.</p>
+  <p class="muted">Upload links expire and stop working when the email address on your team roster changes.</p>
+</section>
 {% endblock %}

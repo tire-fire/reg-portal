@@ -7,6 +7,7 @@ request for that type, except a request with its own form: that needs an upload 
 which stays with the team (under that region) if the team moves, e.g. to Nationals.
 """
 
+import os
 import uuid
 from pathlib import Path
 
@@ -34,23 +35,43 @@ def get_private_storage():
 
 
 class PendingFileDeletion(models.Model):
-    """Private upload paths are unique and never reused. Retain until unlink succeeds."""
+    """Private upload paths are unique and never reused; unlink them after commit."""
 
     name = models.CharField(max_length=255, primary_key=True)
 
     @classmethod
+    def schedule_for_delete(cls, sender, instance, field, using):
+        # The collector may have loaded this row before another delete committed.
+        # Lock and read the live path before touching the queue; the collector
+        # holds the lock through deletion and commits both changes together.
+        name = (
+            sender._base_manager.using(using).select_for_update()
+            .filter(pk=instance.pk).order_by("pk").values_list(field, flat=True).first()
+        )
+        cls.schedule(name, using)
+
+    @classmethod
     def schedule(cls, file, using):
         if file:
-            pending, created = cls.objects.using(using).get_or_create(name=file.name)
+            pending, created = cls.objects.using(using).get_or_create(name=str(file))
             if created:
                 transaction.on_commit(pending.remove_file, using=using, robust=True)
 
-    def remove_file(self):
-        # FileSystemStorage treats ENOENT as success even if the volume is offline.
-        # These uploads create their parent directories; deletion never removes them.
-        Path(private_storage.path(self.name)).parent.stat()
-        private_storage.delete(self.name)
-        self.delete()
+    def remove_file(self, *, confirm_storage_online=False):
+        using = self._state.db
+        with transaction.atomic(using=using):
+            # Claim with a write on both SQLite and PostgreSQL. An unlink failure
+            # rolls back the claim; a competing retry sees zero rows after success.
+            deleted, _ = PendingFileDeletion.objects.using(using).filter(pk=self.pk).delete()
+            if not deleted:
+                return
+            try:
+                Path(private_storage.path(self.name)).unlink()
+            except FileNotFoundError:
+                if not confirm_storage_online:
+                    raise
+                # Resolving "." requires search access to the root as a directory.
+                os.stat(os.path.join(private_storage.location, "."))
 
 
 def document_path(instance, filename):

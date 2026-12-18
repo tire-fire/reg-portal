@@ -1,7 +1,5 @@
 {% extends 'admin/base.html' %}
-{% load i18n unfold %}
-
-{# Card dashboard for the configuration index. Built only from Unfold components and its Tailwind classes. #}
+{% load i18n %}
 
 {% block title %}{{ title }} | {{ site_title|default:_('Django site admin') }}{% endblock %}
 
@@ -10,37 +8,52 @@
 {% endblock %}
 
 {% block content %}
-<div class="flex flex-col gap-8">
-    {% if season %}{% component "unfold/components/text.html" %}Team counts are for the {{ season }} season.{% endcomponent %}{% endif %}
-    <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-6">
-        {% for stat in stats %}
-            {% component "unfold/components/card.html" with href=stat.href %}
-                <div class="flex flex-row items-center gap-4">
-                    {# Icon square like Unfold's card titles, in gray so counts stand apart from the red menu cards. #}
-                    <div class="border border-base-600 bg-base-500 flex items-center h-[38px] justify-center rounded-default text-white w-[38px] dark:border-base-400">
-                        <span class="material-symbols-outlined">{{ stat.icon }}</span>
-                    </div>
-                    <div class="flex flex-col">
-                        {% component "unfold/components/text.html" %}{{ stat.label }}{% endcomponent %}
-                        {% component "unfold/components/title.html" %}{{ stat.value }}{% endcomponent %}
-                    </div>
-                </div>
-            {% endcomponent %}
-        {% endfor %}
-    </div>
+<div class="portal-page portal-dashboard">
+    <section aria-labelledby="portal-overview">
+        <h2 class="portal-display" id="portal-overview">Overview</h2>
+        {% if not season %}
+            <p class="portal-muted mt-1">Counts include all seasons. {% if perms.core.change_season %}<a class="portal-link" href="{% url 'admin:core_season_changelist' %}">Set a current season</a> before registering or importing teams.{% else %}An administrator needs to set the current season before teams can register.{% endif %}</p>
+        {% elif no_teams %}
+            <p class="portal-muted mt-1">No teams are visible to you for {{ season }}.
+                {% if can_add_teams %}<a class="portal-link" href="{% url 'admin:teams_team_add' %}">Add a team</a> or <a class="portal-link" href="{% url 'admin:teams_team_import_csv' %}">import teams from CSV</a>.{% endif %}
+            </p>
+        {% else %}
+            <p class="portal-muted mt-1">Team counts are for the {{ season }} season.</p>
+        {% endif %}
+        <ul class="portal-stats">
+            {% for stat in stats %}
+                <li>
+                    <a href="{{ stat.href }}">
+                        <strong>{{ stat.value }}</strong>
+                        <span>{{ stat.label }}</span>
+                    </a>
+                </li>
+            {% endfor %}
+        </ul>
+    </section>
 
-    <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-6">
-        {% for section in sections %}
-            {% component "unfold/components/card.html" with title=section.title title_icon=section.items.0.icon %}
-                <div class="flex flex-col gap-3">
-                    {% for item in section.items %}
-                        {% component "unfold/components/link.html" with href=item.link icon=item.icon %}{{ item.title }}{% endcomponent %}
-                    {% endfor %}
-                </div>
-            {% endcomponent %}
-        {% endfor %}
+    <div class="portal-directory">
+        <nav aria-labelledby="portal-directory">
+            <h2 class="portal-display" id="portal-directory">Administration</h2>
+            <div class="portal-directory-groups">
+                {% for section in sections %}
+                    <section class="portal-section">
+                        <h3 class="portal-heading">{{ section.title }}</h3>
+                        <ul>
+                            {% for item in section.items %}
+                                <li>
+                                    <a href="{{ item.link }}">
+                                        <span class="material-symbols-outlined" aria-hidden="true">{{ item.icon }}</span>
+                                        {{ item.title }}
+                                    </a>
+                                </li>
+                            {% endfor %}
+                        </ul>
+                    </section>
+                {% endfor %}
+            </div>
+        </nav>
+        {% include "unfold/helpers/history.html" %}
     </div>
-
-    {% include "unfold/helpers/history.html" %}
 </div>
 {% endblock %}

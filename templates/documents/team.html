@@ -1,35 +1,37 @@
 {% extends "base.html" %}
 {% block title %}Documents · {{ portal_name }}{% endblock %}
 {% block content %}
-<hgroup>
-  <h1>Documents</h1>
-  <p><strong>{{ team.school_name }}</strong> · Team ID <code>{{ team.team_id }}</code> · {{ team.region }}</p>
-</hgroup>
-{% if is_team_member %}<p><a href="{% url 'teams:dashboard' %}?team={{ team.team_id }}">← Back to Team Info</a></p>{% endif %}
+<div class="upload-page">
+  {% if is_team_member %}
+  <a class="back-link" href="{% url 'teams:dashboard' %}?team={{ team.team_id }}">Back to Team Info</a>
+  {% else %}
+  <a class="back-link" href="{% url 'admin:teams_team_change' team.pk %}">Back to team record</a>
+  {% endif %}
+  <hgroup>
+    <h1>Documents</h1>
+    <p><strong>{{ team.school_name }}</strong> · Team ID <code>{{ team.team_id }}</code> · {{ team.region }}</p>
+  </hgroup>
+  {% if slots and not can_upload and not upload_error %}
+  <p class="notice"><strong>Uploads are unavailable.</strong></p>
+  {% endif %}
 
-<article>
   {% include "documents/_slots.html" %}
-</article>
 
-{% if can_upload and link_people %}
-<article>
-  <header><hgroup><h2>Upload links for students</h2><p>Students don't need an account. Each link opens a page where that student uploads only their own documents. Links work for {{ link_days|default:30 }} days.</p></hgroup></header>
-  <div class="overflow-auto">
-  <table>
-    <tbody>
-    {% for m in link_people %}
-      <tr>
-        <td>{{ m.full_name }}<br><small>{{ m.email }}</small></td>
-        <td style="text-align:right">
-          <form method="post" action="{% url 'documents:send_link' team.team_id m.pk %}" style="margin:0">{% csrf_token %}
-            <button type="submit" class="secondary outline" style="margin:0;width:auto">Email upload link</button>
-          </form>
-        </td>
-      </tr>
-    {% endfor %}
-    </tbody>
-  </table>
-  </div>
-</article>
-{% endif %}
+  {% if link_people %}
+  <section class="upload-links" aria-labelledby="upload-links">
+    <h2 id="upload-links">Upload links for students</h2>
+    <p class="prose">Email a private link so a student can upload and download their own documents without an account. Each link is valid for {{ link_days }} days.</p>
+    <ul>
+      {% for m in link_people %}
+      <li>
+        <form method="post" action="{% url 'documents:send_link' team.team_id m.pk %}">{% csrf_token %}
+          <div><strong>{{ m.full_name }}</strong><br><small class="muted">{{ m.email }}</small></div>
+          <button type="submit" class="secondary outline" aria-label="Email upload link to {{ m.full_name }}">Email upload link</button>
+        </form>
+      </li>
+      {% endfor %}
+    </ul>
+  </section>
+  {% endif %}
+</div>
 {% endblock %}

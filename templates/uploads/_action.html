@@ -1,0 +1,2 @@
+{% firstof has_current|yesno:"Replace,Upload,Upload" as action %}
+<button type="submit"{% if for_whom %} aria-label="{{ action }} {{ item }} for {{ for_whom }}"{% endif %}>{{ action }} {{ item }}</button>

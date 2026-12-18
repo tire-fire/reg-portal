@@ -3,22 +3,25 @@ from django import forms as django_forms
 from django.contrib import messages
 from django.contrib.auth import get_user_model, login
 from django.contrib.auth.decorators import login_required
+from django.core.cache import cache
 from django.core.exceptions import PermissionDenied
 from django.db.models import Prefetch
-from django.core.cache import cache
 from django.http import Http404, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
-
-from core.emails import absolute_url
 from django.views.decorators.http import require_GET, require_POST
 
+from accounts.roles import is_staff_member
+from core import custom_fields, rules as team_rules_mod
+from core.emails import absolute_url
 from core.markdown import render_markdown
 from core.models import PaymentPage, PortalSettings, Season
+from documents import services as document_services
 
 from . import services
 from .forms import (
     AcceptInviteForm,
+    COACH_ROW_BATCH,
     CoachForm,
     MemberForm,
     RegistrationCoachForm,
@@ -26,11 +29,10 @@ from .forms import (
     SCHOOL_REGISTERED,
     RequiredMemberForm,
     TeamDetailsForm,
+    _RegistrationFormSet,
+    _restore_registration_draft,
     check_member_emails,
 )
-from accounts.roles import is_staff_member
-from core import custom_fields, rules as team_rules_mod
-from documents import services as document_services
 from .models import Team, TeamMember
 from .services import TeamRuleError
 
@@ -42,20 +44,58 @@ def load_team(team_id):
     return get_object_or_404(queryset, team_id=team_id.upper())
 
 
-def back_to_team(request, team):
+def _team_return_url(request, team, *, section=None):
     if services.member_role_for(request.user, team):
-        return redirect(f"{reverse('teams:dashboard')}?team={team.team_id}")
-    return redirect("admin:teams_team_change", team.pk)
+        return reverse("teams:dashboard", query={"team": team.team_id}, fragment=section)
+    return reverse("admin:teams_team_change", args=[team.pk])
+
+
+def back_to_team(request, team):
+    return redirect(_team_return_url(request, team))
 
 
 # Registration ----------------------------------------------------------------
 
 
+def _registration_errors(form, coaches, members, coach_error):
+    errors = []
+
+    def collect(bound_form, heading, row="", non_field_target=None):
+        for field in bound_form:
+            for message, error in zip(field.errors, field.errors.as_data()):
+                errors.append({
+                    "target": heading if field.is_hidden else (field.id_for_label or field.auto_id),
+                    "label": field.label,
+                    "message": message,
+                    "row": row,
+                    "duplicate": error.code == "registration_duplicate",
+                    "email_conflict": error.code == "registration_email_conflict",
+                })
+        for message in bound_form.non_field_errors():
+            errors.append({"target": non_field_target or heading, "message": message, "row": row})
+
+    collect(form, "registration-heading", non_field_target="registration-form-errors")
+    if coach_error:
+        errors.append({"target": "coaches-heading", "label": "Coaches", "message": coach_error})
+    for formset, label in ((coaches, "Coach"), (members, "Team member")):
+        heading = f"{formset.prefix}-heading"
+        for message in formset.non_form_errors():
+            errors.append({"target": heading, "label": label, "message": message})
+        for index, row in enumerate(formset, 1):
+            collect(row, f"{row.prefix}-heading", f"{label} {index}")
+    return errors
+
+
 def register(request, code=None):
     season = Season.current()
     open_regions = team_rules_mod.open_regions(season)
+    login_url = reverse("accounts:login", query={"next": request.path})
     if not open_regions:
-        return render(request, "teams/registration_closed.html", {"season": season})
+        return render(request, "teams/registration_closed.html", {
+            "season": season,
+            "registration_available": False,
+            "registration_login_url": login_url,
+        })
 
     user = request.user if request.user.is_authenticated else None
     if user is not None and (user.is_sso or is_staff_member(user)):
@@ -63,14 +103,15 @@ def register(request, code=None):
         return redirect("home")
 
     all_rules = [rules for _, rules in open_regions]
-    # Rows are added with the "Add team member" / "Add coach" buttons, up to the
-    # largest limit of any open region; the chosen region's own limit is
-    # checked on submit (and by the buttons, from region_limits).
     max_members = max(max(r.max_students for r in all_rules) - 1, 0)
     max_coaches = max(r.max_coaches for r in all_rules)
-    MemberFormSet = django_forms.formset_factory(MemberForm, extra=0, max_num=max_members)
+    # Keep the initial page small without lowering the actual regional limits.
+    initial_coaches = min(COACH_ROW_BATCH, max_coaches)
+    MemberFormSet = django_forms.formset_factory(
+        MemberForm, formset=_RegistrationFormSet, extra=0, max_num=max_members
+    )
     CoachFormSet = django_forms.formset_factory(
-        RegistrationCoachForm, extra=min(1, max_coaches), max_num=max_coaches
+        RegistrationCoachForm, formset=_RegistrationFormSet, extra=initial_coaches, max_num=max_coaches
     )
     region_limits = {
         region.pk: {
@@ -83,11 +124,16 @@ def register(request, code=None):
     }
     # A region's registration link (/register/<code>/) picks the region in advance.
     initial = {"region": r.pk for r, _ in open_regions if code and r.registration_code == code}
+    submitted = request.POST if request.method == "POST" else None
+    expand_coaches = submitted is not None and "add_coach_rows" in submitted
+    data = None if expand_coaches else submitted
     form = RegistrationForm(
-        request.POST or None, season=season, user=user, open_regions=open_regions, initial=initial
+        data, season=season, user=user, open_regions=open_regions, initial=initial, login_url=login_url
     )
+    if submitted is not None and "another_team_shown" in submitted:
+        form.fields["another_team"].widget = django_forms.CheckboxInput()
     members = MemberFormSet(
-        request.POST or None,
+        data,
         prefix="members",
         form_kwargs={
             "questions": custom_fields.person_questions("member"),
@@ -95,10 +141,24 @@ def register(request, code=None):
             "show_graduate": any(r.max_graduates is not None for r in all_rules),
         },
     )
-    coaches = CoachFormSet(request.POST or None, prefix="coaches")
+    coaches = CoachFormSet(data, prefix="coaches")
+    if expand_coaches:
+        _restore_registration_draft(form, submitted)
+        members.restore_draft(submitted)
+        coaches.restore_draft(submitted, additional=COACH_ROW_BATCH)
+    elif coaches.is_bound and coaches.management_form.is_valid():
+        submitted_rows = coaches.total_form_count()
+        # On retry, restore the initial blank allowance and keep all submitted rows.
+        if 0 <= submitted_rows < initial_coaches:
+            coach_data = data.copy()
+            coach_data["coaches-TOTAL_FORMS"] = str(initial_coaches)
+            coaches = CoachFormSet(coach_data, prefix="coaches")
 
+    form_valid = data is not None and form.is_valid()
+    members_valid = data is not None and members.is_valid()
+    coaches_valid = data is not None and coaches.is_valid()
     coach_error = None
-    if request.method == "POST" and form.is_valid() and coaches.is_valid():
+    if form_valid and coaches_valid:
         rules = form.region_rules.get(form.cleaned_data["region"])
         try:
             services.check_coaches(rules, sum(1 for c in coaches if not c.is_blank))
@@ -106,10 +166,9 @@ def register(request, code=None):
             coach_error = str(exc)
 
     if (
-        request.method == "POST"
-        and form.is_valid()
-        and members.is_valid()
-        and coaches.is_valid()
+        form_valid
+        and members_valid
+        and coaches_valid
         and coach_error is None
         and check_member_emails(form, members, coaches)
     ):
@@ -145,7 +204,7 @@ def register(request, code=None):
                 login(request, team.captain.user, backend="accounts.backends.LocalBackend")
             messages.success(
                 request,
-                f"Team {team.team_id} registered. Check your email and resend missing links from Team Info.",
+                f"Team {team.team_id} created. Registration status: {team.state.label_for_team}.",
             )
             return redirect(f"{reverse('teams:dashboard')}?team={team.team_id}")
 
@@ -156,7 +215,11 @@ def register(request, code=None):
             "form": form,
             "members": members,
             "coaches": coaches,
+            "can_expand_coaches": coaches.total_form_count() < max_coaches,
             "coach_error": coach_error,
+            "registration_errors": _registration_errors(form, coaches, members, coach_error) if form.is_bound else (),
+            "registration_available": True,
+            "registration_login_url": login_url,
             "region_limits": region_limits,
             "season": season,
             "open_regions": open_regions,
@@ -206,7 +269,6 @@ def register_check(request):
                 "status": "error",
                 "code": "account_exists",
                 "message": problem,
-                "login_url": f"{reverse('accounts:login')}?next={reverse('teams:register')}",
             })
         if problem:
             return JsonResponse({"status": "error", "code": "email_taken", "message": problem})
@@ -287,6 +349,8 @@ def invite(request, token):
 
 @login_required
 def dashboard(request):
+    from competitions.services import competition_summaries
+
     teams = list(services.teams_for_user(request.user))
     if not teams:
         if request.user.is_sso or is_staff_member(request.user):
@@ -297,6 +361,8 @@ def dashboard(request):
     team = load_team(team.team_id)
     team_qs = custom_fields.team_questions()
     attach_answers(team)
+    slots = document_services.slots(team)
+    checklist = services.checklist(team)
     return render(
         request,
         "teams/dashboard.html",
@@ -304,29 +370,21 @@ def dashboard(request):
             "team": team,
             "teams": teams,
             "my_role": services.member_role_for(request.user, team),
-            "checklist": services.checklist(team),
+            "checklist": checklist,
+            "remaining": sum(not done for _, _, done in checklist),
             "can_edit_roster": services.can_edit_roster(request.user, team),
             **roster_context(request, team),
             "rules": team_rules_mod.team_rules(team),
             "roster_open": services.roster_status(team),
             "has_payment_page": PaymentPage.for_team(team) is not None,
             "team_questions": team_qs,
-            "whats_due": document_services.whats_due(team),
+            "whats_due": document_services.whats_due(team, document_slots=slots),
+            "documents_total": len(slots),
+            "documents_uploaded": sum(s.document is not None for s in slots),
             "team_answers": custom_fields.answer_rows(team_qs, team.answers),
-            "competitions": competition_rows(team),
+            "competitions": competition_summaries(team),
         },
     )
-
-
-def competition_rows(team):
-    """[(competition, uploaded, slots)] for the Team Info competitions card."""
-    from competitions import services as competition_services
-
-    rows = []
-    for competition in competition_services.competitions_for_team(team):
-        statuses = competition_services.slot_status(competition, team)
-        rows.append((competition, sum(s.done for s in statuses), len(statuses)))
-    return rows
 
 
 def roster_context(request, team):
@@ -363,9 +421,10 @@ def team_details(request, team_id):
         services.update_team_answers(team, form.collected_answers, actor=request.user)
         messages.success(request, "Team details saved.")
         return back_to_team(request, team)
-    return render(
-        request, "teams/member_form.html", {"team": team, "form": form, "title": "Team details"}
-    )
+    return render(request, "teams/member_form.html", {
+        "team": team, "form": form, "title": "Team details",
+        "back_url": _team_return_url(request, team, section="team-details"),
+    })
 
 
 @login_required
@@ -376,7 +435,10 @@ def payment(request, team_id):
     page = PaymentPage.for_team(team)
     if page is None:
         raise Http404("No payment page has been set up yet.")
-    return render(request, "teams/payment.html", {"team": team, "body": render_payment(page, team)})
+    return render(request, "teams/payment.html", {
+        "team": team, "body": render_payment(page, team),
+        "back_url": _team_return_url(request, team, section="team-payment"),
+    })
 
 
 def render_payment(page, team):
@@ -418,7 +480,10 @@ def member_add(request, team_id):
         else:
             messages.success(request, "Member added.")
             return back_to_team(request, team)
-    return render(request, "teams/member_form.html", {"team": team, "form": form, "title": "Add member"})
+    return render(request, "teams/member_form.html", {
+        "team": team, "form": form, "title": "Add member",
+        "back_url": _team_return_url(request, team, section="team-roster"),
+    })
 
 
 def flag_kwargs(team, member=None):
@@ -468,11 +533,10 @@ def member_edit(request, team_id, member_id):
         else:
             messages.success(request, "Member updated.")
             return back_to_team(request, team)
-    return render(
-        request,
-        "teams/member_form.html",
-        {"team": team, "form": form, "member": member, "title": f"Edit {member.full_name}"},
-    )
+    return render(request, "teams/member_form.html", {
+        "team": team, "form": form, "member": member, "title": f"Edit {member.full_name}",
+        "back_url": _team_return_url(request, team, section="team-roster"),
+    })
 
 
 @login_required
@@ -518,10 +582,10 @@ def coach_change(request, team_id, member_id):
         else:
             messages.success(request, "Coach changed. An invitation was requested.")
             return back_to_team(request, team)
-    return render(
-        request, "teams/coach_form.html",
-        {"team": team, "form": form, "old": old, "title": f"Change coach {old.full_name}"},
-    )
+    return render(request, "teams/coach_form.html", {
+        "team": team, "form": form, "old": old, "title": f"Change coach {old.full_name}",
+        "back_url": _team_return_url(request, team, section="team-roster"),
+    })
 
 
 @login_required
@@ -538,7 +602,10 @@ def coach_add(request, team_id):
         else:
             messages.success(request, "Coach added. An invitation was requested.")
             return back_to_team(request, team)
-    return render(request, "teams/coach_form.html", {"team": team, "form": form, "title": "Add coach"})
+    return render(request, "teams/coach_form.html", {
+        "team": team, "form": form, "title": "Add coach",
+        "back_url": _team_return_url(request, team, section="team-roster"),
+    })
 
 
 @login_required

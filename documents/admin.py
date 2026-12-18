@@ -168,7 +168,7 @@ class DocumentAdmin(ModelAdmin):
 
     @display(description="File")
     def download(self, obj):
-        return format_html('<a href="{}" class="text-primary-600">Download</a>',
+        return format_html('<a href="{}" class="portal-link">Download</a>',
                            reverse("documents:download", args=[obj.pk]))
 
     def save_model(self, request, obj, form, change):

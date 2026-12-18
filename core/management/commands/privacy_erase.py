@@ -12,16 +12,14 @@ class Command(BaseCommand):
         parser.add_argument("--yes", action="store_true", help="Actually erase (can't be undone).")
 
     def handle(self, email, yes=False, **options):
-        plan = erase_plan(email)
-        if not plan:
-            self.stdout.write(f"Nothing is held about {email}.")
-            return
+        plan = erase_person(email) if yes else erase_plan(email)
         for line in plan:
             self.stdout.write(f"- {line}")
-        if not yes:
+        if not plan:
+            self.stdout.write(f"No matching database records for {email}.")
+        elif yes:
+            self.stdout.write(self.style.SUCCESS("Database records erased."))
+        else:
             self.stdout.write("Dry run: nothing changed. Run again with --yes to erase.")
-            return
-        erase_person(email)
-        self.stdout.write(self.style.SUCCESS("Database records erased."))
         if PendingFileDeletion.objects.exists():
             self.stderr.write("File cleanup is pending on this portal. Run manage.py retry_file_deletions.")

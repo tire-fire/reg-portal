@@ -1,0 +1,8 @@
+{% if warnings %}
+    <div class="portal-review-warnings {% if notice %}portal-notice{% else %}portal-warning{% endif %}">
+        <p><strong>Warning{{ warnings|pluralize }}</strong></p>
+        <ul>
+            {% for warning in warnings %}<li>{{ warning }}</li>{% endfor %}
+        </ul>
+    </div>
+{% endif %}

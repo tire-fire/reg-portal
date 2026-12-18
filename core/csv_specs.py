@@ -1,5 +1,6 @@
 """CSV columns for regions, region schedules and events (see csv_tools)."""
 
+from django.db import connection
 from django.db.models import Q
 
 from accounts.roles import Role, has_role
@@ -44,6 +45,17 @@ class RegionCsv(CsvSpec):
 
     def label(self, row):
         return row.get("name") or row.get("code", "")
+
+    def _lock_targets(self, rows):
+        if not connection.features.has_select_for_update:
+            return
+        # Team CSV takes region locks by PK. Match that order without reordering
+        # the rows we validate and apply, including during preview.
+        codes = {row["code"].lower() for _, row in rows if row.get("code")}
+        list(
+            Region.objects.filter(code__in=codes).order_by("pk")
+            .select_for_update().values_list("pk", flat=True)
+        )
 
     def apply(self, row):
         code = row.get("code", "").lower()
@@ -147,12 +159,14 @@ class EventCsv(CsvSpec):
     filename = "events.csv"
     key_help = (
         "One row per event. Keep the id from an export to update that event; leave id blank to "
-        "add one. Dates are 2027-03-26 or 2027-03-26 09:00 in the portal's time zone."
+        "add one. Dates are 2027-03-26 or 2027-03-26 09:00 in the portal's time zone. "
+        "For linked competitions, title, category, start and end dates, and regions are managed "
+        "on the competition, not through this import."
     )
     columns = [
         ("id", "Blank to add an event; an exported id to update it."),
         ("title", "Required."),
-        ("category", "Category name, e.g. Regional, Qualifier, Invitational. Blank for none."),
+        ("category", "Category name, e.g. Regional, Qualifier, Wildcard, Invitational. Blank for none."),
         ("starts_at", "Required. Date, or date and time."),
         ("ends_at", "Date, or date and time. Blank for none."),
         ("all_day", "yes or no (default yes): show dates only."),
@@ -191,23 +205,25 @@ class EventCsv(CsvSpec):
         warnings = []
         event = None
         if row.get("id"):
-            event = Event.objects.filter(pk=number(row["id"], column="id")).first()
+            event = Event.objects.select_related("competition").filter(pk=number(row["id"], column="id")).first()
             if event is None:
                 raise RowError(f"No event with id {row['id']}. Leave id blank to add it.")
         created = event is None
+        competition = event.linked_competition if event is not None else None
         event = event or Event()
-        if not row.get("title"):
-            raise RowError("title is required.")
-        event.title = row["title"]
-        name = row.get("category", "")
-        event.category = EventCategory.objects.filter(name__iexact=name).first() if name else None
-        if name and event.category is None:
-            raise RowError(f"Unknown category {name!r}. Add it under Event categories first.")
-        event.all_day = yes_no(row.get("all_day"), column="all_day", default=event.all_day if not created else True)
-        event.starts_at = when(row.get("starts_at"), column="starts_at")
-        if event.starts_at is None:
-            raise RowError("starts_at is required.")
-        event.ends_at = when(row.get("ends_at"), column="ends_at", end_of_day=True)
+        if competition is None:
+            if not row.get("title"):
+                raise RowError("title is required.")
+            event.title = row["title"]
+            name = row.get("category", "")
+            event.category = EventCategory.objects.filter(name__iexact=name).first() if name else None
+            if name and event.category is None:
+                raise RowError(f"Unknown category {name!r}. Add it under Event categories first.")
+            event.starts_at = when(row.get("starts_at"), column="starts_at")
+            if event.starts_at is None:
+                raise RowError("starts_at is required.")
+            event.ends_at = when(row.get("ends_at"), column="ends_at", end_of_day=True)
+        event.all_day = yes_no(row.get("all_day"), column="all_day", default=True if created else event.all_day)
         for column in ("location", "summary", "body", "link_url"):
             setattr(event, column, row.get(column, ""))
         event.link_label = row.get("link_label") or "More information"
@@ -216,18 +232,17 @@ class EventCsv(CsvSpec):
         event.is_featured = yes_no(row.get("featured"), column="featured",
                                    default=False if created else event.is_featured)
         event.full_clean()
-        event.save()
 
-        competition = event.linked_competition
         if competition is not None:
-            # Title, dates, category and regions belong to the competition: put them back.
-            from competitions.services import sync_calendar
-
-            sync_calendar(competition)
+            event.save(update_fields=[
+                "all_day", "location", "summary", "body", "link_url", "link_label",
+                "is_published", "is_featured", "updated_at",
+            ])
             warnings.append(f"This is {competition}'s calendar entry: its title, dates, category and regions "
                             "come from the competition, so only the other columns were used.")
             return event, created, warnings
 
+        event.save()
         codes = [c.strip() for c in row.get("region", "").replace(",", ";").split(";") if c.strip()]
         regions = [find_region(c) for c in codes]
         if not created and {r.pk for r in regions} == set(event.regions.values_list("pk", flat=True)):

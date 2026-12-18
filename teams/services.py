@@ -201,7 +201,7 @@ class Registration:
 
 @transaction.atomic
 def register_team(season, reg, *, user=None, staff=None, send_invites=True, allow_same_school=False):
-    """Create a Pending team with its captain, coaches and optional members.
+    """Create a team in the initial state with its captain, coaches and optional members.
 
     `user` is the logged-in captain if they already have an account (e.g.
     from an archived team last season); otherwise one is created.
@@ -374,7 +374,7 @@ def resend(member, *, actor=None):
     if member.kind == TeamMember.Kind.COACH:
         if member.declined_at:
             ensure_email_available(member.email, team.season, exclude_team=team)
-            check_coaches(team_rules_mod.team_rules(team), len(team.active_coaches) + 1)
+            _check_coach_capacity(team_rules_mod.team_rules(team), len(team.active_coaches) + 1)
             member.declined_at = None
             member.save(update_fields=["declined_at"])
         send_coach_invite(member, actor=actor)
@@ -603,14 +603,19 @@ def roster_flags(team, *, exclude=None, extra=()):
     return flags + list(extra)
 
 
-def check_coaches(rules, count):
-    """Enforce the region's coach count. `count` excludes coaches who declined."""
+def _check_coach_capacity(rules, count):
+    """Let an incomplete roster recover one active coach at a time."""
     if count > rules.max_coaches:
         if rules.max_coaches == 0:
             raise TeamRuleError("This region doesn't have coaches on teams.")
         raise TeamRuleError(
             f"A team can have at most {rules.max_coaches} coach{'es' if rules.max_coaches != 1 else ''}."
         )
+
+
+def check_coaches(rules, count):
+    """Enforce both coach limits for a full registration."""
+    _check_coach_capacity(rules, count)
     if count < rules.min_coaches:
         raise TeamRuleError(
             f"A team needs at least {rules.min_coaches} coach{'es' if rules.min_coaches != 1 else ''}."
@@ -777,7 +782,7 @@ def remove_member(member, *, actor=None):
 def add_coach(team, *, full_name, email, actor=None):
     _lock_team(team, actor)
     email = email.strip().lower()
-    check_coaches(team_rules_mod.team_rules(team), len(team.active_coaches) + 1)
+    _check_coach_capacity(team_rules_mod.team_rules(team), len(team.active_coaches) + 1)
     if team.members.filter(email=email).exists():
         raise TeamRuleError(f"{email} is already on this team.")
     ensure_email_available(email, team.season, exclude_team=team)
@@ -824,7 +829,7 @@ def change_coach(team, *, full_name, email, old=None, actor=None):
     if actor and not can_change_coach(actor, team, old):
         raise PermissionDenied
     if not old or old.declined_at:
-        check_coaches(team_rules_mod.team_rules(team), len(team.active_coaches) + 1)
+        _check_coach_capacity(team_rules_mod.team_rules(team), len(team.active_coaches) + 1)
     if old and old.email == email:
         raise TeamRuleError("That's already the coach's email.")
     if team.members.filter(email=email).exists():
@@ -881,34 +886,30 @@ def checklist(team):
     rules = team_rules_mod.team_rules(team)
     captain, coaches = team.captain, team.active_coaches
     count = sum(1 for m in team.roster if not m.is_alternate)
-    items = [("Captain email verified", bool(captain and captain.is_verified))]
+    items = [("captain", "Captain email verification", bool(captain and captain.is_verified))]
     if len(coaches) < rules.min_coaches:
-        items.append((f"Coach added ({rules.min_coaches} needed)", False))
+        items.append(("coach", f"Coaches: {len(coaches)} (minimum {rules.min_coaches})", False))
     elif coaches:
         verified = sum(1 for c in coaches if c.is_verified)
-        label = "Coach email verified" if len(coaches) == 1 else f"Coach emails verified ({verified} of {len(coaches)})"
-        items.append((label, verified == len(coaches)))
-    items += [
-        (f"Roster has at least {rules.min_members} competitor(s) ({count} now)",
-         count >= rules.min_members),
-        (f"Payment received ({team.get_payment_status_display()})", team.is_paid),
-    ]
+        label = "Coach email verification" if len(coaches) == 1 else f"Coach emails verified ({verified} of {len(coaches)})"
+        items.append(("invite", label, verified == len(coaches)))
+    items.append(("roster", f"Competitors: {count} (minimum {rules.min_members})", count >= rules.min_members))
     if CustomField.objects.filter(active=True, required=True).exists():
         missing = custom_fields.missing_for_team(team)
-        label = "Registration questions answered"
+        label = "Registration questions"
         if missing:
             label += f" ({len(missing)} missing: {', '.join(missing[:3])}{'…' if len(missing) > 3 else ''})"
-        items.insert(3, (label, not missing))
-    from documents.services import missing_required  # documents builds on teams
+        items.append(("questions", label, not missing))
+    from documents.services import has_registration_documents, missing_required  # documents builds on teams
 
-    from documents.services import has_registration_documents
     if has_registration_documents(team):
         missing_docs = missing_required(team)
-        label = "Required documents uploaded"
+        label = "Required documents"
         if missing_docs:
             names = ", ".join(s.label for s in missing_docs[:3])
             label += f" ({len(missing_docs)} missing or rejected: {names}{'…' if len(missing_docs) > 3 else ''})"
-        items.insert(len(items) - 1, (label, not missing_docs))
+        items.append(("documents", label, not missing_docs))
+    items.append(("payment", f"Payment: {team.get_payment_status_display()}", team.is_paid))
     return items
 
 

@@ -1,11 +1,15 @@
 import nh3
 from django.conf import settings
+from django.core.paginator import Paginator
+from django.core.validators import slug_re
 from django.db.models import Q
+from django.http import QueryDict
 from django.shortcuts import get_object_or_404, redirect, render
 
 from accounts.roles import is_staff_member
 from core.markdown import render_markdown
 from core.models import Event, EventCategory, PortalSettings, Region, Season
+from core.rules import registration_available
 
 
 def home(request):
@@ -17,11 +21,12 @@ def home(request):
     season = Season.current()
     events = []
     if portal.home_events_count:
-        events = _public_events().filter(is_featured=True).upcoming()[: portal.home_events_count]
+        events = _public_events().defer("body").filter(is_featured=True).upcoming()[: portal.home_events_count]
     return render(
         request,
         "home.html",
-        {"season": season, "events": events, "intro": home_intro(portal.home_intro, season)},
+        {"registration_available": registration_available(season), "events": events,
+         "intro": home_intro(portal.home_intro, season)},
     )
 
 
@@ -51,8 +56,7 @@ def home_intro(text, season):
 
 
 def _public_events():
-    return (Event.objects.published().select_related("category", "competition__parent__calendar_event")
-            .prefetch_related("regions"))
+    return Event.objects.published().select_related("category").prefetch_related("regions")
 
 
 def _leads_to(region):
@@ -60,33 +64,62 @@ def _leads_to(region):
     from competitions.models import Competition
 
     ids = set()
-    for path in Competition.objects.filter(regions=region).values_list("tree_path", flat=True):
+    for path in Competition.objects.filter(regions=region).order_by().values_list("tree_path", flat=True):
         ids.update(int(part) for part in path.split("/")[:-1])
     return ids
 
 
+def _event_number(value):
+    try:
+        number = int(value)
+    except ValueError:
+        return None
+    return number if 0 < number <= 2**63 - 1 else None  # BigAutoField range
+
+
+def _event_filters(query):
+    """Resolve public filters and keep only their canonical values for links."""
+    filters = QueryDict(mutable=True)
+    if query.get("when") == "past":
+        filters["when"] = "past"
+    region = None
+    if slug_re.fullmatch(code := query.get("region", "")):
+        region = Region.objects.filter(active=True, code=code).first()
+        if region:
+            filters["region"] = region.code
+    category = None
+    if category_id := _event_number(query.get("category", "")):
+        category = EventCategory.objects.filter(pk=category_id).first()
+        if category:
+            filters["category"] = str(category.pk)
+    return region, category, filters
+
+
 def event_list(request):
     portal = PortalSettings.load()
-    show_past = request.GET.get("when") == "past"
-    events = _public_events()
-    events = events.past() if show_past else events.upcoming()
-
-    region = Region.objects.filter(active=True, code=request.GET.get("region", "")).first()
+    region, category, filters = _event_filters(request.GET)
+    show_past = "when" in filters
+    events = _public_events().defer("body")
     if region:
-        # Events with no regions apply to everyone, and a region's view includes the competitions
-        # its own competitions lead to (Western sees National CCDC, which WRCCDC Regionals is part of).
+        # Events with no regions apply to everyone. Include competitions this region leads to,
+        # too: Western sees National CCDC, which WRCCDC Regionals is part of.
         events = events.filter(
             Q(regions=region) | Q(regions__isnull=True) | Q(competition__in=_leads_to(region))
         ).distinct()
-    try:
-        category_id = int(request.GET.get("category", ""))
-    except ValueError:
-        category_id = 0
-    category = None
-    if 0 < category_id <= 2**63 - 1:  # BigAutoField range
-        category = EventCategory.objects.filter(pk=category_id).first()
     if category:
         events = events.filter(category=category)
+
+    page = None
+    calendar_query = filters
+    if show_past:
+        paginator = Paginator(events.past().order_by("-starts_at", "-pk"), 20)
+        page = paginator.get_page(_event_number(request.GET.get("page", "")) or 1)
+        events = page.object_list
+        if page.number > 1:
+            calendar_query = filters.copy()
+            calendar_query["page"] = str(page.number)
+    else:
+        events = events.upcoming()
 
     return render(
         request,
@@ -94,8 +127,11 @@ def event_list(request):
         {
             "events": events,
             "title": portal.events_page_title,
-            "intro": render_markdown(portal.events_intro) if portal.events_intro else "",
+            "intro": render_markdown(portal.events_intro) if portal.events_intro and not show_past else "",
             "show_past": show_past,
+            "page": page,
+            "filters": filters,
+            "calendar_query": calendar_query,
             "regions": Region.objects.filter(active=True),
             "categories": EventCategory.objects.all(),
             "selected_region": region,
@@ -105,18 +141,35 @@ def event_list(request):
 
 
 def event_detail(request, pk):
-    event = get_object_or_404(_public_events(), pk=pk)
+    event = get_object_or_404(
+        _public_events().select_related("competition__parent__calendar_event")
+        .defer("competition__parent__calendar_event__body"),
+        pk=pk,
+    )
     competition = event.linked_competition
-    part_of, includes = None, []
+    part_of, includes = None, ()
     if competition is not None:
-        # Where it sits in the tree, as far as those competitions are on the calendar.
-        parent = competition.parent
-        if parent is not None and parent.calendar_event and parent.calendar_event.is_published:
-            part_of = parent.calendar_event
-        includes = list(_public_events().filter(competition__parent=competition).order_by("starts_at"))
+        # Show this competition's place in the tree only as far as entries are public.
+        parent_event = competition.parent.calendar_event if competition.parent_id else None
+        if parent_event is not None and parent_event.is_published:
+            part_of = parent_event
+        includes = (
+            Event.objects.published().filter(competition__parent=competition)
+            .only("title", "starts_at", "ends_at", "all_day").order_by("starts_at", "pk")
+        )
+    _, _, calendar_query = _event_filters(request.GET)
+    show_past = "when" in calendar_query
+    if show_past and (page := _event_number(request.GET.get("page", ""))) and page > 1:
+        calendar_query["page"] = str(page)
     return render(
         request,
         "events/detail.html",
-        {"event": event, "body": render_markdown(event.body) if event.body else "",
-         "part_of": part_of, "includes": includes},
+        {
+            "event": event,
+            "body": render_markdown(event.body) if event.body else "",
+            "part_of": part_of,
+            "includes": includes,
+            "show_past": show_past,
+            "calendar_query": calendar_query,
+        },
     )

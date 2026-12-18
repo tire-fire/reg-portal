@@ -105,6 +105,7 @@ class CsvSpec:
     title = "records"
     key_help = ""
     example = []  # rows of values for the template
+    _lock_targets = None  # optional hook before applying rows inside the batch transaction
 
     def __init__(self, model_admin, request):
         self.admin = model_admin
@@ -179,10 +180,16 @@ class _Preview(Exception):
 
 
 def run(spec, text, *, commit):
+    try:
+        rows = read(text, spec)
+    except csv.Error as exc:
+        raise FileError(f"Could not read CSV. Check field sizes and quoting: {exc}") from exc
     results = []
     try:
         with transaction.atomic():
-            for line, row in read(text, spec):
+            if spec._lock_targets is not None:
+                spec._lock_targets(rows)
+            for line, row in rows:
                 result = RowResult(line=line, label=spec.label(row))
                 results.append(result)
                 try:

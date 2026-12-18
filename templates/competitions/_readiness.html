@@ -1,10 +1,10 @@
-{# A competition with nothing to upload: where the team stands instead. Needs competition, team, still_to_do. #}
+{# A competition with nothing to upload: where the team stands instead. Needs competition, team, still_to_do, is_team. #}
 {% if competition.status == "archived" %}
 <p>This competition is over.</p>
 {% elif still_to_do %}
 <p>There's nothing to upload for this competition, but <mark>your team isn't ready yet.</mark> Still to do:</p>
 <ul>{% for item in still_to_do %}<li>{{ item }}</li>{% endfor %}</ul>
-<p><a href="{% url 'teams:dashboard' %}?team={{ team.team_id }}">Go to Team Info</a></p>
+{% if is_team %}<p><a href="{% url 'teams:dashboard' %}?team={{ team.team_id }}">Go to Team Info</a></p>{% endif %}
 {% elif team.state.slug == "pending" %}
 <p>Everything's in. The organizers are reviewing your registration, and there's nothing to upload for this competition.</p>
 {% else %}

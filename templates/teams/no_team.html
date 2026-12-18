@@ -1,7 +1,10 @@
 {% extends "base.html" %}
+{% block title %}No team yet · {{ portal_name }}{% endblock %}
 {% block content %}
-<article><header><h1>No team yet</h1></header>
-<p>Your account isn't the captain or coach of a team.</p>
-{% if season and season.can_register %}<p><a role="button" href="{% url 'teams:register' %}">Register a team</a></p>{% endif %}
-</article>
+<section class="narrow">
+  <h1>No team yet</h1>
+  <p>Your account isn't linked to a team as a captain or coach.</p>
+  <p>If you received an invitation, open the link in that email instead of registering a second team.</p>
+  {% if registration_available %}<a class="button-link" href="{% url 'teams:register' %}">Register a team</a>{% endif %}
+</section>
 {% endblock %}

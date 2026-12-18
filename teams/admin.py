@@ -6,11 +6,13 @@ the same rules as the team-facing pages (teams.services) and is logged to the
 team's timeline.
 """
 
+from collections import Counter
 from datetime import timedelta
-from itertools import chain
+from itertools import chain, islice
 
 from django import forms
 from django.contrib import admin, messages
+from django.core import signing
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
 from django.db.models import Count, Q
@@ -36,12 +38,13 @@ from unfold.widgets import (
 
 from accounts.roles import ALL_REGIONS, Role, has_role, region_scope
 from core import custom_fields, rules as team_rules_mod
-from core.models import PortalSettings, Region, Season, TeamState, TeamTransition, log_event
+from core.models import PortalSettings, Region, RegionSchedule, Season, TeamState, TeamTransition, log_event
 from core.us_states import STATES as US_STATES
 
 from . import services
 from . import csv_import
 from .exports import people_csv, roster_csv, teams_csv
+from .forms import COACH_ROW_BATCH, TEAM_MEMBER_EMAIL_MAX_LENGTH
 from .models import Team, TeamMember
 from .services import TeamRuleError
 
@@ -391,8 +394,10 @@ class TeamAdmin(ModelAdmin):
     def bulk_remind(self, request, queryset):
         from documents import services as document_services
 
-        teams = [t for t in queryset.select_related("region", "season", "state")
-                 if services.can_manage_team(request.user, t)]
+        teams = [
+            team for team in queryset.select_related("region", "season", "state").prefetch_related("members")
+            if services.can_manage_team(request.user, team)
+        ]
         plans = document_services.plan_reminders(teams)
         form = BulkReminderForm(request.POST if "apply" in request.POST else None)
         if form.is_bound and form.is_valid():
@@ -493,10 +498,7 @@ class TeamAdmin(ModelAdmin):
     # Permissions -------------------------------------------------------------
 
     def has_add_permission(self, request):
-        # Organizers add teams through add_view below, which runs the same
-        # checks as self-registration and emails the captain and coach.
-        scope = region_scope(request.user, Role.ORGANIZER)
-        return super().has_add_permission(request) and (scope is ALL_REGIONS or bool(scope))
+        return super().has_add_permission(request) and self._organizer_regions(request).exists()
 
     def _organizer_regions(self, request):
         scope = region_scope(request.user, Role.ORGANIZER)
@@ -516,8 +518,32 @@ class TeamAdmin(ModelAdmin):
         if not self.has_add_permission(request):
             raise PermissionDenied
         season = Season.current()
-        form = StaffTeamForm(request.POST or None, regions=self._organizer_regions(request))
-        if request.method == "POST" and form.is_valid():
+        if season is None:
+            return self._admin_page(
+                request, "admin/teams/team/add.html", "Add team", form=None, season=None,
+            )
+
+        regions = self._organizer_regions(request)
+        portal = PortalSettings.load()
+        schedules = {
+            schedule.region_id: schedule
+            for schedule in RegionSchedule.objects.filter(season=season, region__in=regions)
+        }
+        region_rules = [
+            (region, team_rules_mod.rules_for(
+                season, region, schedule=schedules.get(region.pk), portal=portal,
+            ))
+            for region in regions
+        ]
+        data = request.POST if request.method == "POST" else None
+        expand_coaches = data is not None and "add_coach_rows" in data
+        form = StaffTeamForm(
+            data,
+            regions=regions,
+            max_coaches=max((rules.max_coaches for _, rules in region_rules), default=0),
+            expand_coaches=expand_coaches,
+        )
+        if form.is_bound and form.is_valid():
             data = form.cleaned_data
             reg = services.Registration(
                 school_name=data["school_name"], school_city=data["school_city"],
@@ -525,6 +551,7 @@ class TeamAdmin(ModelAdmin):
                 captain_name=data["captain_name"], captain_email=data["captain_email"],
                 captain_is_graduate=data["captain_is_graduate"],
                 coach_name=data["coach_name"], coach_email=data["coach_email"],
+                coaches=data["additional_coaches"],
             )
             try:
                 team = services.register_team(
@@ -538,12 +565,16 @@ class TeamAdmin(ModelAdmin):
                 return redirect("admin:teams_team_change", team.pk)
         return self._admin_page(
             request, "admin/teams/team/add.html", "Add team", form=form, season=season,
+            region_rules=region_rules, can_expand_coaches=form.can_expand_coaches,
         )
 
     @action(description="Export CSV", url_path="export-csv", icon="download", permissions=["view"])
     def export_all_csv(self, request):
         """Every team this user can see in the current season, in the import's format."""
         season = Season.current()
+        if season is None:
+            messages.error(request, "Select a current season before exporting teams.")
+            return redirect("admin:teams_team_changelist")
         teams = self.get_queryset(request).filter(season=season).prefetch_related("members")
         return roster_csv(teams.order_by("region__order", "school_name"), f"teams-{season.code}.csv")
 
@@ -740,16 +771,16 @@ class TeamAdmin(ModelAdmin):
         return super().change_view(request, object_id, form_url, extra_context)
 
     def _documents_context(self, request, team):
-        """The Documents card: what the team's region asks for, and what's uploaded."""
+        """Visible document requirements and their upload and review statuses."""
         from documents import services as document_services
 
         slots = document_services.slots(team, types=document_services.visible_types(request.user, team))
-        outstanding = [s for s in slots if s.status in ("missing", "overdue", "rejected")]
+        counts = Counter(slot.status for slot in slots)
         return {
             "document_slots": slots,
-            "documents_outstanding": len(outstanding),
-            "documents_waiting": sum(1 for s in slots if s.status == "waiting"),
-            "documents_done": sum(1 for s in slots if s.status == "done"),
+            "documents_outstanding": counts["missing"] + counts["overdue"] + counts["rejected"],
+            "documents_waiting": counts["waiting"],
+            "documents_done": counts["done"],
         }
 
     def get_urls(self):
@@ -1032,17 +1063,18 @@ class StaffTeamForm(forms.Form):
     )
     region = forms.ModelChoiceField(queryset=Region.objects.none(), widget=UnfoldAdminSelectWidget)
     captain_name = forms.CharField(max_length=200, widget=UnfoldAdminTextInputWidget)
-    captain_email = forms.EmailField(widget=UnfoldAdminEmailInputWidget)
+    captain_email = forms.EmailField(
+        max_length=TEAM_MEMBER_EMAIL_MAX_LENGTH, widget=UnfoldAdminEmailInputWidget,
+    )
     captain_is_graduate = forms.BooleanField(
         label="Captain is a graduate student", required=False, widget=UnfoldBooleanSwitchWidget
     )
     coach_name = forms.CharField(max_length=200, required=False, widget=UnfoldAdminTextInputWidget)
     coach_email = forms.EmailField(
-        required=False, widget=UnfoldAdminEmailInputWidget,
-        help_text="Leave blank if the region doesn't require a coach. Add more coaches from the team's page.",
+        max_length=TEAM_MEMBER_EMAIL_MAX_LENGTH, required=False, widget=UnfoldAdminEmailInputWidget,
     )
     send_invites = forms.BooleanField(
-        label="Email the captain and coach now",
+        label="Email the captain and coaches now",
         required=False,
         initial=True,
         widget=UnfoldBooleanSwitchWidget,
@@ -1055,9 +1087,89 @@ class StaffTeamForm(forms.Form):
         help_text="Overrides the region's one-team-per-school rule.",
     )
 
-    def __init__(self, *args, regions, **kwargs):
-        super().__init__(*args, **kwargs)
+    def __init__(self, data=None, *, regions, max_coaches, expand_coaches=False):
+        # Expanding renders a draft, not a validated submission.
+        super().__init__(None if expand_coaches else data)
         self.fields["region"].queryset = regions
+        self.coach_fields = [("coach_name", "coach_email")]
+        numbers = set(range(2, min(COACH_ROW_BATCH, max_coaches) + 1))
+        signer = signing.Signer(salt="teams.staff_coach_rows")
+        if data is not None:
+            # Keep filled rows from older drafts after the regional limit shrinks.
+            # Beyond the first batch, trust only indices covered by current rules
+            # or by a signed bound from a page we actually rendered.
+            row_limit = max(max_coaches, COACH_ROW_BATCH)
+            if token := data.get("coach_row_limit"):
+                try:
+                    row_limit = max(row_limit, int(signer.unsign(token)))
+                except signing.BadSignature:
+                    pass
+            max_digits = len(str(row_limit))
+            for field in data:
+                prefix, _, suffix = field.rpartition("_")
+                if (
+                    prefix in ("coach_name", "coach_email")
+                    and 0 < len(suffix) <= max_digits
+                    and suffix[0] != "0" and suffix.isascii() and suffix.isdecimal()
+                    and 2 <= (number := int(suffix)) <= row_limit
+                    and (number <= max_coaches or data[field].strip())
+                ):
+                    numbers.add(number)
+        available = max_coaches - 1 - sum(number <= max_coaches for number in numbers)
+        if expand_coaches and available > 0:
+            missing = (number for number in range(2, max_coaches + 1) if number not in numbers)
+            added = min(available, COACH_ROW_BATCH)
+            numbers.update(islice(missing, added))
+            available -= added
+        self.can_expand_coaches = available > 0
+        ordered_numbers = sorted(numbers)
+        last_row = ordered_numbers[-1] if ordered_numbers else 1
+        self.coach_row_limit = signer.sign(str(last_row)) if last_row > COACH_ROW_BATCH else ""
+        for number in ordered_numbers:
+            name, email = f"coach_name_{number}", f"coach_email_{number}"
+            self.coach_fields.append((name, email))
+            self.fields[name] = forms.CharField(
+                label=f"Coach {number} name", max_length=200,
+                required=False, widget=UnfoldAdminTextInputWidget,
+            )
+            self.fields[email] = forms.EmailField(
+                label=f"Coach {number} email", max_length=TEAM_MEMBER_EMAIL_MAX_LENGTH,
+                required=False, widget=UnfoldAdminEmailInputWidget,
+            )
+        self.order_fields([
+            "school_name", "school_city", "school_state", "region",
+            "captain_name", "captain_email", "captain_is_graduate",
+            *chain.from_iterable(self.coach_fields),
+            "send_invites", "allow_same_school",
+        ])
+        if expand_coaches:
+            self.initial.update(
+                (name, field.widget.value_from_datadict(data, self.files, name))
+                for name, field in self.fields.items()
+            )
+
+    def clean(self):
+        data = super().clean()
+        additional_coaches = []
+        for index, (name, email) in enumerate(self.coach_fields):
+            if name not in data or email not in data:
+                continue
+            if data[name] and not data[email]:
+                self.add_error(email, "Enter an email for this coach.")
+            elif data[email] and not data[name]:
+                self.add_error(name, "Enter a name for this coach.")
+            elif index and data[email]:
+                additional_coaches.append((data[name], data[email]))
+
+        # A region's limits may have changed since this form was opened.
+        if any(
+            field.startswith(("coach_name_", "coach_email_")) and field not in self.fields
+            and self.data[field].strip()
+            for field in self.data
+        ):
+            self.add_error(None, "The available coach fields have changed. Check the region’s coach rules and try again.")
+        data["additional_coaches"] = tuple(additional_coaches)
+        return data
 
 
 class ImportForm(forms.Form):
@@ -1089,4 +1201,6 @@ class ImportForm(forms.Form):
 
 class CoachForm(forms.Form):
     full_name = forms.CharField(label="Coach's name", widget=UnfoldAdminTextInputWidget)
-    email = forms.EmailField(label="Coach's email", widget=UnfoldAdminEmailInputWidget)
+    email = forms.EmailField(
+        label="Coach's email", max_length=TEAM_MEMBER_EMAIL_MAX_LENGTH, widget=UnfoldAdminEmailInputWidget,
+    )

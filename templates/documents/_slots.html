@@ -1,45 +1,65 @@
-{# One row per document owed, grouped by region. Needs: slots (with can_upload set), and token (upload link) or team. #}
 {% regroup slots by region as groups %}
-{% for group in groups %}
-<h3>{{ group.grouper }}</h3>
-<div class="overflow-auto">
-<table>
-  <thead><tr><th>Document</th>{% if not token %}<th>For</th>{% endif %}<th>Due</th><th>Status</th><th></th></tr></thead>
-  <tbody>
+<section aria-labelledby="document-checklist">
+  <h2 id="document-checklist">Document checklist</h2>
+  {% if upload_error %}
+    {% include "uploads/_error.html" with target_error=upload_error only %}
+  {% endif %}
+  {% if can_upload %}
+  <p class="prose">Upload a PDF for each required document. If you replace a file, the new upload becomes the current version. A document without a region's own form counts wherever it's requested.</p>
+  {% endif %}
+  {% for group in groups %}
+  <h3>{{ group.grouper }}</h3>
   {% for slot in group.list %}
-    <tr>
-      <td>
-        <strong>{{ slot.doc_type.name }}</strong>{% if slot.requirement.required %} <small>(required)</small>{% else %} <small>(optional)</small>{% endif %}
-        {% if slot.doc_type.instructions %}<br><small>{{ slot.doc_type.instructions|linebreaksbr }}</small>{% endif %}
-        {% if slot.requirement.instructions %}<br><small>{{ slot.requirement.instructions|linebreaksbr }}</small>{% endif %}
-        {% if slot.requirement.template %}<br><small><a href="{% url 'documents:template' slot.requirement.pk %}">Download {{ slot.region }}'s blank form</a></small>{% endif %}
-      </td>
-      {% if not token %}<td>{% if slot.member %}{{ slot.member.full_name }}{% if slot.member.is_alternate %} <small>(alternate)</small>{% endif %}{% else %}Team{% endif %}</td>{% endif %}
-      <td>{% if slot.due %}{{ slot.due|date:"M j, g:i A T" }}{% else %}<small>No due date</small>{% endif %}</td>
-      <td>
-        {% include "documents/_status.html" with status=slot.status %}
-        {% with d=slot.document %}{% if d %}
-          <br><small>{% if token %}<a href="{% url 'documents:link_download' token d.pk %}">{{ d.original_name }}</a>{% else %}<a href="{% url 'documents:download' d.pk %}">{{ d.original_name }}</a>{% endif %} · {{ d.uploaded_at|date:"M j, Y" }}</small>
-          {% if d.status == "rejected" and d.review_note %}<br><small>{{ d.review_note }}</small>{% endif %}
-        {% endif %}{% endwith %}
-      </td>
-      <td>
-        {% if slot.can_upload %}
-        <form method="post" enctype="multipart/form-data">{% csrf_token %}
-          <input type="hidden" name="requirement" value="{{ slot.requirement.pk }}">
-          {% if slot.member and not token %}<input type="hidden" name="member" value="{{ slot.member.pk }}">{% endif %}
-          <input type="file" name="file" accept="application/pdf,.pdf" required aria-label="PDF for {{ slot.label }}">
-          <input type="submit" class="secondary" value="{% if slot.document %}Replace{% else %}Upload{% endif %}">
-        </form>
-        {% elif slot.upload_message %}<small>{{ slot.upload_message }}</small>{% endif %}
-      </td>
-    </tr>
+  {% with upload_id=slot.anchor %}
+  <article class="upload-row{% if slot.can_upload %} upload-layout{% endif %}" aria-labelledby="{{ upload_id }}{% if not token %} {{ upload_id }}-person{% endif %}">
+    <div>
+      <h4 id="{{ upload_id }}">{{ slot.doc_type.name }}</h4>
+      {% if not token %}
+      <p id="{{ upload_id }}-person"><strong>For:</strong> {% if slot.member %}{{ slot.member.full_name }}{% if slot.member.is_alternate %} (alternate){% endif %}{% else %}Team{% endif %}</p>
+      {% endif %}
+      <p class="muted" id="{{ upload_id }}-rules">{% if slot.requirement.required %}Required{% else %}Optional{% endif %} · PDF, up to {{ slot.doc_type.max_size_mb }} MB · {% if slot.due %}Due <time datetime="{{ slot.due|date:'c' }}">{{ slot.due|date:"M j, g:i A T" }}</time>{% else %}No due date{% endif %}</p>
+      {% if slot.doc_type.instructions %}<p class="prose">{{ slot.doc_type.instructions|linebreaksbr }}</p>{% endif %}
+      {% if slot.requirement.instructions %}<p class="prose">{{ slot.requirement.instructions|linebreaksbr }}</p>{% endif %}
+      {% if slot.requirement.template %}
+      <p><a href="{% url 'documents:template' slot.requirement.pk %}">Download {{ slot.region }}'s blank form (PDF)</a></p>
+      {% endif %}
+      {% with d=slot.document %}
+      <div class="upload-record">
+        <p>
+          {% if slot.status == "done" %}<strong class="upload-success">Accepted</strong>
+          {% elif slot.status == "rejected" %}<strong class="upload-attention">Needs a new upload</strong>
+          {% elif slot.status == "waiting" %}<strong>Uploaded · awaiting review</strong>
+          {% else %}{% include "documents/_status.html" with status=slot.status only %}{% endif %}
+        </p>
+        {% if d %}
+        <p>{% if token %}<a href="{% url 'documents:link_download' token d.pk %}">{{ d.original_name }}</a>{% else %}<a href="{% url 'documents:download' d.pk %}">{{ d.original_name }}</a>{% endif %}<br>
+          <small class="muted">Uploaded <time datetime="{{ d.uploaded_at|date:'c' }}">{{ d.uploaded_at|date:"M j, Y" }}</time></small></p>
+        {% if slot.status == "rejected" %}
+          {% if d.review_note %}<p class="prose"><strong>Review note:</strong> {{ d.review_note|linebreaksbr }}</p>{% endif %}
+          {% if slot.can_upload %}<p>Choose the corrected file and select <strong>Replace PDF</strong> to send it for review.</p>{% endif %}
+        {% endif %}
+        {% endif %}
+      </div>
+      {% endwith %}
+      {% if slot.upload_message and not slot.can_upload %}<p class="muted prose">{{ slot.upload_message }}</p>{% endif %}
+    </div>
+    {% if slot.can_upload %}
+    {% if token %}{% firstof slot.doc_type.name as upload_label %}{% else %}{% firstof slot.label as upload_label %}{% endif %}
+    <form class="upload-form" method="post" enctype="multipart/form-data">{% csrf_token %}
+      <input type="hidden" name="requirement" value="{{ slot.requirement.pk|stringformat:'d' }}">
+      {% if slot.member and not token %}<input type="hidden" name="member" value="{{ slot.member.pk|stringformat:'d' }}">{% endif %}
+      {% if slot == failed_slot %}{% include "uploads/_error.html" with upload_label=upload_label only %}{% endif %}
+      {% include "uploads/_file.html" with has_current=slot.document accept="application/pdf,.pdf" new_label="PDF for" replace_label="New PDF for" %}
+      {% include "uploads/_action.html" with has_current=slot.document item="PDF" for_whom=upload_label only %}
+    </form>
+    {% endif %}
+  </article>
+  {% endwith %}
   {% endfor %}
-  </tbody>
-</table>
-</div>
-{% empty %}
-<p>No documents are needed right now.</p>
-{% endfor %}
-<p><small>PDF files only. A document without a region's own form counts wherever it's asked for.</small></p>
-<p><small>Uploaded documents are kept privately, seen only by your team and the organizers of your region and competitions, and deleted after the season. See the <a href="{% url 'privacy' %}">privacy policy</a>.</small></p>
+  {% empty %}
+  <p class="notice">No documents are needed right now.</p>
+  {% endfor %}
+  {% if slots %}
+  <p class="muted prose"><small>The team's captain and coaches with team access, the organizers of its region and competitions, and portal administrators can access uploaded documents. Regional viewers can access documents when viewer access is enabled. Anyone with a student's private upload link can access that student's documents. See the <a href="{% url 'privacy' %}">privacy policy</a> for how long documents are kept.</small></p>
+  {% endif %}
+</section>
