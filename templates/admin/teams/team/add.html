@@ -22,7 +22,7 @@
     {% if form.coach_row_limit %}<input type="hidden" name="coach_row_limit" value="{{ form.coach_row_limit }}">{% endif %}
 {% endblock %}
 {% block additional_actions %}
-    {% if can_expand_coaches %}
+    {% if form.can_expand_coaches %}
         {% component "unfold/components/button.html" with submit=1 variant="default" name="add_coach_rows" value="1" %}Add coach rows{% endcomponent %}
     {% endif %}
 {% endblock %}

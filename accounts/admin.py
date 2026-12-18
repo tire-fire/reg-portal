@@ -97,18 +97,20 @@ class UserAdmin(ModelAdmin):
             # New local staff: no password yet; they choose one from the emailed link.
             obj.set_unusable_password()
         super().save_model(request, obj, form, change)
-        if not change:
-            def send_password_setup():
-                if _send_password_setup(request, obj):
-                    messages.success(request, f"Sent a password setup email to {obj.email}.")
+        if change:
+            return
 
-            transaction.on_commit(send_password_setup, using=obj._state.db, robust=True)
-            if not settings.LOCAL_STAFF_LOGIN:
-                messages.warning(
-                    request,
-                    "Staff login is set to SSO only, so this account can't sign in until staff "
-                    "login is local or both (STAFF_LOGIN, or [auth] staff_login in portal.ini).",
-                )
+        def send_password_setup():
+            if _send_password_setup(request, obj):
+                messages.success(request, f"Sent a password setup email to {obj.email}.")
+
+        transaction.on_commit(send_password_setup, using=obj._state.db, robust=True)
+        if not settings.LOCAL_STAFF_LOGIN:
+            messages.warning(
+                request,
+                "Staff login is set to SSO only, so this account can't sign in until staff "
+                "login is local or both (STAFF_LOGIN, or [auth] staff_login in portal.ini).",
+            )
 
     @admin.action(description="Export personal data (privacy request)")
     def export_personal_data(self, request, queryset):
@@ -122,10 +124,11 @@ class UserAdmin(ModelAdmin):
 
     @admin.action(description=_SET_PASSWORD_ACTION)
     def resend_welcome(self, request, queryset):
-        sent = skipped = 0
+        sent = 0
+        skipped = False
         for user in queryset.iterator():
             if user.is_sso:
-                skipped += 1
+                skipped = True
             elif _send_password_setup(request, user):
                 sent += 1
         if sent:

@@ -11,11 +11,7 @@
 <ul class="team-roster" aria-labelledby="team-roster" role="list">
   {% for coach, can_change, can_remove in coach_rows %}
     <li>
-      <div class="team-person">
-        <h3>{{ coach.full_name }}</h3>
-        <p class="muted">{{ coach.email }}</p>
-        {% include "teams/_answers.html" with member=coach %}
-      </div>
+      {% include "teams/_person.html" with member=coach only %}
       <div class="team-person-role">
         <span>Coach</span>
         <small{% if coach.is_verified %} class="is-done"{% endif %}>{% if coach.is_verified %}Verified{% elif coach.declined_at %}Declined{% else %}Invitation pending{% endif %}</small>
@@ -43,11 +39,7 @@
   {% endfor %}
   {% for m in team.roster %}
     <li>
-      <div class="team-person">
-        <h3>{{ m.full_name }}</h3>
-        {% if m.email %}<p class="muted">{{ m.email }}</p>{% endif %}
-        {% include "teams/_answers.html" with member=m %}
-      </div>
+      {% include "teams/_person.html" with member=m only %}
       <div class="team-person-role">
         <span>{% if m.is_alternate %}Alternate{% else %}{{ m.get_kind_display }}{% endif %}</span>
         {% if m.kind == "captain" %}<small{% if m.is_verified %} class="is-done"{% endif %}>{% if m.is_verified %}Verified{% else %}Not verified{% endif %}</small>{% endif %}

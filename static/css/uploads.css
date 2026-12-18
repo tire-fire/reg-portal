@@ -1,7 +1,3 @@
-.upload-page {
-  overflow-wrap: anywhere;
-}
-
 .upload-dates {
   display: flex;
   flex-wrap: wrap;
@@ -29,9 +25,7 @@
   margin-block-start: 2rem;
 }
 
-.upload-row h2,
-.upload-row h3,
-.upload-row h4 {
+.upload-row :is(h2, h3, h4) {
   margin-block-end: .4rem;
 }
 
@@ -84,11 +78,6 @@
   margin: 0;
 }
 
-.upload-form input[type="file"] {
-  width: 100%;
-  min-width: 0;
-}
-
 .upload-error {
   scroll-margin-block-start: 1rem;
 }
@@ -98,12 +87,7 @@
 }
 
 .upload-form .field-error {
-  display: block;
   margin-block-end: .75rem;
-}
-
-.upload-form :is(input[type="file"], textarea, .upload-confirmation) + .field-error {
-  margin-block-start: -.5rem;
 }
 
 .upload-page button[type="submit"] {
@@ -115,7 +99,7 @@
 }
 
 .upload-options,
-.upload-confirmation {
+.upload-form .upload-confirmation {
   display: flex;
   align-items: baseline;
   gap: .5rem;
@@ -133,7 +117,6 @@
 }
 
 .upload-form .upload-confirmation {
-  display: flex;
   margin-block-end: 1rem;
 }
 

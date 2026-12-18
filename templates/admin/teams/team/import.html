@@ -21,7 +21,6 @@
     <th scope="col" role="columnheader">School</th>
     <th scope="col" role="columnheader">Region</th>
     <th scope="col" role="columnheader">People</th>
-    <th scope="col" role="columnheader">Result</th>
 {% endblock %}
 
 {% block result_row %}
@@ -32,16 +31,14 @@
     <td role="cell"><span class="portal-review-label" aria-hidden="true">School:</span> {{ r.school|default:"—" }}</td>
     <td role="cell"><span class="portal-review-label" aria-hidden="true">Region:</span> {{ r.region|default:"—" }}</td>
     <td role="cell" class="portal-number"><span class="portal-review-label" aria-hidden="true">People:</span> {{ r.people }}</td>
-    <td role="cell">
-        <span class="portal-review-label" aria-hidden="true">Result:</span>
-        {% if r.errors %}
-            <ul class="portal-error">{% for e in r.errors %}<li>{{ e }}</li>{% endfor %}</ul>
-        {% elif r.team %}
-            <a class="portal-link" href="{% url 'admin:teams_team_change' r.team.pk %}">Created {{ r.team.team_id }}</a>
-        {% else %}
-            <span class="portal-success">Ready</span>
-        {% endif %}
-    </td>
+{% endblock %}
+
+{% block result %}
+    {% if r.team %}
+        <a class="portal-link" href="{% url 'admin:teams_team_change' r.team.pk %}">Created {{ r.team.team_id }}</a>
+    {% else %}
+        <span class="portal-success">Ready</span>
+    {% endif %}
 {% endblock %}
 
 {% block import_options %}

@@ -15,7 +15,7 @@ from accounts.roles import is_staff_member
 from core import custom_fields, rules as team_rules_mod
 from core.emails import absolute_url
 from core.markdown import render_markdown
-from core.models import PaymentPage, PortalSettings, Season
+from core.models import PaymentPage, Season
 from documents import services as document_services
 
 from . import services
@@ -146,22 +146,23 @@ def register(request, code=None):
         _restore_registration_draft(form, submitted)
         members.restore_draft(submitted)
         coaches.restore_draft(submitted, additional=COACH_ROW_BATCH)
-    elif coaches.is_bound and coaches.management_form.is_valid():
-        submitted_rows = coaches.total_form_count()
+    elif (
+        coaches.is_bound and coaches.management_form.is_valid()
+        and 0 <= coaches.total_form_count() < initial_coaches
+    ):
         # On retry, restore the initial blank allowance and keep all submitted rows.
-        if 0 <= submitted_rows < initial_coaches:
-            coach_data = data.copy()
-            coach_data["coaches-TOTAL_FORMS"] = str(initial_coaches)
-            coaches = CoachFormSet(coach_data, prefix="coaches")
+        coach_data = data.copy()
+        coach_data["coaches-TOTAL_FORMS"] = str(initial_coaches)
+        coaches = CoachFormSet(coach_data, prefix="coaches")
 
-    form_valid = data is not None and form.is_valid()
-    members_valid = data is not None and members.is_valid()
-    coaches_valid = data is not None and coaches.is_valid()
+    form_valid, coaches_valid, members_valid = (item.is_valid() for item in (form, coaches, members))
     coach_error = None
     if form_valid and coaches_valid:
-        rules = form.region_rules.get(form.cleaned_data["region"])
+        coach_rows = tuple(
+            (row.cleaned_data["full_name"], row.cleaned_data["email"]) for row in coaches if not row.is_blank
+        )
         try:
-            services.check_coaches(rules, sum(1 for c in coaches if not c.is_blank))
+            services.check_coaches(form.region_rules[form.cleaned_data["region"]], len(coach_rows))
         except TeamRuleError as exc:
             coach_error = str(exc)
 
@@ -170,7 +171,7 @@ def register(request, code=None):
         and members_valid
         and coaches_valid
         and coach_error is None
-        and check_member_emails(form, members, coaches)
+        and check_member_emails(form, coaches, members)
     ):
         data = form.cleaned_data
         reg = services.Registration(
@@ -180,9 +181,7 @@ def register(request, code=None):
             region=data["region"],
             captain_name=data["captain_name"],
             captain_email=data.get("captain_email", ""),
-            coaches=tuple(
-                (c.cleaned_data["full_name"], c.cleaned_data["email"]) for c in coaches if not c.is_blank
-            ),
+            coaches=coach_rows,
             password=data.get("password"),
             members=tuple(
                 (m.cleaned_data["full_name"], m.cleaned_data["email"],
@@ -264,15 +263,9 @@ def register_check(request):
             as_captain=field == "captain_email",
             user=request.user if request.user.is_authenticated else None,
         )
-        if problem == services.ACCOUNT_EXISTS:
-            return JsonResponse({
-                "status": "error",
-                "code": "account_exists",
-                "message": problem,
-            })
         if problem:
-            return JsonResponse({"status": "error", "code": "email_taken", "message": problem})
-        return JsonResponse({"status": "ok"})
+            code = "account_exists" if problem == services.ACCOUNT_EXISTS else "email_taken"
+            return JsonResponse({"status": "error", "code": code, "message": problem})
     return JsonResponse({"status": "ok"})
 
 
@@ -573,19 +566,7 @@ def coach_change(request, team_id, member_id):
     old = get_object_or_404(TeamMember, team=team, pk=member_id, kind=TeamMember.Kind.COACH)
     if not services.can_change_coach(request.user, team, old):
         raise PermissionDenied
-    form = CoachForm(request.POST or None)
-    if request.method == "POST" and form.is_valid():
-        try:
-            services.change_coach(team, actor=request.user, old=old, **form.cleaned_data)
-        except TeamRuleError as exc:
-            form.add_error(None, str(exc))
-        else:
-            messages.success(request, "Coach changed. An invitation was requested.")
-            return back_to_team(request, team)
-    return render(request, "teams/coach_form.html", {
-        "team": team, "form": form, "old": old, "title": f"Change coach {old.full_name}",
-        "back_url": _team_return_url(request, team, section="team-roster"),
-    })
+    return _coach_form(request, team, old=old)
 
 
 @login_required
@@ -593,19 +574,30 @@ def coach_add(request, team_id):
     team = load_team(team_id)
     if not services.can_add_coach(request.user, team):
         raise PermissionDenied
+    return _coach_form(request, team)
+
+
+def _coach_form(request, team, *, old=None):
     form = CoachForm(request.POST or None)
     if request.method == "POST" and form.is_valid():
         try:
-            services.add_coach(team, actor=request.user, **form.cleaned_data)
+            if old is None:
+                services.add_coach(team, actor=request.user, **form.cleaned_data)
+            else:
+                services.change_coach(team, actor=request.user, old=old, **form.cleaned_data)
         except TeamRuleError as exc:
             form.add_error(None, str(exc))
         else:
-            messages.success(request, "Coach added. An invitation was requested.")
+            action = "added" if old is None else "changed"
+            messages.success(request, f"Coach {action}. An invitation was requested.")
             return back_to_team(request, team)
-    return render(request, "teams/coach_form.html", {
+    context = {
         "team": team, "form": form, "title": "Add coach",
         "back_url": _team_return_url(request, team, section="team-roster"),
-    })
+    }
+    if old is not None:
+        context.update(old=old, title=f"Change coach {old.full_name}")
+    return render(request, "teams/coach_form.html", context)
 
 
 @login_required

@@ -1,0 +1,19 @@
+<section class="team-registration-person" data-row>
+  <header class="team-registration-person-head">
+    <h3 id="{{ row.prefix }}-heading" tabindex="-1" data-row-title>{{ title }} {{ forloop.counter }}</h3>
+    <button type="button" class="secondary outline" data-remove hidden>Remove {{ title|lower }}</button>
+  </header>
+  {% if row.non_field_errors %}<p class="notice">{{ row.non_field_errors|join:" " }}</p>{% endif %}
+  <div class="grid">
+    <div>{% include "_field.html" with field=row.full_name %}</div>
+    <div>{% include "_field.html" with field=row.email %}</div>
+  </div>
+  {% if row.presentation_role %}{% include "_field.html" with field=row.presentation_role %}{% endif %}
+  {% if row.is_alternate or row.is_graduate %}
+  <div class="grid">
+    {% if row.is_alternate %}<div>{% include "_field.html" with field=row.is_alternate %}</div>{% endif %}
+    {% if row.is_graduate %}<div>{% include "_field.html" with field=row.is_graduate %}</div>{% endif %}
+  </div>
+  {% endif %}
+  {% for field in row.question_fields %}{% include "_field.html" %}{% endfor %}
+</section>

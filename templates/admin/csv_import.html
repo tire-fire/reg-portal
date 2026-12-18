@@ -10,7 +10,7 @@
         <section class="portal-section" aria-labelledby="csv-results">
             <h3 class="portal-display" id="csv-results">{% if committed %}Import results{% else %}{% block preview_title %}Preview: nothing has been saved yet{% endblock %}{% endif %}</h3>
             {% if not committed %}
-                <form method="post" enctype="multipart/form-data" class="portal-import-confirm">
+                <form method="post" class="portal-import-confirm">
                     {% csrf_token %}
                     <input type="hidden" name="csv_text" value="{{ csv_text }}">
                     <input type="hidden" name="step" value="import">
@@ -26,26 +26,32 @@
             <p class="mb-3"><a class="portal-link" href="#csv-upload">{% if committed %}Check another file{% else %}Choose a replacement file{% endif %}</a></p>
             <div class="portal-scroll portal-review" role="region" aria-labelledby="csv-results" tabindex="0">
                 <table class="portal-table" role="table">
-                    <thead role="rowgroup"><tr role="row">{% block columns %}
-                        <th scope="col" role="columnheader">Row</th>
-                        <th scope="col" role="columnheader">Record</th>
+                    <thead role="rowgroup"><tr role="row">
+                        {% block columns %}
+                            <th scope="col" role="columnheader">Row</th>
+                            <th scope="col" role="columnheader">Record</th>
+                        {% endblock %}
                         <th scope="col" role="columnheader">Result</th>
-                    {% endblock %}</tr></thead>
+                    </tr></thead>
                     <tbody role="rowgroup">
                         {% for r in results %}
-                            <tr role="row">{% block result_row %}
-                                <th scope="row" role="rowheader" class="portal-number"><span class="portal-review-label" aria-hidden="true">Row:</span> {{ r.line }}</th>
-                                <td role="cell"><span class="portal-review-label" aria-hidden="true">Record:</span> {{ r.label|default:"—" }}</td>
+                            <tr role="row">
+                                {% block result_row %}
+                                    <th scope="row" role="rowheader" class="portal-number"><span class="portal-review-label" aria-hidden="true">Row:</span> {{ r.line }}</th>
+                                    <td role="cell"><span class="portal-review-label" aria-hidden="true">Record:</span> {{ r.label|default:"—" }}</td>
+                                {% endblock %}
                                 <td role="cell">
+                                    <span class="portal-review-label" aria-hidden="true">Result:</span>
                                     {% if r.errors %}
-                                        <span class="portal-review-label" aria-hidden="true">Result:</span>
                                         <ul class="portal-error">{% for e in r.errors %}<li>{{ e }}</li>{% endfor %}</ul>
                                     {% else %}
-                                        <p><span class="portal-review-label" aria-hidden="true">Result:</span> <span class="portal-success">{% if committed %}{{ r.action|capfirst }}d{% else %}Will {{ r.action }}{% endif %}</span></p>
-                                        {% include "admin/_review_warnings.html" with warnings=r.warnings only %}
+                                        {% block result %}
+                                            <span class="portal-success">{% if committed %}{{ r.action|capfirst }}d{% else %}Will {{ r.action }}{% endif %}</span>
+                                            {% include "admin/_review_warnings.html" with warnings=r.warnings only %}
+                                        {% endblock %}
                                     {% endif %}
                                 </td>
-                            {% endblock %}</tr>
+                            </tr>
                         {% endfor %}
                     </tbody>
                 </table>

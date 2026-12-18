@@ -8,41 +8,17 @@
     <p><strong>{{ team.school_name }}</strong> · Team ID <code>{{ team.team_id }}</code></p>
   </hgroup>
 
-  {% if statuses or competition.starts_at or competition.ends_at %}
+  {% if dates %}
   <dl class="upload-dates">
-    {% if statuses %}
+    {% for label, date in dates %}
     <div>
-      <dt>Submission deadline</dt>
-      <dd>{% if competition.deadline %}<time datetime="{{ competition.deadline|date:'c' }}">{{ competition.deadline|date:"M j, Y g:i A T" }}</time>{% else %}No deadline set{% endif %}</dd>
+      <dt>{{ label }}</dt>
+      <dd>{% if date %}<time datetime="{{ date|date:'c' }}">{{ date|date:"M j, Y g:i A T" }}</time>{% else %}No deadline set{% endif %}</dd>
     </div>
-    {% if competition.submissions_open_at %}
-    <div>
-      <dt>Submissions open</dt>
-      <dd><time datetime="{{ competition.submissions_open_at|date:'c' }}">{{ competition.submissions_open_at|date:"M j, Y g:i A T" }}</time></dd>
-    </div>
-    {% endif %}
-    {% endif %}
-    {% if competition.starts_at %}
-    <div>
-      <dt>Competition starts</dt>
-      <dd><time datetime="{{ competition.starts_at|date:'c' }}">{{ competition.starts_at|date:"M j, Y g:i A T" }}</time></dd>
-    </div>
-    {% endif %}
-    {% if competition.ends_at %}
-    <div>
-      <dt>Competition ends</dt>
-      <dd><time datetime="{{ competition.ends_at|date:'c' }}">{{ competition.ends_at|date:"M j, Y g:i A T" }}</time></dd>
-    </div>
-    {% endif %}
+    {% endfor %}
   </dl>
   {% endif %}
-  {% if failed_form and not failed_slot %}
-    {% if statuses %}
-      {% include "uploads/_error.html" with target_error="Choose a submission item on this page and select your file again." only %}
-    {% else %}
-      {% include "uploads/_error.html" with target_error="There are no submission items available." only %}
-    {% endif %}
-  {% endif %}
+  {% if upload_error %}{% include "uploads/_error.html" with target_error=upload_error only %}{% endif %}
   {% if statuses %}
   {% if competition.deadline %}
   <p class="muted prose">{% if competition.late_policy == "block" %}Teams can't upload at or after the deadline.{% elif competition.late_policy == "penalty" %}Uploads at or after the deadline are marked late and incur a penalty: {{ competition.late_penalty }}{% else %}Uploads at or after the deadline are accepted and marked late.{% endif %}</p>
@@ -100,7 +76,7 @@
       <form class="upload-form" method="post" enctype="multipart/form-data">{% csrf_token %}
         <input type="hidden" name="slot" value="{{ slot_id }}">
         {% if slot == failed_slot %}
-          {% include "uploads/_error.html" with upload_label=upload_label errors=failed_form.non_field_errors only %}
+          {% include "uploads/_error.html" with upload_label=upload_label only %}
         {% endif %}
         {% include "uploads/_file.html" with has_current=status.current accept=slot.accept new_label="File for" replace_label="New version of" %}
         {% if is_team %}
@@ -109,8 +85,9 @@
           <fieldset data-ai-disclosure>
             <legend>Did you use AI tools for this?</legend>
             <div class="upload-options">
-              <label><input type="radio" name="ai_used" value="no" required{% if slot == failed_slot and ai_used.value == "no" %} checked{% endif %}{% if slot == failed_slot and ai_used.errors %} aria-invalid="true" aria-describedby="{{ upload_id }}-ai-used-error"{% endif %}> No</label>
-              <label><input type="radio" name="ai_used" value="yes" required{% if slot == failed_slot and ai_used.value == "yes" %} checked{% endif %}{% if slot == failed_slot and ai_used.errors %} aria-invalid="true" aria-describedby="{{ upload_id }}-ai-used-error"{% endif %}> Yes</label>
+              {% for value, label in ai_choices %}
+              <label><input type="radio" name="ai_used" value="{{ value }}" required{% if slot == failed_slot and ai_used.value == value %} checked{% endif %}{% if slot == failed_slot and ai_used.errors %} aria-invalid="true" aria-describedby="{{ upload_id }}-ai-used-error"{% endif %}> {{ label }}</label>
+              {% endfor %}
             </div>
             {% if slot == failed_slot and ai_used.errors %}{% include "uploads/_field_error.html" with field_id=upload_id|add:"-ai-used" errors=ai_used.errors only %}{% endif %}
             <div data-ai-details>

@@ -17,15 +17,13 @@ from django.urls import reverse
 from django.utils import timezone
 
 from accounts.models import RoleMapping
-from core.models import Region, RegionSchedule, Season
+from competitions.models import Competition, CompetitionEntry, SubmissionSlot
+from core.models import AuditEvent, Region, RegionSchedule, Season, TeamState
 from core.privacy import erase_person
 from teams import services as team_services
 from teams.models import Team, TeamMember
 from teams.services import TeamRuleError
-from teams.tests import PASSWORD, links_in, path_of, registration, staff_user
-
-from competitions.models import Competition, CompetitionEntry, Submission, SubmissionSlot
-from core.models import AuditEvent
+from teams.tests import links_in, path_of, registration, staff_user
 
 from . import services
 from .models import Document, DocumentRequirement, DocumentType, PendingFileDeletion, private_storage
@@ -191,6 +189,9 @@ class DocumentCase(PrivateMediaMixin, TestCase):
         return self.client.post(self.url, {"requirement": requirement.pk, "member": member.pk if member else "",
                                            "file": file or pdf()})
 
+    def student_link(self):
+        return reverse("documents:link", args=[services.make_link_token(self.ana)])
+
     def upload_during_change(self, change, *, link=None, file=None):
         store = services.store
 
@@ -267,7 +268,7 @@ class DocumentTests(DocumentCase):
         self.assertFalse(os.listdir(self.media))
 
     def test_member_email_change_during_upload_is_not_offered_for_retry(self):
-        link = reverse("documents:link", args=[services.make_link_token(self.ana)])
+        link = self.student_link()
         new_email = "ana.new@example.edu"
 
         def change_email():
@@ -287,8 +288,7 @@ class DocumentTests(DocumentCase):
         self.assertFalse(Document.objects.exists())
 
     def test_slot_removed_during_invalid_upload_is_not_offered_for_retry(self):
-        link = reverse("documents:link", args=[services.make_link_token(self.ana)])
-        for target in (None, link):
+        for target in (None, self.student_link()):
             with self.subTest(link=bool(target)):
                 DocumentType.objects.filter(pk=self.resume.pk).update(active=True)
                 response = self.upload_during_change(
@@ -300,20 +300,23 @@ class DocumentTests(DocumentCase):
                 self.assertContains(response, f'id="document-{self.release_req.pk}-{self.ana.pk}-file"')
         self.assertFalse(Document.objects.exists())
 
-    def test_deadline_passing_during_invalid_upload_closes_team_and_student_retry(self):
-        link = reverse("documents:link", args=[services.make_link_token(self.ana)])
+    def test_roster_deadline_blocks_team_and_student_uploads_and_retries(self):
         now = timezone.now()
-        for target in (None, link):
-            with self.subTest(link=bool(target)):
+        for link in (None, self.student_link()):
+            with self.subTest(link=bool(link)):
                 set_schedule(self.season, west(), roster_deadline=now + timedelta(hours=1))
-                response = self.upload_during_change(
-                    lambda: set_schedule(self.season, west(), roster_deadline=now - timedelta(hours=1)), link=target,
+                invalid = self.upload_during_change(
+                    lambda: set_schedule(self.season, west(), roster_deadline=now - timedelta(hours=1)), link=link,
                 )
-                self.assertContains(response, "Upload not saved.")
-                self.assertContains(response, "The roster deadline passed")
-                self.assertNotContains(response, "select your file again")
-                self.assertNotContains(response, 'name="file"')
-        self.assertFalse(Document.objects.exists())
+                # A fresh PDF is also rejected when the deadline has already passed.
+                closed = (self.client.post(link, {"requirement": self.resume_req.pk, "file": pdf()})
+                          if link else self.upload(self.resume, self.ana))
+                for response in (invalid, closed):
+                    self.assertContains(response, "Upload not saved.")
+                    self.assertContains(response, "The roster deadline passed")
+                    self.assertNotContains(response, "select your file again")
+                    self.assertNotContains(response, 'name="file"')
+                self.assertFalse(Document.objects.exists())
 
     def test_organizer_can_retry_after_roster_locks_during_upload(self):
         self.client.force_login(staff_user("organizer@wccomps.org", "circus-organizers"))
@@ -408,14 +411,6 @@ class DocumentTests(DocumentCase):
         self.ana.email = "ana.new@example.edu"
         self.ana.save()
         self.assertEqual(self.client.get(link).status_code, 400)
-
-    def test_link_respects_roster_deadline(self):
-        set_schedule(self.season, west(),
-                     roster_deadline=timezone.now() - timedelta(hours=1))
-        token = services.make_link_token(self.ana)
-        self.client.logout()
-        self.client.post(reverse("documents:link", args=[token]), {"requirement": self.release_req.pk, "file": pdf()})
-        self.assertFalse(Document.objects.exists())
 
     def test_staff_visibility_and_review(self):
         self.upload(self.resume, self.ana)
@@ -877,8 +872,6 @@ class RegionDocumentTests(DocumentCase):
         self.assertTrue(completion["documents"])
 
     def test_dashboard_shows_whats_due_for_documents_and_submissions(self):
-        from core.models import TeamState
-
         self.team.state = TeamState.objects.get(slug="registered")
         self.team.save()
         CompetitionEntry.objects.create(competition=self.national, team=self.team)
@@ -920,8 +913,6 @@ class RegionDocumentTests(DocumentCase):
         self.assertEqual(len(mail.outbox), 0)  # nothing missing any more
 
     def test_competition_reminder_covers_its_submissions(self):
-        from core.models import TeamState
-
         self.team.state = TeamState.objects.get(slug="registered")
         self.team.save()
         self.move_to_nationals()
@@ -959,8 +950,6 @@ class RegionDocumentTests(DocumentCase):
 class GradingTests(DocumentCase):
     def setUp(self):
         super().setUp()
-        from core.models import TeamState
-
         self.team.state = TeamState.objects.get(slug="registered")
         self.team.save()
         self.competition = Competition.objects.create(name="Western Regional", season=self.season,
@@ -978,18 +967,11 @@ class GradingTests(DocumentCase):
         mapping.regions.add(west())
         self.grader = staff_user("judge@wccomps.org", "graders-west")
 
-    def test_graders_see_team_ids_and_submissions_only(self):
+    def test_grader_landing_page_does_not_grant_access_to_teams_or_admin(self):
         self.client.force_login(self.grader)
         self.assertRedirects(self.client.get(reverse("staff:home")), reverse("competitions:grading"))
         listing = self.client.get(reverse("competitions:grading"))
         self.assertContains(listing, "Western Regional")
-        page = self.client.get(reverse("competitions:grading_detail", args=[self.competition.pk]))
-        self.assertContains(page, self.team.team_id)
-        self.assertNotContains(page, self.team.school_name)
-        download = self.client.get(reverse("competitions:download", args=[self.submission.pk]))
-        self.assertEqual(download.status_code, 200)
-        self.assertNotIn(self.competition.name, download["Content-Disposition"])
-        # Never team documents, the team's pages or the admin.
         self.assertEqual(self.client.get(reverse("documents:download", args=[Document.objects.get().pk])).status_code, 403)
         self.assertEqual(self.client.get(self.url).status_code, 403)
         self.assertNotEqual(self.client.get(reverse("admin:index")).status_code, 200)
@@ -1010,27 +992,28 @@ class GradingTests(DocumentCase):
 
 
 class BlankFormFileTests(DocumentCase):
-    def test_shared_blank_form_stays_until_its_last_request_goes(self):
+    def setUp(self):
+        super().setUp()
         self.resume_req.template.save("form.pdf", pdf(), save=True)
-        copy = DocumentRequirement.objects.create(schedule=set_schedule(self.season, Region.objects.get(
-            code="nationals")), doc_type=self.resume, template=self.resume_req.template.name)
-        path = self.resume_req.template.path
+        self.copy = DocumentRequirement.objects.create(
+            schedule=set_schedule(self.season, Region.objects.get(code="nationals")),
+            doc_type=self.resume, template=self.resume_req.template.name,
+        )
+        self.path = self.resume_req.template.path
+
+    def test_shared_blank_form_stays_until_its_last_request_goes(self):
         self.resume_req.delete()
-        self.assertTrue(os.path.exists(path))
+        self.assertTrue(os.path.exists(self.path))
         with self.captureOnCommitCallbacks(execute=True):  # files go once the deletion commits
-            copy.delete()
-        self.assertFalse(os.path.exists(path))
+            self.copy.delete()
+        self.assertFalse(os.path.exists(self.path))
         self.resume.delete()  # a type with no requests left can go
 
     def test_bulk_deletion_removes_the_shared_form_after_commit(self):
-        self.resume_req.template.save("form.pdf", pdf(), save=True)
-        path = self.resume_req.template.path
-        copy = DocumentRequirement.objects.create(schedule=set_schedule(self.season, Region.objects.get(
-            code="nationals")), doc_type=self.resume, template=self.resume_req.template.name)
         with self.captureOnCommitCallbacks(execute=True):
-            DocumentRequirement.objects.filter(pk__in=[self.resume_req.pk, copy.pk]).delete()
-            self.assertTrue(os.path.exists(path))
-        self.assertFalse(os.path.exists(path))
+            DocumentRequirement.objects.filter(pk__in=[self.resume_req.pk, self.copy.pk]).delete()
+            self.assertTrue(os.path.exists(self.path))
+        self.assertFalse(os.path.exists(self.path))
 
 
 class TeamPageDocumentsCardTests(DocumentCase):

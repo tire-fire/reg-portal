@@ -1,12 +1,12 @@
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from io import StringIO
-from time import monotonic, sleep
 
 from django.core.management import CommandError, call_command
-from django.db import connection, transaction
+from django.db import transaction
 from django.test import TestCase, TransactionTestCase, skipUnlessDBFeature
 
 from core.models import AuditEvent, Region, Season, TeamState
+from core.testing import submit_blocked
 from documents.models import PendingFileDeletion
 from teams.models import Team, TeamMember
 from teams.services import add_member, lock_seasons
@@ -31,39 +31,15 @@ class ErasureCommandTests(TestCase):
 class ConcurrentErasureTests(TransactionTestCase):
     serialized_rollback = True
 
-    def _wait_for_lock(self, worker, backend_pid):
-        pid = backend_pid.result(timeout=5)
-        deadline = monotonic() + 5
-        with connection.cursor() as cursor:
-            while monotonic() < deadline:
-                cursor.execute("SELECT pg_backend_pid() = ANY(pg_blocking_pids(%s))", [pid])
-                if cursor.fetchone()[0]:
-                    return
-                if worker.done():
-                    worker.result()
-                    break
-                sleep(0.01)
-        self.fail("Privacy command did not wait for the season lock")
-
     def test_promotion_while_purge_waits_cancels_deletion(self):
         season = Season.objects.create(name="Promotion test", code="PRO")
-        backend_pid = Future()
-
-        def purge():
-            try:
-                with connection.cursor() as cursor:
-                    cursor.execute("SELECT pg_backend_pid()")
-                    backend_pid.set_result(cursor.fetchone()[0])
-                call_command("privacy_purge_season", season.code, "--yes", stdout=StringIO())
-            finally:
-                connection.close()
-
         with ThreadPoolExecutor(max_workers=1) as pool:
             with transaction.atomic():
                 Season.objects.filter(is_current=True).update(is_current=False)
                 Season.objects.filter(pk=season.pk).update(is_current=True)
-                worker = pool.submit(purge)
-                self._wait_for_lock(worker, backend_pid)
+                worker = submit_blocked(
+                    pool, call_command, "privacy_purge_season", season.code, "--yes", stdout=StringIO()
+                )
             with self.assertRaisesMessage(CommandError, "Purge only past seasons"):
                 worker.result(timeout=5)
         self.assertFalse(AuditEvent.objects.filter(kind="privacy.purged").exists())
@@ -78,30 +54,15 @@ class ConcurrentErasureTests(TransactionTestCase):
             state=TeamState.objects.get(slug="pending"),
         )
         email = "late-member@example.edu"
-        backend_pid = Future()
-
-        def erase():
-            try:
-                output = StringIO()
-                with transaction.atomic():
-                    with connection.cursor() as cursor:
-                        cursor.execute("SET LOCAL lock_timeout = '10s'")
-                        cursor.execute("SELECT pg_backend_pid()")
-                        backend_pid.set_result(cursor.fetchone()[0])
-                    call_command("privacy_erase", email, "--yes", stdout=output)
-                return output.getvalue()
-            finally:
-                connection.close()
-
+        output = StringIO()
         with ThreadPoolExecutor(max_workers=1) as pool:
             with transaction.atomic():
                 lock_seasons([season.pk])
-                erasure = pool.submit(erase)
-                self._wait_for_lock(erasure, backend_pid)
+                erasure = submit_blocked(pool, call_command, "privacy_erase", email, "--yes", stdout=output)
                 late_member = add_member(team, full_name="Late Member", email=email)
-            output = erasure.result(timeout=5)
+            erasure.result(timeout=5)
 
-        self.assertEqual(output.splitlines(), [
+        self.assertEqual(output.getvalue().splitlines(), [
             f"- Remove Late Member from {team.team_id} and delete their documents",
             "- Remove the email from 1 timeline entry",
             "Database records erased.",

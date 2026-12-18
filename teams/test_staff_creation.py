@@ -80,18 +80,8 @@ class StaffTeamCreationTests(TestCase):
         self.assertContains(duplicate, "Each person on the team needs a different email address.")
         self.assertFalse(Team.objects.exists())
 
-    def test_selected_regions_lower_limit_controls_creation(self):
-        self.set_coach_rules(1, 1)
-        southwest = Region.objects.get(code="southwest")
-        RoleMapping.objects.get(group_name="circus-org-west").regions.add(southwest)
-        self.set_coach_rules(1, 2, region=southwest)
-
-        response = self.post(coach_name_2="Second Coach", coach_email_2="second@example.edu")
-        self.assertContains(response, "A team can have at most 1 coach.")
-        self.assertFalse(Team.objects.exists())
-
     def test_high_optional_limit_keeps_other_region_usable(self):
-        self.set_coach_rules(1, 2)
+        self.set_coach_rules(1, 1)
         southwest = Region.objects.get(code="southwest")
         RoleMapping.objects.get(group_name="circus-org-west").regions.add(southwest)
         self.set_coach_rules(1, 500, region=southwest)
@@ -110,6 +100,10 @@ class StaffTeamCreationTests(TestCase):
         self.assertContains(expanded, 'name="captain_email" value="unfinished"')
         self.assertNotContains(expanded, "This field is required.")
         self.assertNotContains(expanded, "Enter a valid email address.")
+        self.assertFalse(Team.objects.exists())
+
+        rejected = self.post(coach_name_2="Second Coach", coach_email_2="second@example.edu")
+        self.assertContains(rejected, "A team can have at most 1 coach.")
         self.assertFalse(Team.objects.exists())
 
         response = self.post(**{f"coach_email_{i}": "" for i in range(2, 11)})

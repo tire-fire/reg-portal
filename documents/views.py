@@ -39,21 +39,20 @@ def _upload(request, team, slots, *, via, link_member=None):
     """Return the bound form, its requested slot, and the saved document, if any."""
     form = UploadForm(request.POST, request.FILES)
     valid = form.is_valid()
-    member_id = form.cleaned_data.get("member")
+    data = form.cleaned_data
+    member_id = data.get("member")
     if "member" in form.errors or (link_member and member_id not in (None, link_member.pk)):
         return form, None, None
     if link_member:
         member_id = link_member.pk
     # Match only displayed requirements and people, never arbitrary POSTed IDs.
-    slot = _find_slot(slots, form.cleaned_data.get("requirement"), member_id)
-    if not valid or slot is None or not slot.can_upload:
-        return form, slot, None
-    try:
-        document = services.store(team, slot.requirement, slot.member, form.cleaned_data["file"],
-                                  actor=request.user, via=via)
-    except ValidationError as exc:
-        form.add_error("file", exc)
-        return form, slot, None
+    slot = _find_slot(slots, data.get("requirement"), member_id)
+    document = None
+    if valid and slot and slot.can_upload:
+        try:
+            document = services.store(team, slot.requirement, slot.member, data["file"], actor=request.user, via=via)
+        except ValidationError as exc:
+            form.add_error("file", exc)
     return form, slot, document
 
 
@@ -75,16 +74,13 @@ def _retry_slot(attempted, slots, *, people):
 
 
 def _team_document_access(user, team):
-    staff = services.is_document_staff(user, team)
-    if not user.is_authenticated or not (staff or team_services.can_view_team(user, team)):
+    if not user.is_authenticated:
         raise PermissionDenied
-    return bool(team_services.member_role_for(user, team)), staff
-
-
-def _team_slots(user, team, *, member, staff):
-    if staff or member:
-        return services.mark_uploadable(services.slots(team), team, staff=staff)
-    return services.slots(team, types=services.visible_types(user, team))
+    member = bool(team_services.member_role_for(user, team))
+    staff = services.is_document_staff(user, team)
+    if not (member or staff or team_services.can_view_team(user, team)):
+        raise PermissionDenied
+    return member, staff
 
 
 @login_required
@@ -92,12 +88,12 @@ def team_documents(request, team_id):
     user = request.user
     team = load_team(team_id)
     is_team_member, staff = _team_document_access(user, team)
-    if request.method == "POST" and not (is_team_member or staff):
-        raise PermissionDenied
-    slots = _team_slots(user, team, member=is_team_member, staff=staff)
     failed_form = failed_slot = upload_error = None
     if request.method == "POST":
+        if not (is_team_member or staff):
+            raise PermissionDenied
         via = Document.Via.TEAM if is_team_member else Document.Via.STAFF
+        slots = services.upload_slots(team, staff=staff)
         failed_form, attempted, document = _upload(request, team, slots, via=via)
         if document:
             messages.success(request, f"Uploaded {attempted.label}: {document.original_name}.")
@@ -107,10 +103,13 @@ def team_documents(request, team_id):
         user = get_user(request)
         team = load_team(team_id)
         is_team_member, staff = _team_document_access(user, team)
-        slots = _team_slots(user, team, member=is_team_member, staff=staff)
-        if is_team_member or staff:
+    if is_team_member or staff:
+        slots = services.upload_slots(team, staff=staff)
+        if failed_form is not None:
             failed_slot, upload_error = _retry_slot(attempted, slots, people=team.members.all())
-        else:
+    else:
+        slots = services.slots(team, types=services.visible_types(user, team))
+        if failed_form is not None:
             upload_error = "You no longer have permission to upload documents for this team."
     eligible = {s.member.pk for s in slots if s.can_upload and s.member and s.member.kind == TeamMember.Kind.MEMBER}
     return render(request, "documents/team.html", {
@@ -167,7 +166,7 @@ def link_page(request, token):
     if member is None:
         return render(request, "documents/link_invalid.html", status=400)
     team = member.team
-    slots = services.mark_uploadable(services.slots(team, member=member), team)
+    slots = services.upload_slots(team, member=member)
     failed_form = failed_slot = upload_error = None
     if request.method == "POST":
         failed_form, attempted, document = _upload(request, team, slots, via=Document.Via.LINK, link_member=member)
@@ -179,7 +178,7 @@ def link_page(request, token):
         if member is None:
             return render(request, "documents/link_invalid.html", status=400)
         team = member.team
-        slots = services.mark_uploadable(services.slots(team, member=member), team)
+        slots = services.upload_slots(team, member=member)
         failed_slot, upload_error = _retry_slot(attempted, slots, people=(member,))
     return render(request, "documents/link.html", {
         "member": member,

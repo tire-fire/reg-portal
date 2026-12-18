@@ -7,9 +7,10 @@
     <h1>{{ title }}</h1>
     <p>Team <code>{{ team.team_id }}</code> · {{ team.school_name }}</p>
   </hgroup>
+  {% block instructions %}{% endblock %}
   <form method="post">{% csrf_token %}
     {% include "form_fields.html" %}
-    <button type="submit">Save</button>
+    <button type="submit">{% block submit_label %}Save{% endblock %}</button>
   </form>
 </section>
 {% endblock %}

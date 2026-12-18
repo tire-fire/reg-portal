@@ -645,31 +645,43 @@ class LoginThrottleTests(TestCase):
         self.assertContains(response, "Too many failed attempts")
 
 
+def _register_data(coaches=(), members=(), **overrides):
+    data = {
+        "school_name": "Riverside College", "school_city": "Austin", "school_state": "TX",
+        "region": Region.objects.get(code="western").id,
+        "captain_name": "Robin", "captain_email": "robin@example.edu",
+        "password": PASSWORD, "password_confirm": PASSWORD,
+    }
+    for prefix, rows in (("coaches", coaches), ("members", members)):
+        data[f"{prefix}-TOTAL_FORMS"] = str(len(rows))
+        data[f"{prefix}-INITIAL_FORMS"] = "0"
+        for i, (name, email) in enumerate(rows):
+            data[f"{prefix}-{i}-full_name"] = name
+            data[f"{prefix}-{i}-email"] = email
+    data.update(overrides)
+    return data
+
+
 class RegistrationValidationTests(TestCase):
     def setUp(self):
         self.existing = services.register_team(Season.current(), registration())
         cache.clear()
 
     def form_data(self, **overrides):
-        data = {
-            "school_name": "Riverside College", "school_city": "Austin", "school_state": "TX",
-            "region": Region.objects.get(code="western").id,
-            "captain_name": "Robin", "captain_email": "robin@example.edu",
-            "password": PASSWORD, "password_confirm": PASSWORD,
-            "coaches-TOTAL_FORMS": "1", "coaches-INITIAL_FORMS": "0",
-            "coaches-0-full_name": "Sam", "coaches-0-email": "sam@example.edu",
-            "members-TOTAL_FORMS": "5", "members-INITIAL_FORMS": "0",
-        }
-        data.update(overrides)
-        return data
+        overrides.setdefault("members-TOTAL_FORMS", "5")
+        return _register_data(coaches=(("Sam", "sam@example.edu"),), **overrides)
 
     def post(self, **overrides):
         return self.client.post(reverse("teams:register"), self.form_data(**overrides))
 
-    def test_taken_coach_email_is_a_field_error(self):
-        response = self.post(**{"coaches-0-email": "coach@example.edu"})
+    def test_taken_coach_and_member_emails_are_field_errors(self):
+        response = self.post(**{
+            "coaches-0-email": "coach@example.edu",
+            "members-1-full_name": "Ann", "members-1-email": "CAPTAIN@example.edu",
+        })
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.context["coaches"][0].errors["email"], [services.EMAIL_TAKEN])
+        self.assertFormError(response.context["coaches"][0], "email", services.EMAIL_TAKEN)
+        self.assertFormError(response.context["members"][1], "email", services.EMAIL_TAKEN)
 
     def test_login_links_keep_the_regional_registration_path(self):
         region = Region.objects.get(code="western")
@@ -697,11 +709,9 @@ class RegistrationValidationTests(TestCase):
             self.assertContains(response, f'id="{target}"')
         self.assertContains(response, 'id="id_members-1-email_error"')
         self.assertContains(response, "Enter both a name and an email")
-
-    def test_taken_member_email_is_flagged_on_its_row(self):
-        response = self.post(**{"members-1-full_name": "Ann", "members-1-email": "CAPTAIN@example.edu"})
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.context["members"][1].errors["email"], [services.EMAIL_TAKEN])
+        self.assertFormError(
+            response.context["coaches"][0], None, "Enter both a name and an email, or leave both blank.",
+        )
 
     def test_duplicate_summary_entry_is_separate_from_taken_email(self):
         response = self.post(**{
@@ -720,8 +730,6 @@ class RegistrationValidationTests(TestCase):
 
     def test_same_school_warns_then_allows_confirmed_second_team(self):
         # Regions that allow several teams per school (CCDC's default is one).
-        from core.models import PortalSettings
-
         PortalSettings.objects.filter(pk=1).update(one_team_per_school=False)
         response = self.post(school_name="the lincoln university.")
         self.assertEqual(response.context["form"].errors["school_name"], [SCHOOL_REGISTERED])
@@ -1198,32 +1206,14 @@ class ExportTests(TestCase):
 
 
 def set_coach_rules(min_coaches, max_coaches):
-    from core.models import PortalSettings
-
     PortalSettings.objects.filter(pk=1).update(min_coaches=min_coaches, max_coaches=max_coaches)
 
 
 class RegisterPageRowsTests(TestCase):
     """Coach rows are usable without JS; buttons can add either kind of row."""
 
-    def form_data(self, coaches=(), members=(), **overrides):
-        data = {
-            "school_name": "Riverside College", "school_city": "Austin", "school_state": "TX",
-            "region": Region.objects.get(code="western").id,
-            "captain_name": "Robin", "captain_email": "robin@example.edu",
-            "password": PASSWORD, "password_confirm": PASSWORD,
-            "coaches-TOTAL_FORMS": str(len(coaches)), "coaches-INITIAL_FORMS": "0",
-            "members-TOTAL_FORMS": str(len(members)), "members-INITIAL_FORMS": "0",
-        }
-        for prefix, rows in (("coaches", coaches), ("members", members)):
-            for i, (name, email) in enumerate(rows):
-                data[f"{prefix}-{i}-full_name"] = name
-                data[f"{prefix}-{i}-email"] = email
-        data.update(overrides)
-        return data
-
     def post(self, **kwargs):
-        return self.client.post(reverse("teams:register"), self.form_data(**kwargs))
+        return self.client.post(reverse("teams:register"), _register_data(**kwargs))
 
     def test_page_renders_coach_rows_without_javascript(self):
         set_coach_rules(2, 2)
@@ -1265,7 +1255,7 @@ class RegisterPageRowsTests(TestCase):
         set_coach_rules(1, 30)
         PortalSettings.objects.filter(pk=1).update(one_team_per_school=False)
         services.register_team(Season.current(), registration())
-        data = self.form_data(school_name="Lincoln University", coaches=[("Sam", "sam@example.edu")])
+        data = _register_data(school_name="Lincoln University", coaches=[("Sam", "sam@example.edu")])
         url = reverse("teams:register")
         warning = self.client.post(url, data)
         self.assertContains(warning, 'name="another_team_shown"')
@@ -1290,7 +1280,7 @@ class RegisterPageRowsTests(TestCase):
         western = Region.objects.get(code="western")
         southwest = Region.objects.get(code="southwest")
         url = reverse("teams:register_region", args=[western.registration_code])
-        data = self.form_data(
+        data = _register_data(
             coaches=[("Sam", "")],
             members=[("Ann", "not-an-email")],
             school_name="",
@@ -1342,7 +1332,7 @@ class RegisterPageRowsTests(TestCase):
     def test_short_submission_can_add_required_coach_on_retry_without_js(self):
         set_coach_rules(2, 2)
         url = reverse("teams:register")
-        data = self.form_data(coaches=[("Sam", "sam@example.edu")])
+        data = _register_data(coaches=[("Sam", "sam@example.edu")])
         response = self.client.post(url, data)
         self.assertContains(response, 'href="#coaches-heading"')
         self.assertContains(response, 'name="coaches-0-email" value="sam@example.edu"')
@@ -1393,10 +1383,6 @@ class RegisterPageRowsTests(TestCase):
         # No coach to verify, so the captain alone completes verification.
         labels = [label for _, label, _ in services.checklist(team)]
         self.assertFalse(any("Coach" in label for label in labels))
-
-    def test_half_filled_coach_row(self):
-        response = self.post(coaches=[("Sam", "")])
-        self.assertIn("Enter both", response.context["coaches"][0].non_field_errors()[0])
 
 
 class CoachRulesTests(TestCase):

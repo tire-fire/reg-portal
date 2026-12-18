@@ -3,7 +3,6 @@
   <p><strong>Upload not saved.</strong> {{ target_error }}</p>
   {% else %}
   <p><strong>Upload not saved: {{ upload_label }}.</strong></p>
-  {% for error in errors %}<p>{{ error }}</p>{% endfor %}
   <p>Review the fields below and select your file again.</p>
   {% endif %}
 </div>

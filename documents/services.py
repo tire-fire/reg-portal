@@ -126,16 +126,18 @@ def slots(team, *, member=None, requirements=None, types=None):
     return result
 
 
+def _required_requirements(team, registration):
+    return (r for r in requirements_for(team) if r.required and is_current_region(r, team)
+            and (r.due_by_registration or not registration))
+
+
 def missing_required(team, *, registration=True):
-    """Required documents not uploaded (or rejected). registration=True: only those due by
-    registration close, which make up the team's registration checklist."""
-    requirements = [r for r in requirements_for(team) if r.required and is_current_region(r, team)
-                    and (r.due_by_registration or not registration)]
-    return [s for s in slots(team, requirements=requirements) if not s.done]
+    """Required documents not uploaded (or rejected), limited by default to registration."""
+    return [s for s in slots(team, requirements=_required_requirements(team, registration)) if not s.done]
 
 
 def has_registration_documents(team):
-    return any(r.required and r.due_by_registration and is_current_region(r, team) for r in requirements_for(team))
+    return next(_required_requirements(team, registration=True), None) is not None
 
 
 def upload_window(requirement, team, now=None):
@@ -183,10 +185,8 @@ def can_review(user, document):
 
 def can_view_document(user, document):
     team = document.team
-    if team_services.member_role_for(user, team) or is_document_staff(user, team):
+    if team_services.member_role_for(user, team) or can_review(user, document):
         return True
-    if document.requirement_id and has_role(user, Role.ORGANIZER, document.requirement.schedule.region):
-        return True  # the region's own form, after the team moved away
     return document.doc_type.viewers_can_see and has_role(user, Role.VIEWER, team.region)
 
 
@@ -198,22 +198,30 @@ def visible_types(user, team):
     return list(types.filter(viewers_can_see=True))
 
 
-def mark_uploadable(slot_list, team, *, staff=False):
-    """Set each slot's upload window for an authorized team member, link holder, or staff viewer."""
+def upload_slots(team, *, member=None, staff=False):
+    """Checklist with upload windows for a team member, link holder, or document staff."""
+    slot_list = slots(team, member=member)
+    if staff:
+        for slot in slot_list:
+            slot.can_upload = True
+        return slot_list
     windows = {}
     now = timezone.now()
     for slot in slot_list:
-        if staff:
-            slot.can_upload = True
-        else:
-            key = slot.requirement.pk
-            if key not in windows:
-                windows[key] = upload_window(slot.requirement, team, now)
-            slot.can_upload, slot.upload_message = windows[key]
+        key = slot.requirement.pk
+        if key not in windows:
+            windows[key] = upload_window(slot.requirement, team, now)
+        slot.can_upload, slot.upload_message = windows[key]
     return slot_list
 
 
 # Uploads ------------------------------------------------------------------------------
+
+
+def _applies_to_slot(doc_type, member):
+    if member is None:
+        return doc_type.applies_to == DocumentType.AppliesTo.TEAM
+    return doc_type.applies_to_member(member) and not (member.kind == TeamMember.Kind.COACH and member.declined_at)
 
 
 def validate_pdf(upload, doc_type):
@@ -265,13 +273,10 @@ def store(team, requirement, member, upload, *, actor=None, via=Document.Via.TEA
         live_member = TeamMember.objects.filter(team=team, pk=member.pk).first()
         if live_member is None or live_member.email != member.email:
             raise ValidationError("This person was removed from the team or their email changed.")
-        if not doc_type.applies_to_member(live_member) or (
-            live_member.kind == TeamMember.Kind.COACH and live_member.declined_at
-        ):
-            raise ValidationError("This document isn't needed for that person.")
         member = live_member
-    elif doc_type.applies_to != DocumentType.AppliesTo.TEAM:
-        raise ValidationError("Pick who this document is for.")
+    if not _applies_to_slot(doc_type, member):
+        message = "This document isn't needed for that person." if member else "Pick who this document is for."
+        raise ValidationError(message)
     own = requirement if requirement.has_own_form else None
     Document.objects.filter(team=team, doc_type=doc_type, member=member, requirement=own,
                             is_current=True).update(is_current=False)
@@ -321,12 +326,8 @@ def review(document, status, *, note="", actor=None):
 
 
 def _rejection_requirement(document):
-    doc_type, member = document.doc_type, document.member
-    if member is None:
-        if doc_type.applies_to != DocumentType.AppliesTo.TEAM:
-            return None
-    elif (member.team_id != document.team_id or not doc_type.applies_to_member(member)
-          or (member.kind == TeamMember.Kind.COACH and member.declined_at)):
+    member = document.member
+    if (member and member.team_id != document.team_id) or not _applies_to_slot(document.doc_type, member):
         return None
     key = (document.requirement_id, document.doc_type_id, document.member_id)
     return next((r for r in requirements_for(document.team) if _key(r, member) == key), None)
@@ -389,17 +390,17 @@ def _member_upload_url(member):
 
 
 def send_upload_link(member, *, actor=None, staff=False):
-    slot_list = mark_uploadable(slots(member.team, member=member), member.team, staff=staff)
+    slot_list = upload_slots(member.team, member=member, staff=staff)
     if not slot_list:
         raise ValidationError("No documents are needed from this person.")
     if not any(slot.can_upload for slot in slot_list):
         raise ValidationError("Uploads are closed for this student's documents.")
-    link = _member_upload_url(member)
     send_system_email(
         member.email,
         f"Upload your documents for team {member.team.team_id}",
         "upload_link",
-        {"member": member, "team": member.team, "link": link, "days": settings.DOCUMENT_LINK_MAX_AGE // 86400},
+        {"member": member, "team": member.team, "link": _member_upload_url(member),
+         "days": settings.DOCUMENT_LINK_MAX_AGE // 86400},
     )
     log_event("document.link_sent", f"Sent an upload link to {member.full_name} ({member.email}).",
               team=member.team, actor=actor)
@@ -532,7 +533,7 @@ def send_reminders(plans, *, message, actor, subject="Reminder: documents and su
         for member, items in plan.people:
             send_system_email(member.email, f"{subject} ({team.team_id})", "reminder_member", {
                 "team": team, "member": member, "items": items, "message": message,
-                "link": absolute_url(reverse("documents:link", args=[make_link_token(member)])),
+                "link": _member_upload_url(member),
                 "days": settings.DOCUMENT_LINK_MAX_AGE // 86400,
             })
             sent += 1

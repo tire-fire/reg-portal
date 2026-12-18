@@ -110,14 +110,12 @@ def event_list(request):
         events = events.filter(category=category)
 
     page = None
-    calendar_query = filters
     if show_past:
         paginator = Paginator(events.past().order_by("-starts_at", "-pk"), 20)
         page = paginator.get_page(_event_number(request.GET.get("page", "")) or 1)
         events = page.object_list
         if page.number > 1:
-            calendar_query = filters.copy()
-            calendar_query["page"] = str(page.number)
+            filters["page"] = str(page.number)
     else:
         events = events.upcoming()
 
@@ -126,12 +124,11 @@ def event_list(request):
         "events/list.html",
         {
             "events": events,
-            "title": portal.events_page_title,
+            "title": "Past events" if show_past else portal.events_page_title,
             "intro": render_markdown(portal.events_intro) if portal.events_intro and not show_past else "",
             "show_past": show_past,
             "page": page,
-            "filters": filters,
-            "calendar_query": calendar_query,
+            "calendar_query": filters,
             "regions": Region.objects.filter(active=True),
             "categories": EventCategory.objects.all(),
             "selected_region": region,

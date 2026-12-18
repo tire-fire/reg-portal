@@ -1,5 +1,4 @@
-from concurrent.futures import Future, ThreadPoolExecutor
-from time import monotonic, sleep
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
 from django.db import connection, transaction
@@ -9,6 +8,7 @@ from accounts.models import User
 from core import csv_tools
 from core.csv_specs import RegionCsv
 from core.models import Region, Season
+from core.testing import submit_blocked
 
 from . import csv_import
 from .models import Team
@@ -19,6 +19,10 @@ CSV = (
     "team,school_name,region,role,name,email\n"
     "alpha,Alpha College,csv-test,captain,Alex Captain,alex@example.org\n"
     "alpha,,,coach,Chris Coach,chris@example.org\n"
+)
+TWO_TEAMS = CSV + (
+    "beta,Beta College,csv-other,captain,Bea Captain,bea@example.org\n"
+    "beta,,,coach,Ben Coach,ben@example.org\n"
 )
 
 
@@ -47,10 +51,6 @@ class CsvImportScreeningTests(TestCase):
     def test_deactivated_region_skips_only_affected_candidates(self):
         other = Region.objects.create(code="csv-other", name="Other CSV Region")
         self.season.region_schedules.create(region=other, min_coaches=1, max_coaches=2)
-        text = CSV + (
-            "beta,Beta College,csv-other,captain,Bea Captain,bea@example.org\n"
-            "beta,,,coach,Ben Coach,ben@example.org\n"
-        )
         build = csv_import.build
 
         def close_after_screening(key, rows, season):
@@ -60,7 +60,7 @@ class CsvImportScreeningTests(TestCase):
             return result
 
         with patch.object(csv_import, "build", side_effect=close_after_screening):
-            first, second = csv_import.run(self.season, text, staff=self.staff, commit=True)
+            first, second = csv_import.run(self.season, TWO_TEAMS, staff=self.staff, commit=True)
         self.assertFalse(first.errors)
         self.assertIn("no longer available", second.errors[0])
         self.assertEqual(Team.objects.get().region, self.region)
@@ -91,46 +91,17 @@ class CsvImportLockTests(TransactionTestCase):
         for region in (lower, higher):
             season.region_schedules.create(region=region, min_coaches=1, max_coaches=2)
         staff = User.objects.create_superuser(email="organizer@example.org", password=None)
-        team_text = CSV + (
-            "beta,Beta College,csv-other,captain,Bea Captain,bea@example.org\n"
-            "beta,,,coach,Ben Coach,ben@example.org\n"
-        )
         region_text = "code,name\ncsv-other,Higher updated\nCSV-TEST,Lower updated\n"
-        backend_pid = Future()
-
-        def import_regions():
-            try:
-                with transaction.atomic():
-                    with connection.cursor() as cursor:
-                        cursor.execute("SET LOCAL lock_timeout = '10s'")
-                        cursor.execute("SELECT pg_backend_pid()")
-                        backend_pid.set_result(cursor.fetchone()[0])
-                    return csv_tools.run(RegionCsv(None, None), region_text, commit=True)
-            finally:
-                connection.close()
-
         with ThreadPoolExecutor(max_workers=1) as pool:
             with transaction.atomic(), connection.cursor() as cursor:
                 # Model the team import's lock order, pausing after its first region lock.
                 Season.objects.select_for_update().get(pk=season.pk)
                 Region.objects.select_for_update(no_key=True).get(pk=lower.pk)
-                worker = pool.submit(import_regions)
-                pid = backend_pid.result(timeout=5)
-                deadline = monotonic() + 5
-                while monotonic() < deadline:
-                    cursor.execute("SELECT pg_backend_pid() = ANY(pg_blocking_pids(%s))", [pid])
-                    if cursor.fetchone()[0]:
-                        break
-                    if worker.done():
-                        worker.result()
-                        self.fail("Regions import finished without waiting for the team transaction")
-                    sleep(0.01)
-                else:
-                    self.fail("Regions import did not wait for the team transaction")
+                worker = submit_blocked(pool, csv_tools.run, RegionCsv(None, None), region_text, commit=True)
                 # Without prelocking, the Regions import would now hold the higher
                 # PK while waiting for the lower one, blocking the team import.
                 cursor.execute("SET LOCAL lock_timeout = '1s'")
-                teams = csv_import.run(season, team_text, staff=staff, commit=True, send_invites=False)
+                teams = csv_import.run(season, TWO_TEAMS, staff=staff, commit=True, send_invites=False)
                 self.assertEqual([result.errors for result in teams], [[], []])
             regions = worker.result(timeout=5)
 

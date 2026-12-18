@@ -14,7 +14,7 @@ from teams.views import load_team
 from . import services
 from .models import Competition, Submission, SubmissionSlot
 
-AI_CHOICES = [("no", "No, we didn't use AI tools"), ("yes", "Yes, we used AI tools")]
+AI_CHOICES = [("no", "No"), ("yes", "Yes")]
 
 
 class SubmissionForm(forms.Form):
@@ -41,11 +41,11 @@ class SubmissionForm(forms.Form):
         elif self.data.get("ai_used") != "yes":
             self.fields["ai_description"].disabled = True
 
-    def clean(self):
-        data = super().clean()
-        if data.get("ai_used") == "yes" and data.get("ai_description") == "":
-            self.add_error("ai_description", "Describe how you used AI tools.")
-        return data
+    def clean_ai_description(self):
+        description = self.cleaned_data["ai_description"]
+        if self.cleaned_data.get("ai_used") == "yes":
+            services.validate_ai_description(description)
+        return description
 
 
 def _competition_for(team, pk):
@@ -134,20 +134,29 @@ def team_detail(request, team_id, pk):
                     denied = window_message
         if denied is not None:
             messages.error(request, f"Upload not saved. {denied}")
-            if team_services.can_view_team(request.user, team):
-                return redirect("competitions:team_list", team.team_id)
-            return redirect("home")
+            return (redirect("competitions:team_list", team.team_id)
+                    if team_services.can_view_team(request.user, team) else redirect("home"))
         is_team = bool(team_services.member_role_for(request.user, team))
     statuses = services.slot_status(competition, team)
     if failed_slot is not None and not any(s.slot == failed_slot for s in statuses):
         failed_slot = None
-    required = sum(s.slot.required for s in statuses)
+    dates = [("Submission deadline", competition.deadline)] if statuses else []
+    dates.extend((label, date) for label, date in (
+        ("Submissions open", competition.submissions_open_at if statuses else None),
+        ("Competition starts", competition.starts_at),
+        ("Competition ends", competition.ends_at),
+    ) if date)
+    upload_error = None
+    if failed_form is not None and failed_slot is None:
+        upload_error = ("Choose a submission item on this page and select your file again." if statuses
+                        else "There are no submission items available.")
     return render(request, "competitions/team_detail.html", {
         "team": team,
         "competition": competition,
         "instructions": render_markdown(competition.instructions) if statuses else "",
         "statuses": statuses,
-        "required": required,
+        "dates": dates,
+        "required": any(s.slot.required for s in statuses),
         "missing": [s.slot for s in statuses if s.slot.required and not s.done],
         "can_submit": can_submit,
         "window_message": window_message,
@@ -155,6 +164,8 @@ def team_detail(request, team_id, pk):
         "still_to_do": still_to_do(team) if not statuses and competition.status == Competition.Status.PUBLISHED else (),
         "failed_form": failed_form,
         "failed_slot": failed_slot,
+        "upload_error": upload_error,
+        "ai_choices": AI_CHOICES,
         "confirmation_label": SubmissionForm.base_fields["confirm"].label,
     })
 

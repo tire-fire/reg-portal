@@ -4,6 +4,7 @@ from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 import jwt
+from django.core import mail
 from django.core.exceptions import SuspiciousOperation
 from django.db import transaction
 from django.db.models import ProtectedError
@@ -216,22 +217,18 @@ class LocalStaffTests(TestCase):
         from django.core.cache import cache
 
         cache.clear()
-        from core.models import Region
-
         self.west = Region.objects.get(code="western")
         mapping = RoleMapping.objects.create(group_name="circus-org-west", role="organizer")
         mapping.regions.add(self.west)
-        self.user = User.objects.create_user(email="lead@wccomps.org", password=self.PASSWORD)
-        self.user.staff_groups = ["circus-org-west"]
-        self.user.save()
+        self.user = User.objects.create_user(
+            email="lead@wccomps.org", password=self.PASSWORD, staff_groups=["circus-org-west"],
+        )
 
     def login(self):
         return self.client.post(reverse("accounts:login"), {"username": "lead@wccomps.org", "password": self.PASSWORD})
 
     @override_settings(LOCAL_STAFF_LOGIN=True)
     def test_local_staff_gets_roles_from_groups(self):
-        from accounts.roles import Role, has_role
-
         self.assertTrue(has_role(self.user, Role.ORGANIZER, self.west))
         self.assertFalse(has_role(self.user, Role.ADMINISTRATOR))
         response = self.login()
@@ -264,8 +261,6 @@ class LocalStaffTests(TestCase):
             self.assertNotContains(inactive, f'href="{link}"')
 
     def test_first_time_password_recovery_explains_admin_resend(self):
-        from django.core import mail
-
         self.user.set_unusable_password()
         self.user.save(update_fields=["password"])
         response = self.client.post(reverse("accounts:password_reset"), {"email": self.user.email}, follow=True)
@@ -275,8 +270,6 @@ class LocalStaffTests(TestCase):
 
     @override_settings(LOCAL_STAFF_LOGIN=False)
     def test_sso_only_refuses_local_staff(self):
-        from accounts.roles import Role, has_role
-
         self.assertFalse(has_role(User.objects.get(pk=self.user.pk), Role.ORGANIZER))
         self.assertEqual(self.login().status_code, 200)  # form redisplayed with an error
 
@@ -289,8 +282,6 @@ class LocalStaffTests(TestCase):
 
     @override_settings(LOCAL_STAFF_LOGIN=True)
     def test_admin_creates_staff_and_emails_link(self):
-        from django.core import mail
-
         admin = User.objects.create_superuser(email="root@localhost.test", password=self.PASSWORD)
         self.client.force_login(admin)
         with self.captureOnCommitCallbacks(execute=True):
@@ -305,8 +296,6 @@ class LocalStaffTests(TestCase):
         self.assertIn("/password/reset/", mail.outbox[-1].body)
 
     def test_rolled_back_staff_creation_sends_no_link(self):
-        from django.core import mail
-
         self.client.force_login(User.objects.create_superuser(email="root@localhost.test"))
         with self.captureOnCommitCallbacks(execute=True), transaction.atomic():
             response = self.client.post(reverse("admin:accounts_user_add"), {
@@ -318,8 +307,6 @@ class LocalStaffTests(TestCase):
         self.assertFalse(User.objects.filter(email="new@wccomps.org").exists())
 
     def test_resend_counts_only_sent_links_and_skips_sso(self):
-        from django.core import mail
-
         self.client.force_login(User.objects.create_superuser(email="root@localhost.test"))
         failed = User.objects.create_user(email="failed@wccomps.org")
         delivered = User.objects.create_user(email="delivered@wccomps.org")

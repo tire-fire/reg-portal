@@ -44,7 +44,6 @@
 
 .account-details dd {
   margin-inline-start: 0;
-  overflow-wrap: anywhere;
 }
 
 .account-details dt {
@@ -57,7 +56,6 @@
 
 .privacy-policy {
   margin-inline: auto;
-  overflow-wrap: anywhere;
 }
 
 .privacy-policy-copy :is(h2, h3) {

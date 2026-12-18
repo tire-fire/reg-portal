@@ -77,8 +77,8 @@
     <p>Each coach must accept their email invitation to confirm their role.</p>
     <p class="muted" id="coach-rule" role="status">{% if coaches.max_num > 1 %}Up to {{ coaches.max_num }} coaches, depending on your region.{% endif %}</p>
     {% if coach_error or coaches.non_form_errors %}<p class="notice">{{ coach_error|default_if_none:"" }} {{ coaches.non_form_errors|join:" " }}</p>{% endif %}
-    <div id="coaches-rows">{% for c in coaches %}{% include "teams/_register_coach.html" %}{% endfor %}</div>
-    <template id="coaches-template">{% include "teams/_register_coach.html" with c=coaches.empty_form %}</template>
+    <div id="coaches-rows">{% for row in coaches %}{% include "teams/_register_person.html" with title="Coach" %}{% endfor %}</div>
+    <template id="coaches-template">{% include "teams/_register_person.html" with row=coaches.empty_form title="Coach" %}</template>
     <button type="button" class="secondary outline" id="coaches-add" aria-controls="coaches-rows" hidden>+ Add coach</button>
     {% if coaches.max_num > 1 %}<noscript><p>Complete as many coach rows as your region requires. Leave any unused rows blank.</p></noscript>{% endif %}
   </article>
@@ -88,8 +88,8 @@
     <h2 id="members-heading" tabindex="-1">Other team members</h2>
     <p>Optional at registration. You can share a private join link from Team Info after you register. Roster changes close at your regional deadline.</p>
     {% if members.non_form_errors %}<p class="notice">{{ members.non_form_errors|join:" " }}</p>{% endif %}
-    <div id="members-rows">{% for m in members %}{% include "teams/_register_member.html" %}{% endfor %}</div>
-    <template id="members-template">{% include "teams/_register_member.html" with m=members.empty_form %}</template>
+    <div id="members-rows">{% for row in members %}{% include "teams/_register_person.html" with title="Team member" %}{% endfor %}</div>
+    <template id="members-template">{% include "teams/_register_person.html" with row=members.empty_form title="Team member" %}</template>
     <div class="actions">
       <button type="button" class="secondary outline" id="members-add" aria-controls="members-rows" hidden>+ Add team member</button>
       <small class="muted" role="status" id="members-count"></small>
@@ -111,41 +111,24 @@
 </div>
 
 <script>
-// Suggest the regional from the school's state, unless the user picked one themselves.
-(() => {
-  const map = JSON.parse(document.getElementById("state-regions").textContent);
-  const state = document.getElementById("id_school_state");
-  const region = document.getElementById("id_region");
-  if (!state || !region) return;
-  let chosenByUser = region.value !== "";
-  region.addEventListener("change", () => { chosenByUser = true; });
-  state.addEventListener("change", () => {
-    const suggested = map[state.value];
-    if (!chosenByUser) region.value = suggested ? String(suggested) : "";
-  });
-})();
-
 (() => {
   const form = document.getElementById("team-registration-form");
   const checkUrl = "{% url 'teams:register_check' %}";
   const login = document.getElementById("registration-login");
-  const captainEmail = JSON.parse(document.getElementById("registration-captain-email")?.textContent ?? '""').trim().toLowerCase();
+  const emailKey = value => value.trim().toLowerCase();
+  const captainEmail = emailKey(JSON.parse(document.getElementById("registration-captain-email")?.textContent ?? '""'));
   const summary = document.getElementById("registration-errors");
   const summaryTargets = new Map();
-  const serverDuplicates = new WeakMap();
-  const serverConflicts = new WeakMap();
+  const submittedEmails = new WeakMap();
   for (const link of summary?.querySelectorAll("li a") ?? []) {
     const target = document.getElementById(link.hash.slice(1));
     summaryTargets.set(link, target);
     const item = link.closest("[data-duplicate], [data-email-conflict]");
     if (!item) continue;
     const message = document.getElementById(`${target.id}_error`);
-    if (item.hasAttribute("data-duplicate")) {
-      serverDuplicates.set(target, { message, link });
-    } else {
-      message.setAttribute("role", "status");
-      serverConflicts.set(target, { message, link, value: target.defaultValue.trim().toLowerCase() });
-    }
+    const duplicate = item.hasAttribute("data-duplicate");
+    if (!duplicate) message.setAttribute("role", "status");
+    submittedEmails.set(target, { message, link, duplicate, value: emailKey(target.defaultValue) });
   }
 
   function syncSummary() {
@@ -155,11 +138,7 @@
       if (cleared) {
         // Several format errors can share one inline message.
         const message = document.getElementById(`${target.id}_error`);
-        if (message) {
-          describe(target, message.id, false);
-          message.remove();
-          updateInvalid(target);
-        }
+        if (message) removeMessage(target, message);
       }
       if (!target?.isConnected || cleared) {
         link.closest("li").remove();
@@ -195,24 +174,27 @@
   function describe(input, id, add) {
     const ids = (input.getAttribute("aria-describedby") || "").split(/\s+/).filter(Boolean);
     if (add) ids.push(id);
-    else if (ids.includes(id)) ids.splice(ids.indexOf(id), 1);
+    else {
+      const index = ids.indexOf(id);
+      if (index !== -1) ids.splice(index, 1);
+    }
     if (ids.length) input.setAttribute("aria-describedby", ids.join(" "));
     else input.removeAttribute("aria-describedby");
   }
 
   function messageSlot(input, messages, suffix) {
-    if (!messages.has(input)) {
-      const slot = document.createElement("small");
-      slot.id = `${input.id}_${suffix}`;
-      slot.className = "team-live-check";
-      slot.setAttribute("role", "status");
-      const after = document.getElementById(`${input.id}_helptext`)
-        || document.getElementById(`${input.id}_error`) || input;
-      after.after(slot);
-      describe(input, slot.id, true);
-      messages.set(input, slot);
-    }
-    return messages.get(input);
+    const existing = messages.get(input);
+    if (existing) return existing;
+    const slot = document.createElement("small");
+    slot.id = `${input.id}_${suffix}`;
+    slot.className = "team-live-check";
+    slot.setAttribute("role", "status");
+    const after = document.getElementById(`${input.id}_helptext`)
+      || document.getElementById(`${input.id}_error`) || input;
+    after.after(slot);
+    describe(input, slot.id, true);
+    messages.set(input, slot);
+    return slot;
   }
 
   function updateInvalid(input) {
@@ -226,13 +208,17 @@
     }
   }
 
-  function clearSubmittedError(input, errors) {
-    const submitted = errors.get(input);
-    describe(input, submitted.message.id, false);
-    submitted.message.remove();
-    submitted.link.closest("li").remove();
-    summaryTargets.delete(submitted.link);
-    errors.delete(input);
+  function removeMessage(input, message) {
+    describe(input, message.id, false);
+    message.remove();
+    updateInvalid(input);
+  }
+
+  function clearSubmittedError(input, { message, link }) {
+    removeMessage(input, message);
+    link.closest("li").remove();
+    summaryTargets.delete(link);
+    submittedEmails.delete(input);
   }
 
   function reconcileDuplicates() {
@@ -240,30 +226,24 @@
     if (captainEmail) counts.set(captainEmail, 1);
     const emails = new Map();
     for (const input of form.querySelectorAll('input[type=email][data-check]')) {
-      const email = input.value.trim().toLowerCase();
+      const email = emailKey(input.value);
       emails.set(input, email);
       if (email) counts.set(email, (counts.get(email) || 0) + 1);
     }
     for (const [input, email] of emails) {
-      if (!email && serverConflicts.has(input)) clearSubmittedError(input, serverConflicts);
       const duplicate = counts.get(email) > 1;
-      const submitted = serverDuplicates.get(input);
-      if (duplicate && !submitted) {
-        const slot = messageSlot(input, duplicateSlots, "duplicate");
-        if (!slot.textContent) {
-          slot.dataset.status = "error";
-          slot.textContent = "This email is already used elsewhere on this form.";
-        }
-      } else if (!duplicate) {
-        if (submitted) clearSubmittedError(input, serverDuplicates);
-        const slot = duplicateSlots.get(input);
-        if (slot) {
-          describe(input, slot.id, false);
-          slot.remove();
-          duplicateSlots.delete(input);
-        }
+      const submitted = submittedEmails.get(input);
+      if (submitted && !(submitted.duplicate ? duplicate : email)) clearSubmittedError(input, submitted);
+      const slot = duplicateSlots.get(input);
+      if (duplicate && !submitted?.duplicate && !slot) {
+        const message = messageSlot(input, duplicateSlots, "duplicate");
+        message.dataset.status = "error";
+        message.textContent = "This email is already used elsewhere on this form.";
+        updateInvalid(input);
+      } else if (!duplicate && slot) {
+        duplicateSlots.delete(input);
+        removeMessage(input, slot);
       }
-      updateInvalid(input);
     }
     syncSummary();
   }
@@ -296,24 +276,25 @@
       const response = await request;
       if (!response.ok) return;  // rate limited: the form still checks on submit
       const result = await response.json();
-      if (pending.get(input) === request && input.isConnected && input.value.trim() === value) {
-        const conflict = serverConflicts.get(input);
-        const showLogin = result.code === "account_exists";
-        if (conflict && result.status === "error") {
-          conflict.value = value.toLowerCase();
-          const summaryMessage = conflict.link.querySelector("[data-error-message]");
+      if (pending.get(input) !== request || !input.isConnected || input.value.trim() !== value) return;
+      const submitted = submittedEmails.get(input);
+      const showLogin = result.code === "account_exists";
+      if (submitted && !submitted.duplicate) {
+        if (result.status === "error") {
+          submitted.value = emailKey(value);
+          const summaryMessage = submitted.link.querySelector("[data-error-message]");
           if (summaryMessage.textContent !== result.message) {
-            writeMessage(conflict.message, result.message, showLogin);
+            writeMessage(submitted.message, result.message, showLogin);
             summaryMessage.textContent = result.message;
           }
           return;
         }
-        if (conflict && result.status === "ok" && value.toLowerCase() !== conflict.value) {
-          clearSubmittedError(input, serverConflicts);
+        if (result.status === "ok" && emailKey(value) !== submitted.value) {
+          clearSubmittedError(input, submitted);
           syncSummary();
         }
-        show(input, result.status, result.message, showLogin);
       }
+      show(input, result.status, result.message, showLogin);
     } catch (e) { /* offline: the form still checks on submit */ }
   }
 
@@ -385,7 +366,7 @@
           row.remove();
         }
         while (container.childElementCount < needed) append();
-        if (start !== container.childElementCount) renumber(Math.min(start, container.childElementCount));
+        if (start !== container.childElementCount) renumber(start);
       }
       updateControls(cap);
     }
@@ -416,13 +397,15 @@
   }
 
   const count = document.getElementById("members-count");
+  const rule = document.getElementById("coach-rule");
+  const defaultRule = rule?.textContent;
   const updates = [
     rows("members", {
       max: {{ members.max_num|default:0 }},
       label: "Team member",
       limit: () => chosen()?.members,
       onUpdate: (n, cap) => {
-        if (count) count.textContent = `${n} of ${cap} additional team members added.`;
+        count.textContent = `${n} of ${cap} additional team members added.`;
       },
     }),
     rows("coaches", {
@@ -431,11 +414,8 @@
       limit: () => chosen()?.max_coaches,
       minimum: () => chosen()?.min_coaches,
       onUpdate: () => {
-        const rule = document.getElementById("coach-rule");
         const limits = chosen();
-        if (!rule) return;
-        if (!("original" in rule.dataset)) rule.dataset.original = rule.textContent;
-        rule.textContent = limits ? `${region.options[region.selectedIndex].text}: ${limits.coaches}.` : rule.dataset.original;
+        rule.textContent = limits ? `${region.options[region.selectedIndex].text}: ${limits.coaches}.` : defaultRule;
       },
     }),
   ].filter(Boolean);
@@ -443,8 +423,17 @@
     updates.forEach(update => update());
     reconcileDuplicates();
   }
-  region?.addEventListener("change", updateRegion);
-  document.getElementById("id_school_state")?.addEventListener("change", updateRegion);
+  // Suggest the regional from the school's state until the user picks one.
+  const stateRegions = JSON.parse(document.getElementById("state-regions").textContent);
+  let chosenByUser = region?.value !== "";
+  region?.addEventListener("change", () => {
+    chosenByUser = true;
+    updateRegion();
+  });
+  document.getElementById("id_school_state")?.addEventListener("change", event => {
+    if (!chosenByUser) region.value = stateRegions[event.target.value] ?? "";
+    updateRegion();
+  });
   reconcileDuplicates();
   if (summary && !summary.hidden) summary.focus();
 })();

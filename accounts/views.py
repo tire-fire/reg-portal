@@ -13,12 +13,9 @@ from django.utils.http import url_has_allowed_host_and_scheme
 from .roles import is_staff_member
 
 
-def _client_ip(request):
-    return request.META.get("REMOTE_ADDR", "")
-
-
 def _throttle_key(request, email):
-    raw = f"{(email or '').strip().lower()}|{_client_ip(request)}"
+    ip = request.META.get("REMOTE_ADDR", "")
+    raw = f"{(email or '').strip().lower()}|{ip}"
     return "login-fail:" + hashlib.sha256(raw.encode()).hexdigest()
 
 
@@ -89,12 +86,10 @@ class LoginView(auth_views.LoginView):
 
     def get_success_url(self):
         next_url = self.get_redirect_url()
-        if not next_url:
-            return self.get_default_redirect_url()
         user = self.request.user
-        if user.is_sso or is_staff_member(user):
+        if next_url and (user.is_sso or is_staff_member(user)):
             return _staff_destination(next_url)
-        return next_url
+        return next_url or self.get_default_redirect_url()
 
     def get_default_redirect_url(self):
         return "/team/"

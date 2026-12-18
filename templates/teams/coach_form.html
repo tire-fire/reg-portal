@@ -1,20 +1,9 @@
-{% extends "base.html" %}
-{% block title %}{{ title }} · {{ portal_name }}{% endblock %}
-{% block content %}
-<section class="narrow team-form">
-  <a class="back-link" href="{{ back_url }}">Back to team</a>
-  <hgroup>
-    <h1>{{ title }}</h1>
-    <p>Team <code>{{ team.team_id }}</code> · {{ team.school_name }}</p>
-  </hgroup>
+{% extends "teams/member_form.html" %}
+{% block instructions %}
   {% if old %}
   <p class="notice">Changing coaches removes {{ old.full_name }} from the team and sends an invitation to the new coach.</p>
   {% else %}
   <p>The coach will receive an email invitation to confirm.</p>
   {% endif %}
-  <form method="post">{% csrf_token %}
-    {% include "form_fields.html" %}
-    <button type="submit">{% if old %}Change coach{% else %}Add coach{% endif %}</button>
-  </form>
-</section>
 {% endblock %}
+{% block submit_label %}{% if old %}Change coach{% else %}Add coach{% endif %}{% endblock %}

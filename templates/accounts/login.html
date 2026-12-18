@@ -35,12 +35,10 @@
     {% endif %}
     {% if local_staff %}
       <p>If you have a staff password for this portal, <a href="#id_username">use the password form</a>.</p>
+    {% elif not oidc_enabled and emergency_login %}
+      <p class="notice">Only emergency administrator login is available. Other staff should contact their administrator.</p>
     {% elif not oidc_enabled %}
-      {% if emergency_login %}
-        <p class="notice">Only emergency administrator login is available. Other staff should contact their administrator.</p>
-      {% else %}
-        <p class="notice">Staff sign-in is unavailable. Contact your administrator.</p>
-      {% endif %}
+      <p class="notice">Staff sign-in is unavailable. Contact your administrator.</p>
     {% endif %}
     {% if emergency_login %}<p><a href="#id_username">Emergency administrator login</a></p>{% endif %}
   </section>

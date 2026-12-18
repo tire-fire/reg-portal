@@ -1,16 +1,16 @@
 {% extends "base.html" %}
-{% block title %}{% if show_past %}Past events{% else %}{{ title }}{% endif %} · {{ portal_name }}{% endblock %}
+{% block title %}{{ title }} · {{ portal_name }}{% endblock %}
 {% block content %}
 <div class="calendar-heading">
-  <h1>{% if show_past %}Past events{% else %}{{ title }}{% endif %}</h1>
+  <h1>{{ title }}</h1>
   {% url 'event_list' as list_url %}
   {% if show_past %}
-    <a class="text-link" href="{{ list_url }}{% querystring filters when=None %}">Upcoming events</a>
+    <a class="text-link" href="{{ list_url }}{% querystring calendar_query when=None page=None %}">Upcoming events</a>
   {% else %}
-    <a class="text-link" href="{{ list_url }}{% querystring filters when='past' %}">Past events</a>
+    <a class="text-link" href="{{ list_url }}{% querystring calendar_query when='past' %}">Past events</a>
   {% endif %}
 </div>
-{% if intro and not show_past %}<div class="prose">{{ intro }}</div>{% endif %}
+{% if intro %}<div class="prose">{{ intro }}</div>{% endif %}
 
 <form method="get" class="filters" aria-label="Filter events">
   {% if show_past %}<input type="hidden" name="when" value="past">{% endif %}
@@ -41,9 +41,9 @@
 {% endfor %}
 {% if page.has_other_pages %}
 <nav class="event-pagination" aria-label="Past events pagination">
-  {% if page.has_previous %}<a class="text-link" rel="prev" href="{% querystring filters page=page.previous_page_number %}">Previous page</a>{% endif %}
+  {% if page.has_previous %}<a class="text-link" rel="prev" href="{% querystring calendar_query page=page.previous_page_number %}">Previous page</a>{% endif %}
   <span>Page {{ page.number }} of {{ page.paginator.num_pages }}</span>
-  {% if page.has_next %}<a class="text-link" rel="next" href="{% querystring filters page=page.next_page_number %}">Next page</a>{% endif %}
+  {% if page.has_next %}<a class="text-link" rel="next" href="{% querystring calendar_query page=page.next_page_number %}">Next page</a>{% endif %}
 </nav>
 {% endif %}
 {% endblock %}

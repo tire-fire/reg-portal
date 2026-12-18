@@ -139,6 +139,12 @@ def ensure_email_available(email, season, *, exclude_team=None):
         )
 
 
+def _check_new_email(team, email):
+    if team.members.filter(email=email).exists():
+        raise TeamRuleError(f"{email} is already on this team.")
+    ensure_email_available(email, team.season, exclude_team=team)
+
+
 # Tokens --------------------------------------------------------------------
 
 
@@ -665,9 +671,7 @@ def add_member(team, *, full_name, email, presentation_role=None, answers=None,
             raise TeamRuleError("This team's roster is closed, so new members can't join right now.")
     email = email.strip().lower()
     check_roster(team_rules_mod.team_rules(team), roster_flags(team, extra=[(is_alternate, is_graduate)]))
-    if team.members.filter(email=email).exists():
-        raise TeamRuleError(f"{email} is already on this team.")
-    ensure_email_available(email, team.season, exclude_team=team)
+    _check_new_email(team, email)
     member = TeamMember.objects.create(
         team=team,
         kind=TeamMember.Kind.MEMBER,
@@ -707,9 +711,7 @@ def update_member(member, *, full_name, email, presentation_role=None, answers=N
                 "The captain's and coach's emails are their logins. Change the coach "
                 "instead, or ask staff to update the captain."
             )
-        if team.members.filter(email=email).exclude(pk=member.pk).exists():
-            raise TeamRuleError(f"{email} is already on this team.")
-        ensure_email_available(email, team.season, exclude_team=team)
+        _check_new_email(team, email)
     changes = []
     if member.full_name != full_name.strip():
         changes.append(f"name {member.full_name!r} → {full_name.strip()!r}")
@@ -783,9 +785,7 @@ def add_coach(team, *, full_name, email, actor=None):
     _lock_team(team, actor)
     email = email.strip().lower()
     _check_coach_capacity(team_rules_mod.team_rules(team), len(team.active_coaches) + 1)
-    if team.members.filter(email=email).exists():
-        raise TeamRuleError(f"{email} is already on this team.")
-    ensure_email_available(email, team.season, exclude_team=team)
+    _check_new_email(team, email)
     coach = TeamMember.objects.create(
         team=team, kind=TeamMember.Kind.COACH, full_name=full_name.strip(), email=email
     )
@@ -832,9 +832,7 @@ def change_coach(team, *, full_name, email, old=None, actor=None):
         _check_coach_capacity(team_rules_mod.team_rules(team), len(team.active_coaches) + 1)
     if old and old.email == email:
         raise TeamRuleError("That's already the coach's email.")
-    if team.members.filter(email=email).exists():
-        raise TeamRuleError(f"{email} is already on this team.")
-    ensure_email_available(email, team.season, exclude_team=team)
+    _check_new_email(team, email)
     if old:
         old.delete()
     try:
@@ -958,10 +956,10 @@ def set_payment(team, status, *, amount=None, reference=None, actor=None):
         old = team.get_payment_status_display()
         team.payment_status = status
         changes.append(f"Payment: {old} → {team.get_payment_status_display()}")
-    for field, label, value in (("payment_amount", "Amount", amount), ("payment_reference", "Reference", reference)):
-        if value is not None and value != getattr(team, field):
-            changes.append(f"{label}: {getattr(team, field) or '—'} → {value or '—'}")
-            setattr(team, field, value)
+    for attr, label, value in (("payment_amount", "Amount", amount), ("payment_reference", "Reference", reference)):
+        if value is not None and value != (old := getattr(team, attr)):
+            changes.append(f"{label}: {old or '—'} → {value or '—'}")
+            setattr(team, attr, value)
     if not changes:
         return False
     team.save(update_fields=["payment_status", "payment_amount", "payment_reference", "updated_at"])

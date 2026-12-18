@@ -1,5 +1,5 @@
 .welcome { margin-bottom: clamp(2.5rem, 5vw, 4rem); }
-.intro, .intro p { color: var(--muted); line-height: 1.7; }
+.intro, .intro p { color: var(--muted); }
 .welcome .actions { gap: 1rem 1.75rem; margin-top: 1.75rem; }
 .welcome .button-link { padding-inline: 1.4rem; }
 .welcome .text-link { color: var(--ink); }

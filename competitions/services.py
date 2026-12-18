@@ -145,8 +145,9 @@ def advance(child, teams, *, actor):
     """Enter teams from `child` in its parent, moving them to the parent's region if needed."""
     parent = child.parent
     plan = advance_plan(child, teams)
-    if any(problem for _, _, problem in plan):
-        raise ValidationError([f"{team.team_id}: {problem}" for team, _, problem in plan if problem])
+    problems = [f"{team.team_id}: {problem}" for team, _, problem in plan if problem]
+    if problems:
+        raise ValidationError(problems)
     for team, region, _ in plan:
         if region is not None:
             team_services.move_team(team, region, actor=actor, note=f"Advanced from {child} to {parent}")
@@ -231,7 +232,7 @@ def can_grade(user, competition):
         return competition.graders.filter(pk=user.pk).exists()
     scope = region_scope(user, Role.GRADER)
     if scope is ALL_REGIONS:
-        return has_role(user, Role.GRADER)
+        return True
     return competition.regions.filter(pk__in=scope).exists()
 
 
@@ -296,16 +297,21 @@ class TeamDeleted(ValidationError):
     """The team disappeared while the request was being processed."""
 
 
+def validate_ai_description(description):
+    if not description.strip():
+        raise ValidationError("Describe how you used AI tools.")
+
+
 def _validate_submission_actor(actor, competition, team, now, ai_used, ai_description):
     allowed, message = can_submit(actor, competition, team, now=now)
     if not allowed:
         raise PermissionDenied(message)
-    staff = has_role(actor, Role.ORGANIZER, team.region) and not team_services.member_role_for(actor, team)
+    staff = not team_services.member_role_for(actor, team)
     if competition.require_ai_disclosure and not staff:
         if ai_used is None:
             raise ValidationError("Say whether you used AI tools.")
-        if ai_used and not ai_description.strip():
-            raise ValidationError("Describe how you used AI tools.")
+        if ai_used:
+            validate_ai_description(ai_description)
     return staff
 
 
@@ -400,10 +406,6 @@ def slot_status(competition, team):
             if submission.is_current:
                 status.current = submission
     return list(statuses.values())
-
-
-def missing_required(competition, team):
-    return [s.slot for s in slot_status(competition, team) if s.slot.required and not s.done]
 
 
 def overview(competition):

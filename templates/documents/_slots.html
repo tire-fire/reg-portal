@@ -23,18 +23,23 @@
       {% if slot.requirement.template %}
       <p><a href="{% url 'documents:template' slot.requirement.pk %}">Download {{ slot.region }}'s blank form (PDF)</a></p>
       {% endif %}
-      {% with d=slot.document %}
+      {% with d=slot.document status=slot.status %}
       <div class="upload-record">
         <p>
-          {% if slot.status == "done" %}<strong class="upload-success">Accepted</strong>
-          {% elif slot.status == "rejected" %}<strong class="upload-attention">Needs a new upload</strong>
-          {% elif slot.status == "waiting" %}<strong>Uploaded · awaiting review</strong>
-          {% else %}{% include "documents/_status.html" with status=slot.status only %}{% endif %}
+          {% if status == "done" %}<strong class="upload-success">Accepted</strong>
+          {% elif status == "rejected" %}<strong class="upload-attention">Needs a new upload</strong>
+          {% elif status == "waiting" %}<strong>Uploaded · awaiting review</strong>
+          {% else %}{% include "documents/_status.html" with status=status only %}{% endif %}
         </p>
         {% if d %}
-        <p>{% if token %}<a href="{% url 'documents:link_download' token d.pk %}">{{ d.original_name }}</a>{% else %}<a href="{% url 'documents:download' d.pk %}">{{ d.original_name }}</a>{% endif %}<br>
+        {% if token %}
+          {% url 'documents:link_download' token d.pk as download_url %}
+        {% else %}
+          {% url 'documents:download' d.pk as download_url %}
+        {% endif %}
+        <p><a href="{{ download_url }}">{{ d.original_name }}</a><br>
           <small class="muted">Uploaded <time datetime="{{ d.uploaded_at|date:'c' }}">{{ d.uploaded_at|date:"M j, Y" }}</time></small></p>
-        {% if slot.status == "rejected" %}
+        {% if status == "rejected" %}
           {% if d.review_note %}<p class="prose"><strong>Review note:</strong> {{ d.review_note|linebreaksbr }}</p>{% endif %}
           {% if slot.can_upload %}<p>Choose the corrected file and select <strong>Replace PDF</strong> to send it for review.</p>{% endif %}
         {% endif %}
