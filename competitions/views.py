@@ -2,7 +2,7 @@ from django import forms
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
 from django.core.exceptions import PermissionDenied, ValidationError
-from django.http import FileResponse
+from django.http import FileResponse, Http404
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
 
@@ -14,32 +14,50 @@ from teams.views import load_team
 from . import services
 from .models import Competition, Submission, SubmissionSlot
 
-AI_CHOICES = [("no", "No, we didn't use AI tools"), ("yes", "Yes, we used AI tools")]
+AI_CHOICES = [("no", "No"), ("yes", "Yes")]
 
 
 class SubmissionForm(forms.Form):
-    slot = forms.ModelChoiceField(queryset=SubmissionSlot.objects.filter(retired=False), widget=forms.HiddenInput)
-    file = forms.FileField()
-    ai_used = forms.ChoiceField(label="Did you use AI tools for this?", choices=AI_CHOICES,
-                                widget=forms.RadioSelect, required=False)
-    ai_description = forms.CharField(label="How did you use them?", widget=forms.Textarea(attrs={"rows": 3}),
-                                     required=False)
+    slot = forms.ModelChoiceField(queryset=SubmissionSlot.objects.none(), widget=forms.HiddenInput)
+    file = forms.FileField(error_messages={"required": "Choose a file to upload."})
+    ai_used = forms.ChoiceField(
+        choices=AI_CHOICES, widget=forms.RadioSelect,
+        error_messages={"required": "Say whether you used AI tools.", "invalid_choice": "Choose Yes or No."},
+    )
+    ai_description = forms.CharField(required=False)
     confirm = forms.BooleanField(
         label="This is our team's own work, it follows the competition rules, and any AI use is disclosed.",
-        required=False,
+        error_messages={"required": "Tick the box to confirm the upload follows the rules."},
     )
+
+    def __init__(self, *args, competition, is_team, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields["slot"].queryset = competition.slots.filter(retired=False)
+        if not is_team:
+            del self.fields["confirm"]
+        if not (is_team and competition.require_ai_disclosure):
+            del self.fields["ai_used"]
+            del self.fields["ai_description"]
+        elif self.data.get("ai_used") != "yes":
+            self.fields["ai_description"].disabled = True
+
+    def clean_ai_description(self):
+        description = self.cleaned_data["ai_description"]
+        if self.cleaned_data.get("ai_used") == "yes":
+            services.validate_ai_description(description)
+        return description
 
 
 def _competition_for(team, pk):
     competition = get_object_or_404(Competition.objects.select_related("season"), pk=pk)
-    if competition not in services.competitions_for_team(team):
+    if not services.competitions_for_team(team).contains(competition):
         raise PermissionDenied
     return competition
 
 
 def still_to_do(team):
     """What the team still owes before it's ready: the Team Info checklist items not done yet."""
-    return [label for label, done in team_services.checklist(team) if not done]
+    return [label for _, label, done in team_services.checklist(team) if not done]
 
 
 @login_required
@@ -47,12 +65,15 @@ def team_list(request, team_id):
     team = load_team(team_id)
     if not team_services.can_view_team(request.user, team):
         raise PermissionDenied
-    rows = []
-    for competition in services.competitions_for_team(team):
-        statuses = services.slot_status(competition, team)
-        rows.append((competition, competition.window(), sum(s.done for s in statuses), len(statuses)))
-    return render(request, "competitions/team_list.html", {"team": team, "rows": rows,
-                                                           "still_to_do": still_to_do(team)})
+    competitions = list(services.competition_summaries(team))
+    show_readiness = any(not c.total and c.status == Competition.Status.PUBLISHED for c in competitions)
+    return render(request, "competitions/team_list.html", {
+        "team": team,
+        "competitions": competitions,
+        "is_team": bool(team_services.member_role_for(request.user, team)),
+        "can_view_submissions": services.can_view_submissions(request.user, None, team),
+        "still_to_do": still_to_do(team) if show_readiness else (),
+    })
 
 
 @login_required
@@ -64,41 +85,88 @@ def team_detail(request, team_id, pk):
     now = timezone.now()
     can_submit, window_message = services.can_submit(request.user, competition, team, now=now)
     is_team = bool(team_services.member_role_for(request.user, team))
+    failed_form = failed_slot = denied = None
     if request.method == "POST":
         if not can_submit:
             raise PermissionDenied
-        form = SubmissionForm(request.POST, request.FILES)
-        error = None
-        if not form.is_valid():
-            error = "Choose a file to upload."
-        elif is_team and not form.cleaned_data["confirm"]:
-            error = "Tick the box to confirm the upload follows the rules."
-        else:
-            data = form.cleaned_data
-            ai_used = {"yes": True, "no": False}.get(data["ai_used"])
+        failed_form = SubmissionForm(request.POST, request.FILES, competition=competition, is_team=is_team)
+        if failed_form.is_valid():
+            data = failed_form.cleaned_data
+            ai_used = {"yes": True, "no": False}.get(data.get("ai_used"))
             try:
-                services.submit(competition, team, data["slot"], data["file"], actor=request.user,
-                                ai_used=ai_used, ai_description=data["ai_description"], now=now)
+                submission = services.submit(competition, team, data["slot"], data["file"], actor=request.user,
+                                             ai_used=ai_used, ai_description=data.get("ai_description", ""), now=now)
             except services.TeamDeleted as exc:
                 messages.error(request, exc.messages[0])
                 return redirect("home")
-            except (ValidationError, PermissionDenied) as exc:
-                error = " ".join(getattr(exc, "messages", None) or [str(exc)])
-        if error:
-            messages.error(request, error)
-        else:
-            messages.success(request, f"Uploaded {form.cleaned_data['slot'].name}. The newest upload is the one that counts.")
-        return redirect("competitions:team_detail", team.team_id, competition.pk)
+            except ValidationError as exc:
+                failed_form.add_error("file", exc)
+            except PermissionDenied as exc:
+                denied = str(exc)
+            else:
+                result = ("This was the current submission when saved." if submission.is_current else
+                          "This upload was saved in history only. A newer upload was already current.")
+                if submission.is_late:
+                    result += " This upload arrived after the deadline and is marked late."
+                    if competition.late_policy == Competition.LatePolicy.PENALTY:
+                        result += f" {competition.late_penalty}"
+                messages.success(request, f"Uploaded {submission.slot.name}: {submission.original_name}. {result}")
+                return redirect("competitions:team_detail", team.team_id, competition.pk)
+
+        failed_slot = failed_form.cleaned_data.get("slot")
+        # A failed upload can be retried only if the user still has access now.
+        try:
+            team = load_team(team_id)
+        except Http404:
+            messages.error(request, "This team no longer exists.")
+            return redirect("home")
+        if denied is None:
+            competition = Competition.objects.select_related("season").filter(pk=pk).first()
+            if competition is None or not competition.visible_to_teams:
+                denied = "This competition is no longer available to your team."
+            else:
+                can_submit, window_message = services.can_submit(request.user, competition, team)
+                if not can_submit:
+                    denied = window_message
+        if denied is not None:
+            messages.error(request, f"Upload not saved. {denied}")
+            return (redirect("competitions:team_list", team.team_id)
+                    if team_services.can_view_team(request.user, team) else redirect("home"))
+        is_team = bool(team_services.member_role_for(request.user, team))
+    statuses = services.slot_status(competition, team)
+    upload_error = None
+    if failed_slot is not None:
+        if not any(s.slot == failed_slot for s in statuses):
+            failed_slot = None
+            upload_error = services.SLOT_REMOVED_MESSAGE
+        elif "ai_used" in failed_form.fields and not (is_team and competition.require_ai_disclosure):
+            messages.info(request, "AI disclosure is no longer required for this upload.")
+    elif failed_form is not None:
+        upload_error = ("Choose a submission item on this page and select your file again." if statuses
+                        else "There are no submission items available.")
+    dates = [("Submission deadline", competition.deadline)] if statuses else []
+    dates.extend((label, date) for label, date in (
+        ("Submissions open", competition.submissions_open_at if statuses else None),
+        ("Competition starts", competition.starts_at),
+        ("Competition ends", competition.ends_at),
+    ) if date)
     return render(request, "competitions/team_detail.html", {
         "team": team,
         "competition": competition,
-        "instructions": render_markdown(competition.instructions),
-        "statuses": services.slot_status(competition, team),
+        "instructions": render_markdown(competition.instructions) if statuses else "",
+        "statuses": statuses,
+        "dates": dates,
+        "required": any(s.slot.required for s in statuses),
+        "missing": [s.slot for s in statuses if s.slot.required and not s.done],
         "can_submit": can_submit,
         "window_message": window_message,
         "is_team": is_team,
-        "still_to_do": still_to_do(team),
-        "form": SubmissionForm(),
+        "still_to_do": still_to_do(team) if not statuses and competition.status == Competition.Status.PUBLISHED else (),
+        "failed_form": failed_form,
+        "failed_slot": failed_slot,
+        "upload_error": upload_error,
+        "ai_choices": AI_CHOICES,
+        "confirmation_label": SubmissionForm.base_fields["confirm"].label,
     })
 
 
@@ -130,7 +198,8 @@ def download(request, pk):
     )
     grader_only = False
     if not services.can_view_submissions(request.user, submission.competition, submission.team):
-        if not (submission.is_current and services.can_grade(request.user, submission.competition)
+        if not (submission.is_current and not submission.slot.retired
+                and services.can_grade(request.user, submission.competition)
                 and services.is_eligible(submission.competition, submission.team)):
             raise PermissionDenied
         grader_only = True

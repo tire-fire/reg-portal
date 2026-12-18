@@ -1,0 +1,8 @@
+{% with field_id=upload_id|add:"-file" %}
+<label for="{{ field_id }}">{% if has_current %}{{ replace_label }}{% else %}{{ new_label }}{% endif %} {{ upload_label }}</label>
+<input type="file" name="file" id="{{ field_id }}" accept="{{ accept }}" required
+  aria-describedby="{{ upload_id }}-rules{% if slot == failed_slot and failed_form.file.errors %} {{ field_id }}-error{% endif %}"{% if slot == failed_slot and failed_form.file.errors %} aria-invalid="true"{% endif %}>
+{% if slot == failed_slot and failed_form.file.errors %}
+  {% include "uploads/_field_error.html" with field_id=field_id errors=failed_form.file.errors only %}
+{% endif %}
+{% endwith %}

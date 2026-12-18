@@ -1,62 +1,136 @@
 {% extends "base.html" %}
 {% block title %}{{ competition.name }} · {{ team.team_id }} · {{ portal_name }}{% endblock %}
 {% block content %}
-<hgroup>
-  <h1>{{ competition.name }}</h1>
-  <p><strong>{{ team.school_name }}</strong> · Team ID <code>{{ team.team_id }}</code> · <a href="{% url 'competitions:team_list' team.team_id %}">All competitions</a></p>
-</hgroup>
-{% if not statuses %}
-{% if competition.starts_at %}<p>Competition: {{ competition.starts_at|date:"M j, Y g:i A" }}{% if competition.ends_at %} – {{ competition.ends_at|date:"M j, Y g:i A T" }}{% endif %}</p>{% endif %}
-{% include "competitions/_readiness.html" %}
-{% else %}
-<p>
-  {% if competition.starts_at %}Competition: {{ competition.starts_at|date:"M j, Y g:i A" }}{% if competition.ends_at %} – {{ competition.ends_at|date:"M j, Y g:i A T" }}{% endif %}<br>{% endif %}
-  {% if competition.deadline %}<strong>Submission deadline: {{ competition.deadline|date:"M j, Y g:i A T" }}</strong>{% endif %}
-  {% if competition.late_policy == "block" %}<br><small>Late uploads aren't accepted.</small>{% elif competition.late_policy == "penalty" %}<br><small>Late uploads are accepted with a penalty: {{ competition.late_penalty }}</small>{% else %}<br><small>Late uploads are accepted and marked late.</small>{% endif %}
-</p>
-{% if window_message %}<p><mark>{{ window_message }}</mark></p>{% endif %}
-{% if instructions %}<article>{{ instructions }}</article>{% endif %}
+<div class="upload-page">
+  <a class="back-link" href="{% url 'competitions:team_list' team.team_id %}">All competitions</a>
+  <hgroup>
+    <h1>{{ competition.name }}</h1>
+    <p><strong>{{ team.school_name }}</strong> · Team ID <code>{{ team.team_id }}</code></p>
+  </hgroup>
 
-{% for status in statuses %}
-<article>
-  <header>
-    <h2>{{ status.slot.name }}{% if status.slot.required %} <small>(required)</small>{% else %} <small>(optional)</small>{% endif %}</h2>
-    {% if status.slot.instructions %}<p>{{ status.slot.instructions }}</p>{% endif %}
-    <small>{{ status.slot.types_label }}, up to {{ status.slot.max_size_mb }} MB.</small>
-  </header>
-  {% if status.current %}
-    <p>✓ <a href="{% url 'competitions:download' status.current.pk %}">{{ status.current.original_name }}</a>
-      <small>· {{ status.current.uploaded_at|date:"M j, g:i A" }}{% if status.current.uploaded_by %} by {{ status.current.uploaded_by.full_name|default:status.current.uploaded_by.email }}{% endif %}{% if status.current.is_late %} · <strong>late</strong>{% endif %}</small></p>
-  {% else %}
-    <p>○ Nothing uploaded yet.</p>
+  {% if dates %}
+  <dl class="upload-dates">
+    {% for label, date in dates %}
+    <div>
+      <dt>{{ label }}</dt>
+      <dd>{% if date %}<time datetime="{{ date|date:'c' }}">{{ date|date:"M j, Y g:i A T" }}</time>{% else %}No deadline set{% endif %}</dd>
+    </div>
+    {% endfor %}
+  </dl>
   {% endif %}
-  {% if status.history|length > 1 %}
-  <details><summary>Earlier uploads ({{ status.history|length|add:"-1" }})</summary>
-    <ul>{% for s in status.history %}{% if not s.is_current %}<li><a href="{% url 'competitions:download' s.pk %}">{{ s.original_name }}</a> <small>· {{ s.uploaded_at|date:"M j, g:i A" }}{% if s.is_late %} · late{% endif %}</small></li>{% endif %}{% endfor %}</ul>
-  </details>
+  {% if upload_error %}{% include "uploads/_error.html" with target_error=upload_error only %}{% endif %}
+  {% if statuses %}
+  {% if competition.deadline %}
+  <p class="muted prose">{% if competition.late_policy == "block" %}Teams can't upload at or after the deadline.{% elif competition.late_policy == "penalty" %}Uploads at or after the deadline are marked late and incur a penalty: {{ competition.late_penalty }}{% else %}Uploads at or after the deadline are accepted and marked late.{% endif %}</p>
   {% endif %}
-  {% if can_submit %}
-  <form method="post" enctype="multipart/form-data">{% csrf_token %}
-    <input type="hidden" name="slot" value="{{ status.slot.pk }}">
-    <label>{% if status.current %}Upload a new version{% else %}Upload{% endif %}
-      <input type="file" name="file" accept="{{ status.slot.accept }}" required></label>
-    {% if is_team %}
-      {% if competition.require_ai_disclosure %}
-      <fieldset>
-        <legend>Did you use AI tools for this?</legend>
-        <label><input type="radio" name="ai_used" value="no" required> No</label>
-        <label><input type="radio" name="ai_used" value="yes"> Yes</label>
-        <label>If yes, how did you use them?
-          <textarea name="ai_description" rows="2"></textarea></label>
-      </fieldset>
-      {% endif %}
-      <label><input type="checkbox" name="confirm" required> This is our team's own work, it follows the competition rules, and any AI use is disclosed.</label>
+  {% if window_message %}<p class="notice">{{ window_message }}</p>{% endif %}
+  {% if instructions %}
+  <article class="prose">
+    <h2>Instructions</h2>
+    {{ instructions }}
+  </article>
+  {% endif %}
+
+  <section aria-labelledby="submission-heading">
+    <h2 id="submission-heading">Submissions</h2>
+    {% if missing %}
+    <p class="prose"><strong>Required files still missing:</strong> {% for slot in missing %}<a href="#submission-{{ slot.pk|stringformat:'d' }}">{{ slot.name }}</a>{% if not forloop.last %}, {% endif %}{% endfor %}.</p>
+    {% elif required %}
+    <p class="upload-success"><strong>All required files received.</strong> No separate submission step is needed.</p>
+    {% else %}
+    <p>All files are optional.</p>
     {% endif %}
-    <input type="submit" value="{% if status.current %}Replace{% else %}Upload{% endif %} {{ status.slot.name }}">
-  </form>
+    <p class="prose">Only the latest upload for each item counts. Earlier versions stay available. You'll get an email receipt for each upload.</p>
+    {% for status in statuses %}
+    {% with slot=status.slot slot_id=status.slot.pk|stringformat:"d" %}
+    {% with upload_id="submission-"|add:slot_id upload_label=slot.name %}
+    <article class="upload-row{% if can_submit %} upload-layout{% endif %}" aria-labelledby="{{ upload_id }}">
+      <div>
+        <h3 id="{{ upload_id }}">{{ slot.name }}</h3>
+        <p class="muted" id="{{ upload_id }}-rules">{% if slot.required %}Required{% else %}Optional{% endif %} · {{ slot.types_label }}, up to {{ slot.max_size_mb }} MB</p>
+        {% if slot.instructions %}<p class="prose">{{ slot.instructions|linebreaksbr }}</p>{% endif %}
+        {% if status.current %}
+        <div class="upload-record">
+          <p><strong>Current submission</strong>{% if status.current.is_late %} · <strong class="upload-attention">Late</strong>{% endif %}</p>
+          <p><a href="{% url 'competitions:download' status.current.pk %}">{{ status.current.original_name }}</a><br>
+            <small class="muted">Uploaded <time datetime="{{ status.current.uploaded_at|date:'c' }}">{{ status.current.uploaded_at|date:"M j, Y g:i A T" }}</time>{% if status.current.uploaded_by %} by {{ status.current.uploaded_by.full_name|default:status.current.uploaded_by.email }}{% endif %}</small></p>
+        </div>
+        {% else %}
+        <p class="upload-record"><strong>Not uploaded</strong></p>
+        {% endif %}
+        {% if status.history|length > 1 %}
+        <details class="upload-history">
+          <summary>Earlier uploads ({{ status.history|length|add:"-1" }})</summary>
+          <ul>
+            {% for s in status.history %}
+            {% if not s.is_current %}
+            <li><a href="{% url 'competitions:download' s.pk %}">{{ s.original_name }}</a><br>
+              <small class="muted"><time datetime="{{ s.uploaded_at|date:'c' }}">{{ s.uploaded_at|date:"M j, Y g:i A T" }}</time>{% if s.is_late %} · Late{% endif %}</small></li>
+            {% endif %}
+            {% endfor %}
+          </ul>
+        </details>
+        {% endif %}
+      </div>
+      {% if can_submit %}
+      <form class="upload-form" method="post" enctype="multipart/form-data">{% csrf_token %}
+        <input type="hidden" name="slot" value="{{ slot_id }}">
+        {% if slot == failed_slot %}
+          {% include "uploads/_error.html" with upload_label=upload_label only %}
+        {% endif %}
+        {% include "uploads/_file.html" with has_current=status.current accept=slot.accept new_label="File for" replace_label="New version of" %}
+        {% if is_team %}
+          {% with ai_used=failed_form.ai_used ai_description=failed_form.ai_description confirm=failed_form.confirm %}
+          {% if competition.require_ai_disclosure %}
+          <fieldset data-ai-disclosure>
+            <legend>Did you use AI tools for this?</legend>
+            <div class="upload-options">
+              {% for value, label in ai_choices %}
+              <label><input type="radio" name="ai_used" value="{{ value }}" required{% if slot == failed_slot and ai_used.value == value %} checked{% endif %}{% if slot == failed_slot and ai_used.errors %} aria-invalid="true" aria-describedby="{{ upload_id }}-ai-used-error"{% endif %}> {{ label }}</label>
+              {% endfor %}
+            </div>
+            {% if slot == failed_slot and ai_used.errors %}{% include "uploads/_field_error.html" with field_id=upload_id|add:"-ai-used" errors=ai_used.errors only %}{% endif %}
+            <div data-ai-details>
+              <label for="{{ upload_id }}-ai">If yes, describe how you used them.</label>
+              <textarea id="{{ upload_id }}-ai" name="ai_description" rows="2"{% if slot == failed_slot and ai_description.errors %} aria-invalid="true" aria-describedby="{{ upload_id }}-ai-error"{% endif %}>{% if slot == failed_slot %}{{ failed_form.data.ai_description }}{% endif %}</textarea>
+              {% if slot == failed_slot and ai_description.errors %}{% include "uploads/_field_error.html" with field_id=upload_id|add:"-ai" errors=ai_description.errors only %}{% endif %}
+            </div>
+          </fieldset>
+          {% endif %}
+          <label class="upload-confirmation">
+            <input type="checkbox" name="confirm" required{% if slot == failed_slot and confirm.value %} checked{% endif %}{% if slot == failed_slot and confirm.errors %} aria-invalid="true" aria-describedby="{{ upload_id }}-confirm-error"{% endif %}>
+            <span>{{ confirmation_label }}</span>
+          </label>
+          {% if slot == failed_slot and confirm.errors %}{% include "uploads/_field_error.html" with field_id=upload_id|add:"-confirm" errors=confirm.errors only %}{% endif %}
+          {% endwith %}
+        {% endif %}
+        {% include "uploads/_action.html" with has_current=status.current item=slot.name only %}
+      </form>
+      {% endif %}
+    </article>
+    {% endwith %}
+    {% endwith %}
+    {% endfor %}
+  </section>
+  <p class="muted prose"><small>Your team and the organizers can see your uploads. Graders can see the current submission for each item. See the <a href="{% url 'privacy' %}">privacy policy</a>.</small></p>
+  {% else %}
+  {% include "competitions/_readiness.html" %}
   {% endif %}
-</article>
-{% endfor %}
-<p><small>Every upload is kept, and the newest one counts. You'll get an email receipt for each upload. Uploads are kept privately and seen only by your team and the organizers. See the <a href="{% url 'privacy' %}">privacy policy</a>.</small></p>
+</div>
+{% if statuses and can_submit and is_team and competition.require_ai_disclosure %}
+<script>
+  for (const fieldset of document.querySelectorAll("[data-ai-disclosure]")) {
+    const yes = fieldset.querySelector('input[value="yes"]');
+    const details = fieldset.querySelector("[data-ai-details]");
+    const description = details.querySelector("textarea");
+    function update() {
+      details.hidden = !yes.checked;
+      description.required = yes.checked;
+    }
+    fieldset.addEventListener("change", update);
+    window.addEventListener("pageshow", update);
+    update();
+  }
+</script>
 {% endif %}
 {% endblock %}

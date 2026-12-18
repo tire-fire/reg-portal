@@ -1,8 +1,14 @@
 {% extends "base.html" %}
+{% block title %}Staff sign-in failed · {{ portal_name }}{% endblock %}
 {% block content %}
-<article>
-  <header><h1>Sign-in didn't work</h1></header>
-  <p>Single sign-on didn't complete. Common causes: the sign-in was cancelled, your account has no email address, or your email already belongs to a team account on this portal.</p>
-  <a href="{% url 'accounts:staff_login' %}" role="button">Try again</a>
-</article>
+<section class="narrow" aria-labelledby="staff-failure-heading">
+  <header class="account-heading">
+    <h1 id="staff-failure-heading">Staff sign-in didn't complete</h1>
+  </header>
+  <p class="notice">Single sign-on can fail if you cancel it, your staff account has no email address, or its email address is already used by a team account.</p>
+  <div class="actions">
+    <a href="{% url 'accounts:staff_login' %}" class="button-link">Try staff sign-in again</a>
+    <a href="{% url 'accounts:login' %}">Go to team login</a>
+  </div>
+</section>
 {% endblock %}

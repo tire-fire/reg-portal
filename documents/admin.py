@@ -51,7 +51,7 @@ class ReminderForm(forms.Form):
     message = forms.CharField(
         widget=UnfoldAdminTextareaWidget(attrs={"rows": 5}), required=False, max_length=4000,
         help_text="Your message, at the top of the email. Captains and coaches get the team's list; students "
-        "who still owe a document get their own upload link.",
+        "get a private link for outstanding documents they can still upload.",
     )
 
     def __init__(self, *args, items, **kwargs):
@@ -168,7 +168,7 @@ class DocumentAdmin(ModelAdmin):
 
     @display(description="File")
     def download(self, obj):
-        return format_html('<a href="{}" class="text-primary-600">Download</a>',
+        return format_html('<a href="{}" class="portal-link">Download</a>',
                            reverse("documents:download", args=[obj.pk]))
 
     def save_model(self, request, obj, form, change):

@@ -1,10 +1,19 @@
 {% extends "admin/teams/team/_action_page.html" %}
-{% load unfold %}
 {% block intro %}
-    <div class="mb-6">
-        {% component "unfold/components/text.html" %}
-            Creates a Pending team for the {{ season.name }} season, with the same checks as self-registration (team rules, one active team per person and per school). Registration deadlines don't apply. The captain and coach (if given) are emailed links to set up their accounts. Add players on the next page, or import many teams with <a href="{% url 'admin:teams_team_import_csv' %}" class="text-primary-600">Import CSV</a>.
-        {% endcomponent %}
-    </div>
+    {% if season %}
+        <p>Create a team for the {{ season.name }} season. The same team rules apply as in self-registration, including one active team per person and per school, but registration deadlines don't apply.</p>
+        <p>If invitations are enabled, the captain and any coaches are emailed links to set up their accounts. Add players on the next page, or use <a class="portal-link" href="{% url 'admin:teams_team_import_csv' %}">Import CSV</a> to add multiple teams.</p>
+        {% if region_rules %}
+            <details class="portal-reference">
+                <summary>Coach requirements by region</summary>
+                <p>Enter a name and email for each coach. Leave unused coach fields blank.</p>
+                <ul>
+                    {% for region, rules in region_rules %}<li>{{ region }}: {{ rules.coach_summary }}</li>{% endfor %}
+                </ul>
+            </details>
+        {% endif %}
+    {% else %}
+        <p>Select a current season before adding teams.</p>
+    {% endif %}
 {% endblock %}
 {% block submit_label %}Create team{% endblock %}

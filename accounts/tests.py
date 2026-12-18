@@ -1,17 +1,27 @@
+import re
+from html import unescape
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
 import jwt
+from django.core import mail
 from django.core.exceptions import SuspiciousOperation
 from django.db import transaction
 from django.db.models import ProtectedError
-from django.test import TestCase, override_settings
-from django.urls import reverse
+from django.test import TestCase, TransactionTestCase, override_settings
+from django.urls import include, path, reverse
 
 from core.models import Region
 
 from .backends import LocalBackend, StaffOIDCBackend
 from .models import RoleMapping, User
 from .roles import ALL_REGIONS, Role, has_role, region_scope
+
+# Include the real OIDC routes regardless of whether the project's settings enable SSO.
+urlpatterns = [
+    path("oidc/", include("mozilla_django_oidc.urls")),
+    path("", include("registration.urls")),
+]
 
 OIDC_SETTINGS = dict(
     OIDC_RP_CLIENT_ID="portal",
@@ -207,32 +217,62 @@ class LocalStaffTests(TestCase):
         from django.core.cache import cache
 
         cache.clear()
-        from core.models import Region
-
         self.west = Region.objects.get(code="western")
         mapping = RoleMapping.objects.create(group_name="circus-org-west", role="organizer")
         mapping.regions.add(self.west)
-        self.user = User.objects.create_user(email="lead@wccomps.org", password=self.PASSWORD)
-        self.user.staff_groups = ["circus-org-west"]
-        self.user.save()
+        self.user = User.objects.create_user(
+            email="lead@wccomps.org", password=self.PASSWORD, staff_groups=["circus-org-west"],
+        )
 
     def login(self):
         return self.client.post(reverse("accounts:login"), {"username": "lead@wccomps.org", "password": self.PASSWORD})
 
     @override_settings(LOCAL_STAFF_LOGIN=True)
     def test_local_staff_gets_roles_from_groups(self):
-        from accounts.roles import Role, has_role
-
         self.assertTrue(has_role(self.user, Role.ORGANIZER, self.west))
         self.assertFalse(has_role(self.user, Role.ADMINISTRATOR))
         response = self.login()
         self.assertEqual(response.status_code, 302)
         self.assertEqual(self.client.get("/admin/").status_code, 200)
 
+    @override_settings(LOCAL_STAFF_LOGIN=False, OIDC_ENABLED=False)
+    def test_emergency_only_is_distinct_from_unavailable_staff_sign_in(self):
+        for name in ("accounts:login", "accounts:staff_login"):
+            for enabled in (False, True):
+                with self.subTest(page=name, emergency=enabled), self.settings(BREAK_GLASS_LOGIN=enabled):
+                    response = self.client.get(reverse(name))
+                    self.assertNotContains(response, "Log in with a password")
+                    if enabled:
+                        self.assertContains(response, "Only emergency administrator login is available")
+                        self.assertContains(response, "Emergency administrator login")
+                        self.assertNotContains(response, "Staff sign-in is unavailable")
+                    else:
+                        self.assertContains(response, "Staff sign-in is unavailable")
+                        self.assertNotContains(response, "Emergency administrator login")
+
+    @override_settings(LOCAL_STAFF_LOGIN=True)
+    def test_inactive_only_region_hides_creation_actions(self):
+        self.client.force_login(self.user)
+        links = [reverse("admin:teams_team_add"), reverse("admin:teams_team_import_csv")]
+        dashboard = reverse("admin:index")
+        active = self.client.get(dashboard)
+        self.west.active = False
+        self.west.save(update_fields=["active"])
+        inactive = self.client.get(dashboard)
+        for link in links:
+            self.assertContains(active, f'href="{link}"')
+            self.assertNotContains(inactive, f'href="{link}"')
+
+    def test_first_time_password_recovery_explains_admin_resend(self):
+        self.user.set_unusable_password()
+        self.user.save(update_fields=["password"])
+        response = self.client.post(reverse("accounts:password_reset"), {"email": self.user.email}, follow=True)
+        self.assertFalse(mail.outbox)
+        self.assertContains(response, "Email a set-password link")
+        self.assertNotContains(response, self.user.email)
+
     @override_settings(LOCAL_STAFF_LOGIN=False)
     def test_sso_only_refuses_local_staff(self):
-        from accounts.roles import Role, has_role
-
         self.assertFalse(has_role(User.objects.get(pk=self.user.pk), Role.ORGANIZER))
         self.assertEqual(self.login().status_code, 200)  # form redisplayed with an error
 
@@ -244,34 +284,45 @@ class LocalStaffTests(TestCase):
         self.assertEqual(response.status_code, 200)
 
     @override_settings(LOCAL_STAFF_LOGIN=True)
-    def test_admin_creates_staff_and_emails_link(self):
-        from django.core import mail
+    def test_admin_created_staff_receives_setup_link_only_after_commit(self):
+        self.client.force_login(User.objects.create_superuser(email="root@localhost.test"))
+        data = {"email": "new@wccomps.org", "full_name": "New Lead", "staff_groups": ["circus-org-west"]}
+        url = reverse("admin:accounts_user_add")
+        with self.captureOnCommitCallbacks(execute=True), transaction.atomic():
+            self.assertEqual(self.client.post(url, data).status_code, 302)
+            transaction.set_rollback(True)
+        self.assertFalse(mail.outbox)
+        self.assertFalse(User.objects.filter(email=data["email"]).exists())
 
-        admin = User.objects.create_superuser(email="root@localhost.test", password=self.PASSWORD)
-        self.client.force_login(admin)
         with self.captureOnCommitCallbacks(execute=True):
-            response = self.client.post(reverse("admin:accounts_user_add"), {
-                "email": "new@wccomps.org", "full_name": "New Lead", "staff_groups": ["circus-org-west"],
-            })
+            self.assertEqual(self.client.post(url, data).status_code, 302)
             self.assertFalse(mail.outbox)
-        self.assertEqual(response.status_code, 302)
-        new = User.objects.get(email="new@wccomps.org")
-        self.assertEqual(new.staff_groups, ["circus-org-west"])
+        new = User.objects.get(email=data["email"])
+        self.assertEqual(new.staff_groups, data["staff_groups"])
         self.assertFalse(new.has_usable_password())
         self.assertIn("/password/reset/", mail.outbox[-1].body)
 
-    def test_rolled_back_staff_creation_sends_no_link(self):
-        from django.core import mail
-
+    def test_resend_counts_only_sent_links_and_skips_sso(self):
         self.client.force_login(User.objects.create_superuser(email="root@localhost.test"))
-        with self.captureOnCommitCallbacks(execute=True), transaction.atomic():
-            response = self.client.post(reverse("admin:accounts_user_add"), {
-                "email": "new@wccomps.org", "full_name": "New Lead", "staff_groups": ["circus-org-west"],
-            })
-            self.assertEqual(response.status_code, 302)
-            transaction.set_rollback(True)
-        self.assertFalse(mail.outbox)
-        self.assertFalse(User.objects.filter(email="new@wccomps.org").exists())
+        failed = User.objects.create_user(email="failed@wccomps.org")
+        delivered = User.objects.create_user(email="delivered@wccomps.org")
+        sso = User.objects.create_user(email="sso@wccomps.org", auth_source=User.Source.OIDC)
+
+        def send_mail(**kwargs):
+            if kwargs["recipient_list"] == [failed.email]:
+                return 0
+            return mail.send_mail(**kwargs)
+
+        with patch("core.emails.send_mail", side_effect=send_mail):
+            response = self.client.post(reverse("admin:accounts_user_changelist"), {
+                "action": "resend_welcome",
+                "_selected_action": [failed.pk, delivered.pk, sso.pk],
+            }, follow=True)
+
+        self.assertContains(response, f"The password setup email for {failed.email} could not be sent.")
+        self.assertContains(response, "Sent 1 link(s).")
+        self.assertContains(response, "SSO accounts were skipped.")
+        self.assertEqual([email.to for email in mail.outbox], [[delivered.email]])
 
     def test_addstaff_command(self):
         from io import StringIO
@@ -282,6 +333,102 @@ class LocalStaffTests(TestCase):
         call_command("addstaff", "cmd@wccomps.org", "--group", "circus-org-west", "--no-email", stdout=out, stderr=StringIO())
         self.assertIn("/password/reset/", out.getvalue())
         self.assertEqual(User.objects.get(email="cmd@wccomps.org").staff_groups, ["circus-org-west"])
+
+
+class RegistrationLoginTests(TestCase):
+    PASSWORD = "correct-horse-battery-staple"
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.region = Region.objects.get(code="western")
+        RoleMapping.objects.create(group_name="registration-viewers", role=Role.VIEWER)
+
+    def setUp(self):
+        self.regional = reverse("teams:register_region", args=[self.region.registration_code])
+        self.admin = reverse("admin:index")
+        self.staff_landing = [reverse("staff:home"), self.admin]
+
+    def login(self, user, next_url):
+        return self.client.post(reverse("accounts:login"), {
+            "username": user.email, "password": self.PASSWORD, "next": next_url,
+        }, follow=True)
+
+    @override_settings(LOCAL_STAFF_LOGIN=True)
+    def test_local_staff_bypasses_registration_but_keeps_other_next(self):
+        user = User.objects.create_user(
+            email="local-staff@example.test", password=self.PASSWORD, staff_groups=["registration-viewers"],
+        )
+        admin_next = f"{self.admin}?source=menu"
+        for next_url, expected in (
+            (reverse("teams:register"), self.staff_landing),
+            (self.regional, self.staff_landing),
+            (self.regional.rstrip("/"), self.staff_landing),
+            (f"http://testserver{self.regional}?source=menu#registration-heading", self.staff_landing),
+            (admin_next, [admin_next]),
+            ("https://example.test/admin/", [reverse("teams:dashboard"), *self.staff_landing]),
+        ):
+            with self.subTest(next_url=next_url):
+                self.client.logout()
+                response = self.login(user, next_url)
+                self.assertEqual([url for url, _ in response.redirect_chain], expected)
+                self.assertEqual(response.status_code, 200)
+
+    def test_team_password_login_returns_to_preselected_region(self):
+        user = User.objects.create_user(email="captain@example.test", password=self.PASSWORD)
+        response = self.login(user, self.regional)
+        self.assertRedirects(response, self.regional)
+        self.assertEqual(response.context["form"]["region"].initial, self.region.pk)
+
+    @override_settings(
+        ROOT_URLCONF=__name__, OIDC_ENABLED=True,
+        OIDC_OP_AUTHORIZATION_ENDPOINT="https://idp.test/authorize",
+        AUTHENTICATION_BACKENDS=["accounts.backends.StaffOIDCBackend", "accounts.backends.RolePermissionBackend"],
+        **OIDC_SETTINGS,
+    )
+    def test_staff_sso_bypasses_registration_but_keeps_other_next(self):
+        user = User.objects.create_user(
+            email="sso-staff@example.test", auth_source=User.Source.OIDC, oidc_groups=["registration-viewers"],
+        )
+        preserves_next = f"{self.admin}?source=menu&tab=teams"
+        oidc_path = re.escape(reverse("oidc_authentication_init"))
+        for page, next_url, expected in (
+            ("accounts:login", reverse("teams:register"), self.staff_landing),
+            ("accounts:login", self.regional, self.staff_landing),
+            ("accounts:staff_login", self.regional, self.staff_landing),
+            ("accounts:login", preserves_next, [preserves_next]),
+            ("accounts:staff_login", preserves_next, [preserves_next]),
+        ):
+            with self.subTest(page=page, next_url=next_url):
+                self.client.logout()
+                response = self.client.get(reverse(page, query={"next": next_url}))
+                response_link = re.search(rf'href="({oidc_path}\?[^"]+)"', response.content.decode())
+                self.assertIsNotNone(response_link)
+                provider_redirect = self.client.get(unescape(response_link.group(1)))
+                state = parse_qs(urlsplit(provider_redirect["Location"]).query)["state"][0]
+                with patch.object(StaffOIDCBackend, "authenticate", return_value=user):
+                    result = self.client.get(
+                        reverse("oidc_authentication_callback"), {"code": "test-code", "state": state}, follow=True,
+                    )
+                self.assertEqual([url for url, _ in result.redirect_chain], expected)
+                self.assertEqual(result.status_code, 200)
+
+
+@override_settings(LOCAL_STAFF_LOGIN=True)
+class AdminStaffWelcomeTests(TransactionTestCase):
+    serialized_rollback = True
+
+    def test_admin_sees_resend_guidance_when_delivery_fails_after_commit(self):
+        self.client.force_login(User.objects.create_superuser(email="root@localhost.test"))
+        with patch("core.emails.send_mail", side_effect=OSError("SMTP unavailable")), \
+                self.assertLogs("accounts.admin", "ERROR"):
+            response = self.client.post(reverse("admin:accounts_user_add"), {
+                "email": "new@wccomps.org", "full_name": "New Lead", "staff_groups": ["circus-organizers"],
+            }, follow=True)
+
+        self.assertContains(response, "The password setup email for new@wccomps.org could not be sent.")
+        self.assertContains(response, "choose “Email a set-password link”")
+        self.assertNotContains(response, "Sent a password setup email")
+        self.assertFalse(User.objects.get(email="new@wccomps.org").has_usable_password())
 
 
 @override_settings(**OIDC_SETTINGS, OIDC_OP_AUTHORIZATION_ENDPOINT="https://idp.test/authorize")

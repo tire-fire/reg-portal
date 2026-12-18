@@ -13,8 +13,8 @@ class RegistrationAdminSite(UnfoldAdminSite):
 
     Access comes from SSO groups (or the break-glass superuser), not the
     is_staff flag, so it follows the role mapping table. Viewers and
-    Organizers get in for team pages only (see accounts.backends); Graders
-    don't, so grading stays blind.
+    Organizers get in for team pages only (see accounts.backends). A grading
+    role alone does not grant access, so grading stays blind.
     """
 
     index_title = "Dashboard"
@@ -57,7 +57,7 @@ def environment_label(request):
 
 
 def dashboard(request, context):
-    """Data for the card layout on the portal index (templates/admin/index.html)."""
+    """Counts and navigation for the portal index (templates/admin/index.html)."""
     from django.contrib import admin
 
     from core.models import Event, Season, TeamState
@@ -72,31 +72,33 @@ def dashboard(request, context):
     team_list = reverse("admin:teams_team_changelist")
     season_filter = f"season__id__exact={season.id}&" if season else ""
 
-    def team_stat(slug, label, icon):
+    def team_stat(slug, label):
         state = states.get(slug)
         return {
             "label": label,
             "value": counts.get(slug, 0),
-            "icon": icon,
             "href": f"{team_list}?{season_filter}state__id__exact={state.id}" if state else team_list,
         }
 
     stats = [
-        team_stat("pending", "Teams pending review", "pending_actions"),
-        team_stat("registered", "Teams registered", "how_to_reg"),
-        team_stat("playing", "Teams playing", "sports_esports"),
+        team_stat("pending", "Teams pending review"),
+        team_stat("registered", "Teams registered"),
+        team_stat("playing", "Teams playing"),
     ]
     if has_role(request.user, Role.ADMINISTRATOR):
         stats.append({
             "label": "Upcoming events",
             "value": Event.objects.published().upcoming().count(),
-            "icon": "event",
             "href": reverse("admin:core_event_changelist"),
         })
     context["stats"] = stats
+    context["no_teams"] = not counts
+    if season and not counts:
+        from teams.models import Team
+
+        context["can_add_teams"] = admin.site.get_model_admin(Team).has_add_permission(request)
     context["season"] = season
 
-    # One card per sidebar group the user can see, so the dashboard and the
-    # sidebar never drift apart.
+    # Use the same role-filtered groups as the sidebar.
     context["sections"] = admin.site.get_sidebar_list(request)
     return context

@@ -101,8 +101,9 @@ To create a **local staff account**, use either:
 
 Local accounts use the same **Role mappings** as SSO. For example, a mapping
 from `circus-org-west` to Organizer, limited to Western, makes a region leader.
-Local accounts get the same login throttling and password reset as team
-accounts.
+Once a local staff member sets a password, they can reset it like a team account.
+If the first setup link expires or never arrives, select the account under **Users**
+and choose **Email a set-password link**.
 
 When `staff_login = sso`, local staff accounts can't sign in. The
 `createsuperuser` break-glass account still can, unless `[auth] break_glass = false`.
@@ -203,7 +204,8 @@ one active team per season, and one team per school (the Add team page has an ov
 last).
 
 - **One team:** **Admin → Teams → Teams → +** opens the Add team page, for the school, region,
-  captain and coach. Add players on the team page afterwards.
+  captain and coaches. Teams need one coach and can have two by default. Regional
+  rules can override both numbers. Add players on the team page afterwards.
 - **Many teams:** **Teams → ⋯ → Import CSV**. Use one row per person, with the columns
   `team, school_name, school_city, school_state, region, role, name, email, graduate`. Rows that
   share a `team` value form one team. `role` is `captain`, `coach`, `member` or `alternate`.
@@ -250,7 +252,8 @@ visible to Viewers.
   from Team Info → Documents. They can also **email an upload link** to a
   student. The link opens a page, with no account needed, where that student
   uploads only their own documents. It expires after 30 days and stops working
-  if the student's email changes.
+  if the student's email changes. The portal only sends a student a link when
+  they can still upload. Organizers can upload directly after a deadline.
 - **Review:** in **Admin → Teams → Documents**, staff accept or reject uploads.
   A rejection emails the team with your note. Missing or rejected required
   documents appear on the team checklist.
@@ -266,10 +269,9 @@ an error if any attempted deletions failed; it can also run periodically.
 
 - **Logo:** `static/img/logo.webp` (1024px original), with PNG sizes generated from it: `favicon-32.png`,
   `favicon-64.png`, `apple-touch-icon.png` and `logo-512.png`. To change the logo, replace these files.
-- **Public, team and staff pages:** Pico CSS 2.1.1 with its stock red theme (`pico.red.min.css`), loaded in
-  `templates/base.html`. Light and dark mode follow the
-  visitor's system setting. The only colours in templates come from configuration (team status and event
-  category colours).
+- **Public, team and staff pages:** Pico CSS 2.1.1, Source Serif 4 and the portal styles are served
+  locally. Light and dark mode follow the visitor's system setting. Team status and event category
+  markers use the colours chosen in the admin portal.
 - **Configuration pages:** [django-unfold](https://unfoldadmin.com), set up in `UNFOLD` in `registration/settings.py`
   (logo, sidebar groups, Tailwind's red palette to match, "Development" badge when `DJANGO_DEBUG` is on). It's installed as
   `unfold.apps.BasicAppConfig` on purpose: Unfold's default app config replaces `admin.site`, which would drop the
@@ -279,8 +281,10 @@ an error if any attempted deletions failed; it can also run periodically.
 
 - Set `DJANGO_SECRET_KEY`, `DJANGO_ALLOWED_HOSTS`, `DJANGO_CSRF_TRUSTED_ORIGINS`, `SITE_URL`,
   `DATABASE_URL` (Postgres), and the `EMAIL_*` settings. See `.env.example`.
-- Run `manage.py collectstatic` and serve with gunicorn behind a TLS proxy. Whitenoise serves the
-  static files. Set `BEHIND_PROXY=true` when the proxy sends `X-Forwarded-Proto`.
+- Run `manage.py collectstatic` for each release before starting gunicorn behind a TLS proxy.
+  The container build runs collection automatically. Include any configured `SITE_LOGO`
+  in the static files before collection or the portal displays the site name instead.
+  Set `BEHIND_PROXY=true` when the proxy sends `X-Forwarded-Proto`.
 - Use `/livez` for process liveness and `/healthz` for readiness. Only readiness requires the
   database to answer. Both endpoints accept any Host header for load balancers and Kubernetes.
 

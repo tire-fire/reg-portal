@@ -1,77 +1,134 @@
 {% extends "base.html" %}
 {% block title %}Team Info · {{ portal_name }}{% endblock %}
 {% block content %}
-{% if teams|length > 1 %}
-<form method="get">
-  <label for="team-switch">Team</label>
-  <select id="team-switch" name="team" onchange="this.form.submit()">
-    {% for t in teams %}<option value="{{ t.team_id }}" {% if t.team_id == team.team_id %}selected{% endif %}>{{ t.team_id }} · {{ t.season }} · {{ t.state }}</option>{% endfor %}
-  </select>
-</form>
-{% endif %}
-<hgroup>
-  <h1>Team Info</h1>
-  <p><strong>{{ team.school_name }}</strong> · Team ID <code>{{ team.team_id }}</code> · {% include "teams/_status.html" with color=team.state.color label=team.state.label_for_team %} · {{ team.region }} · {{ team.season }} · You are the {{ my_role }}</p>
-</hgroup>
-<p><small>Put your Team ID in the subject of any email to the organizers.</small></p>
+<div class="team-page">
+  <header class="team-dashboard-head">
+    <div>
+      <hgroup>
+        <h1>Team Info</h1>
+        <p class="team-school">{{ team.school_name }}</p>
+      </hgroup>
+      <dl class="team-meta">
+        <div><dt>Team ID</dt><dd><code>{{ team.team_id }}</code></dd></div>
+        <div><dt>Status</dt><dd>{% include "_status.html" with color=team.state.color label=team.state.label_for_team %}</dd></div>
+        <div><dt>Regional</dt><dd>{{ team.region }}</dd></div>
+        <div><dt>Season</dt><dd>{{ team.season }}</dd></div>
+        <div><dt>Your role</dt><dd>{{ my_role|capfirst }}</dd></div>
+      </dl>
+      <p class="muted"><small>Put your Team ID in the subject of any email to the organizers.</small></p>
+    </div>
+    {% if teams|length > 1 %}
+    <form method="get" class="team-switch">
+      <label for="team-switch">Switch team</label>
+      <select id="team-switch" name="team">
+        {% for t in teams %}<option value="{{ t.team_id }}" {% if t.team_id == team.team_id %}selected{% endif %}>{{ t.team_id }} · {{ t.season }} · {{ t.state }}</option>{% endfor %}
+      </select>
+      <button type="submit" class="secondary outline">View team</button>
+    </form>
+    {% endif %}
+  </header>
 
-<div class="grid">
+  <div class="team-dashboard-overview">
+    <article>
+      <h2>Registration checklist</h2>
+      <ul class="team-checklist" role="list">
+        {% for key, label, done in checklist %}
+        <li>
+          <span class="team-check-state{% if done %} is-done{% endif %}">{% if done %}Done{% else %}To do{% endif %}</span>
+          <div>
+            {% if key == "payment" %}Payment{% else %}{{ label }}{% endif %}
+            {% if not done %}
+            <div><small>
+              {% if key == "captain" %}
+                {% if my_role == "captain" %}Open the verification link in your email.{% else %}Ask your captain to check their email.{% endif %}
+                <a href="#team-roster">Find the resend button</a>
+              {% elif key == "invite" %}
+                Each coach must accept their email invitation. <a href="#team-roster">Check or resend invitations</a>
+              {% elif key == "coach" or key == "roster" %}
+                {% if not can_edit_roster %}<a href="#team-roster">See roster restrictions</a>
+                {% elif key == "coach" %}<a href="#team-roster">Add or change a coach</a>
+                {% else %}<a href="#team-roster">Add competitors or share a join link</a>{% endif %}
+              {% elif key == "questions" %}
+                {% if team_questions %}<a href="#team-details">Team details</a> · {% endif %}<a href="#team-roster">Individual answers</a>
+              {% elif key == "documents" %}
+                <a href="#team-documents">Review document requirements</a>
+              {% elif key == "payment" %}
+                <a href="#team-payment">Payment details</a>
+              {% endif %}
+            </small></div>
+            {% endif %}
+          </div>
+        </li>
+        {% endfor %}
+      </ul>
+      {% if team.state.slug == "pending" %}
+      <p class="muted"><small>{% if remaining %}{{ remaining }} checklist item{{ remaining|pluralize }} remaining.{% else %}Checklist complete. Your team is waiting for organizer review.{% endif %}</small></p>
+      {% endif %}
+    </article>
+    <article>
+      {% if roster_open.1 %}<h2>Roster changes</h2><p>{{ roster_open.1 }}</p>{% endif %}
+      <h2 id="team-payment" tabindex="-1">Payment</h2>
+      <p>Status: <strong>{{ team.get_payment_status_display }}</strong>{% if team.payment_amount %} · {{ team.payment_amount }}{% endif %}</p>
+      {% if not team.is_paid %}
+        {% if has_payment_page %}<a href="{% url 'teams:payment' team.team_id %}" class="button-link">How to pay</a>
+        {% else %}<p>Contact the organizers with your Team ID for payment instructions.</p>{% endif %}
+      {% endif %}
+    </article>
+  </div>
+
+  {% if whats_due %}
   <article>
-    <header><h2>Registration checklist</h2></header>
-    <ul>{% for label, done in checklist %}<li>{% if done %}✓{% else %}○{% endif %} {{ label }}</li>{% endfor %}</ul>
-    {% if team.state.slug == "pending" %}<footer><small>Once everything is done, the organizers will review and approve your team.</small></footer>{% endif %}
+    <h2 id="team-documents" tabindex="-1">What's due</h2>
+    {% if documents_total %}<p>Documents: {{ documents_uploaded }} of {{ documents_total }} uploaded.</p>{% endif %}
+    {% for group, items in whats_due %}
+    <h3>{{ group }}</h3>
+    <div class="overflow-auto" role="region" aria-label="{{ group }} deadlines" tabindex="0">
+      <table>
+        <thead><tr><th scope="col">What</th><th scope="col">Due</th><th scope="col">Status</th></tr></thead>
+        <tbody>
+        {% for item in items %}
+          <tr>
+            <th scope="row"><a href="{{ item.url }}">{{ item.name }}</a>{% if item.who %} · {{ item.who }}{% endif %}</th>
+            <td>{% if item.due %}{{ item.due|date:"M j, g:i A T" }}{% if item.outstanding and item.status != "overdue" %}<br><small>in {{ item.due|timeuntil }}</small>{% endif %}{% else %}<small>No due date</small>{% endif %}</td>
+            <td{% if item.status == "rejected" %} class="team-document-note"{% endif %}>{% include "documents/_status.html" with status=item.status only %}{% if item.note %}<br><small>{{ item.note }}</small>{% endif %}</td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% endfor %}
+    {% if documents_total %}<a href="{% url 'documents:team' team.team_id %}" class="text-link">Documents and upload links</a>{% endif %}
   </article>
+  {% endif %}
+
+  {% if competitions %}
   <article>
-    <header><h2>Payment</h2></header>
-    <p>Status: <strong>{{ team.get_payment_status_display }}</strong>{% if team.payment_amount %} · {{ team.payment_amount }}{% endif %}</p>
-    {% if has_payment_page and not team.is_paid %}<a href="{% url 'teams:payment' team.team_id %}" role="button">How to pay</a>{% endif %}
+    <h2>Competitions</h2>
+    <ul class="team-competitions" role="list">
+      {% for c in competitions %}
+      <li>
+        <a href="{% url 'competitions:team_detail' team.team_id c.pk %}">{{ c.name }}</a>
+        <span class="muted">{% if c.total %}{{ c.uploaded }} of {{ c.total }} uploaded{% if c.deadline %} · due {{ c.deadline|date:"M j, g:i A T" }}{% endif %}{% else %}No files to upload{% endif %}</span>
+      </li>
+      {% endfor %}
+    </ul>
+    <a href="{% url 'competitions:team_list' team.team_id %}" class="text-link">Competitions and submissions</a>
+  </article>
+  {% endif %}
+
+  {% if team_questions %}
+  <article>
+    <h2 id="team-details" tabindex="-1">Team details</h2>
+    {% if team_answers %}
+      <dl class="team-details">{% for label, value in team_answers %}<div><dt>{{ label }}</dt><dd>{{ value }}</dd></div>{% endfor %}</dl>
+    {% else %}<p class="muted">Not filled in yet.</p>{% endif %}
+    {% if can_edit_roster %}<a href="{% url 'teams:team_details' team.team_id %}" class="text-link">Edit team details</a>{% endif %}
+  </article>
+  {% endif %}
+
+  <article>
+    <h2 id="team-roster" tabindex="-1">Team roster</h2>
+    {% include "teams/_roster.html" %}
   </article>
 </div>
-
-{% if whats_due %}
-<article>
-  <header><h2>What's due</h2></header>
-  {% for group, items in whats_due %}
-  <h3>{{ group }}</h3>
-  <div class="overflow-auto">
-  <table>
-    <thead><tr><th>What</th><th>Due</th><th>Status</th></tr></thead>
-    <tbody>
-    {% for item in items %}
-      <tr>
-        <td><a href="{{ item.url }}">{{ item.name }}</a>{% if item.who %} · {{ item.who }}{% endif %}</td>
-        <td>{% if item.due %}{{ item.due|date:"M j, g:i A T" }}{% if item.outstanding and item.status != "overdue" %}<br><small>in {{ item.due|timeuntil }}</small>{% endif %}{% else %}<small>No due date</small>{% endif %}</td>
-        <td>{% include "documents/_status.html" with status=item.status %}{% if item.note %}<br><small>{{ item.note }}</small>{% endif %}</td>
-      </tr>
-    {% endfor %}
-    </tbody>
-  </table>
-  </div>
-  {% endfor %}
-  <a href="{% url 'documents:team' team.team_id %}" role="button" class="secondary">Documents and upload links</a>
-</article>
-{% endif %}
-
-{% if competitions %}
-<article>
-  <header><h2>Competitions</h2></header>
-  <ul>{% for c, done, total in competitions %}<li><a href="{% url 'competitions:team_detail' team.team_id c.pk %}">{{ c.name }}</a> {% if total %} · {{ done }} of {{ total }} uploaded{% if c.deadline %} · due {{ c.deadline|date:"M j, g:i A T" }}{% endif %}{% else %} · nothing to upload{% endif %}</li>{% endfor %}</ul>
-  <a href="{% url 'competitions:team_list' team.team_id %}" role="button" class="secondary">Competitions and submissions</a>
-</article>
-{% endif %}
-
-{% if team_questions %}
-<article>
-  <header><h2>Team details</h2></header>
-  {% if team_answers %}
-    <dl>{% for label, value in team_answers %}<dt><strong>{{ label }}</strong></dt><dd>{{ value }}</dd>{% endfor %}</dl>
-  {% else %}<p><small>Not filled in yet.</small></p>{% endif %}
-  {% if can_edit_roster %}<a href="{% url 'teams:team_details' team.team_id %}" role="button" class="secondary">Edit team details</a>{% endif %}
-</article>
-{% endif %}
-
-<article>
-  <header><h2>Team</h2></header>
-  {% include "teams/_roster.html" %}
-</article>
 {% endblock %}

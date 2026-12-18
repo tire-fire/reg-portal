@@ -1,8 +1,0 @@
-<div class="person-row" data-row>
-  <div class="person-row-head"><strong>Coach</strong> <button type="button" class="secondary outline" data-remove>Remove</button></div>
-  {% if c.non_field_errors %}<p role="alert"><small>{{ c.non_field_errors|join:" " }}</small></p>{% endif %}
-  <div class="grid">
-    <div>{% include "_field.html" with field=c.full_name %}</div>
-    <div>{% include "_field.html" with field=c.email %}</div>
-  </div>
-</div>

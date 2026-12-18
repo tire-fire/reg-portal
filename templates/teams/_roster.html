@@ -1,68 +1,100 @@
-{# Shared by the team dashboard and the staff team page. #}
-<div class="overflow-auto">
-<table>
-  <thead><tr><th>Name</th><th>Role</th><th>Email</th><th>Status</th><th></th></tr></thead>
-  <tbody>
+{% if not can_edit_roster and roster_open.1 %}<p class="notice">{{ roster_open.1 }}</p>{% endif %}
+{% if can_edit_roster %}
+  <p class="team-roster-rules">Team rules for {{ team.region }}: {{ rules.summary }}.</p>
+  {% if team.roster|length < rules.max_students or can_add_coach %}
+  <div class="actions team-roster-toolbar">
+    {% if team.roster|length < rules.max_students %}<a href="{% url 'teams:member_add' team.team_id %}" class="button-link">Add team member</a>{% endif %}
+    {% if can_add_coach %}<a href="{% url 'teams:coach_add' team.team_id %}" class="button-link secondary outline">Add coach</a>{% endif %}
+  </div>
+  {% endif %}
+{% endif %}
+<ul class="team-roster" aria-labelledby="team-roster" role="list">
   {% for coach, can_change, can_remove in coach_rows %}
-    <tr>
-      <td>{{ coach.full_name }}{% include "teams/_answers.html" with member=coach %}</td>
-      <td>Coach</td>
-      <td>{{ coach.email }}</td>
-      <td>{% if coach.is_verified %}✓ Verified{% elif coach.declined_at %}✗ Declined{% else %}Invitation pending{% endif %}</td>
-      <td>
+    <li>
+      {% include "teams/_person.html" with member=coach only %}
+      <div class="team-person-role">
+        <span>Coach</span>
+        <small{% if coach.is_verified %} class="is-done"{% endif %}>{% if coach.is_verified %}Verified{% elif coach.declined_at %}Declined{% else %}Invitation pending{% endif %}</small>
+      </div>
+      <div class="actions team-person-actions">
+        {% if can_edit_roster and team.has_coach_questions %}<a href="{% url 'teams:member_edit' team.team_id coach.id %}" aria-label="Edit {{ coach.full_name }}">Edit</a>{% endif %}
+        {% if can_change %}<a href="{% url 'teams:coach_change' team.team_id coach.id %}" aria-label="Change coach {{ coach.full_name }}">Change</a>{% endif %}
         {% if not coach.is_verified %}
-          <form method="post" action="{% url 'teams:member_resend' team.team_id coach.id %}">{% csrf_token %}<input type="submit" class="secondary outline" value="Resend invite"></form>
+          <form method="post" action="{% url 'teams:member_resend' team.team_id coach.id %}">{% csrf_token %}
+            {% if coach.declined_at %}
+              <small id="reinvite-{{ coach.id }}">Reinviting restores this coach as pending.</small>
+              <button type="submit" class="secondary outline" aria-label="Reinvite coach {{ coach.full_name }}" aria-describedby="reinvite-{{ coach.id }}">Reinvite coach</button>
+            {% else %}
+              <button type="submit" class="secondary outline" aria-label="Resend invite to {{ coach.full_name }}">Resend invite</button>
+            {% endif %}
+          </form>
         {% endif %}
-        {% if can_edit_roster and team.has_coach_questions %}<a href="{% url 'teams:member_edit' team.team_id coach.id %}">Edit</a>{% endif %}
-        {% if can_change %}<a href="{% url 'teams:coach_change' team.team_id coach.id %}">Change</a>{% endif %}
         {% if can_remove %}
-          <form method="post" action="{% url 'teams:coach_remove' team.team_id coach.id %}" onsubmit="return confirm('Remove coach {{ coach.full_name|escapejs }} from the team?')">{% csrf_token %}<input type="submit" class="secondary outline" value="Remove"></form>
+          <form method="post" action="{% url 'teams:coach_remove' team.team_id coach.id %}" onsubmit="return confirm('Remove coach {{ coach.full_name|escapejs }} from the team?')">{% csrf_token %}<button type="submit" class="secondary outline" aria-label="Remove coach {{ coach.full_name }}">Remove</button></form>
         {% endif %}
-      </td>
-    </tr>
+      </div>
+    </li>
   {% empty %}
-    <tr><td colspan="5"><em>No coach{% if rules.min_coaches %} yet. {{ team.region }} requires {{ rules.coach_summary }}.{% else %}. Coaches are optional in {{ team.region }}.{% endif %}</em></td></tr>
+    <li class="team-roster-empty">No coach{% if rules.min_coaches %} yet. {{ team.region }} requires {{ rules.coach_summary }}.{% else %}. Coaches are optional in {{ team.region }}.{% endif %}</li>
   {% endfor %}
   {% for m in team.roster %}
-    <tr>
-      <td>{{ m.full_name }}{% include "teams/_answers.html" with member=m %}</td>
-      <td>{% if m.is_alternate %}Alternate{% else %}{{ m.get_kind_display }}{% endif %}{% if m.is_graduate %}<br><small>Graduate student</small>{% endif %}{% if m.presentation_role %}<br><small>{{ m.presentation_role }}</small>{% endif %}</td>
-      <td>{{ m.email }}</td>
-      <td>{% if m.kind == "captain" %}{% if m.is_verified %}✓ Verified{% else %}Not verified{% endif %}{% endif %}</td>
-      <td>
-        {% if m.kind == "captain" and not m.is_verified %}
-          <form method="post" action="{% url 'teams:member_resend' team.team_id m.id %}">{% csrf_token %}<input type="submit" class="secondary outline" value="Resend verification"></form>
-        {% endif %}
+    <li>
+      {% include "teams/_person.html" with member=m only %}
+      <div class="team-person-role">
+        <span>{% if m.is_alternate %}Alternate{% else %}{{ m.get_kind_display }}{% endif %}</span>
+        {% if m.kind == "captain" %}<small{% if m.is_verified %} class="is-done"{% endif %}>{% if m.is_verified %}Verified{% else %}Not verified{% endif %}</small>{% endif %}
+        {% if m.is_graduate %}<small>Graduate student</small>{% endif %}
+        {% if m.presentation_role %}<small>{{ m.presentation_role }}</small>{% endif %}
+      </div>
+      <div class="actions team-person-actions">
         {% if can_edit_roster %}
-          <a href="{% url 'teams:member_edit' team.team_id m.id %}">Edit</a>
-          {% if m.kind == "member" %}
-          <form method="post" action="{% url 'teams:member_remove' team.team_id m.id %}" onsubmit="return confirm('Remove {{ m.full_name|escapejs }} from the team?')">{% csrf_token %}<input type="submit" class="secondary outline" value="Remove"></form>
-          {% endif %}
+          <a href="{% url 'teams:member_edit' team.team_id m.id %}" aria-label="Edit {{ m.full_name }}">Edit</a>
         {% endif %}
-      </td>
-    </tr>
+        {% if m.kind == "captain" and not m.is_verified %}
+          <form method="post" action="{% url 'teams:member_resend' team.team_id m.id %}">{% csrf_token %}<button type="submit" class="secondary outline" aria-label="Resend verification to {{ m.full_name }}">Resend verification</button></form>
+        {% endif %}
+        {% if can_edit_roster and m.kind == "member" %}
+          <form method="post" action="{% url 'teams:member_remove' team.team_id m.id %}" onsubmit="return confirm('Remove {{ m.full_name|escapejs }} from the team?')">{% csrf_token %}<button type="submit" class="secondary outline" aria-label="Remove {{ m.full_name }}">Remove</button></form>
+        {% endif %}
+      </div>
+    </li>
   {% endfor %}
-  </tbody>
-</table>
-</div>
+</ul>
 {% if can_edit_roster %}
-  <p>{% if team.roster|length < rules.max_students %}<a href="{% url 'teams:member_add' team.team_id %}" role="button">Add team member</a> {% endif %}
-  {% if can_add_coach %}<a href="{% url 'teams:coach_add' team.team_id %}" role="button" class="secondary">Add coach</a> {% endif %}
-  <small>Team rules for {{ team.region }}: {{ rules.summary }}.</small></p>
-  <details{% if join_url %} open{% endif %}>
+  <details class="team-join-link"{% if join_url %} open{% endif %}>
     <summary>Join link for team members</summary>
-    <p><small>Share this private link with your teammates so they can add themselves to the roster, with their own answers. Anyone with the link can join until the roster is full or closes, so only share it with your team.</small></p>
+    <p class="prose">Share this private link only with your teammates. Anyone with the link can add themselves and enter their answers until the roster is full or closes.</p>
     {% if join_url %}
-      <fieldset role="group">
-        <input type="text" id="join-url" value="{{ join_url }}" readonly aria-label="Join link" onclick="this.select()">
-        <button type="button" onclick="navigator.clipboard.writeText(document.getElementById('join-url').value).then(() => { this.textContent = 'Copied'; })">Copy</button>
-      </fieldset>
+      <label for="join-url">Private join link</label>
+      <div class="team-link-input">
+        <input type="text" id="join-url" value="{{ join_url }}" readonly>
+        <button type="button" class="secondary outline" id="team-copy-link" hidden>Copy link</button>
+      </div>
+      <div id="team-copy-status" class="muted" role="status"></div>
+      <script>
+        (() => {
+          if (!navigator.clipboard?.writeText) return;
+          const input = document.getElementById("join-url");
+          const copy = document.getElementById("team-copy-link");
+          const status = document.getElementById("team-copy-status");
+          copy.hidden = false;
+          copy.addEventListener("click", async () => {
+            try {
+              await navigator.clipboard.writeText(input.value);
+              status.textContent = "Join link copied.";
+            } catch {
+              input.focus();
+              input.select();
+              status.textContent = "Couldn't copy automatically. Copy the selected link.";
+            }
+          });
+        })();
+      </script>
     {% endif %}
-    <form method="post" action="{% url 'teams:join_link' team.team_id %}" style="display:inline">{% csrf_token %}
+    <form method="post" action="{% url 'teams:join_link' team.team_id %}" class="actions">{% csrf_token %}
       <button type="submit" name="action" value="create" class="secondary{% if join_url %} outline{% endif %}"
         {% if join_url %}onclick="return confirm('Make a new link? The current one will stop working.')"{% endif %}>{% if join_url %}Make a new link{% else %}Create join link{% endif %}</button>
-      {% if join_url %}<button type="submit" name="action" value="disable" class="secondary outline">Turn off</button>{% endif %}
+      {% if join_url %}<button type="submit" name="action" value="disable" class="secondary outline">Turn off link</button>{% endif %}
     </form>
   </details>
 {% endif %}
-{% if roster_open.1 %}<p><small>{{ roster_open.1 }}</small></p>{% endif %}

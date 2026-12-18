@@ -1,0 +1,9 @@
+{% extends "error_base.html" %}
+{% block title %}Request not accepted · {{ portal_name }}{% endblock %}
+{% block content %}
+<section class="narrow">
+  <h1>We couldn’t process that request</h1>
+  <p>Check that you opened the complete link. If you were filling out a form, go back and check your entries.</p>
+  <a href="{% url 'home' %}">Return to the portal</a>
+</section>
+{% endblock %}
