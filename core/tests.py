@@ -869,3 +869,75 @@ class AdminHelpTextTests(TestCase):
             page = self.client.get(reverse(name))
             self.assertEqual(page.status_code, 200)
             self.assertNotContains(page, "Hold down")
+
+
+class EmailLogTests(TestCase):
+    def setUp(self):
+        from teams.tests import staff_user
+
+        self.admin = staff_user("admin@wccomps.org", "circus-admins")
+
+    def test_every_send_is_logged_with_its_team(self):
+        from django.core import mail
+
+        from core.emails import send_system_email
+        from core.models import EmailLog
+        from teams import services as team_services
+        from teams.tests import registration
+
+        team = team_services.register_team(Season.current(), registration())
+        mail.outbox.clear()
+        EmailLog.objects.all().delete()
+        send_system_email(["a@example.edu"], "Hello", "test", {"team": team, "sender": "x"})
+        log = EmailLog.objects.get()
+        self.assertEqual((log.to, log.status, log.template, log.team_id), ("a@example.edu", "sent", "test", team.pk))
+        self.assertIn("Hello", log.subject)
+
+    def test_failures_are_logged_and_still_raised(self):
+        from smtplib import SMTPAuthenticationError
+
+        from core.emails import send_system_email
+        from core.models import EmailLog
+
+        with patch("core.emails.send_mail", side_effect=SMTPAuthenticationError(535, b"Bad credentials")):
+            with self.assertRaises(SMTPAuthenticationError):
+                send_system_email("a@example.edu", "Hello", "test", {"sender": "x"})
+        log = EmailLog.objects.get()
+        self.assertEqual(log.status, "failed")
+        self.assertIn("Bad credentials", log.error)
+
+    def test_admins_see_the_log_and_send_a_test(self):
+        from django.core import mail
+
+        from core.models import EmailLog
+
+        self.client.force_login(self.admin)
+        self.client.post(reverse("admin:core_emaillog_send_test"), {"to": "joe@example.org"})
+        self.assertEqual(mail.outbox[-1].to, ["joe@example.org"])
+        self.assertTrue(EmailLog.objects.filter(to="joe@example.org", template="test", status="sent").exists())
+        listing = self.client.get(reverse("admin:core_emaillog_changelist"))
+        self.assertContains(listing, "joe@example.org")
+        self.assertContains(listing, "Accepted by the mail server")
+        self.assertContains(self.client.get(reverse("admin:index")), 'href="/admin/core/emaillog/"')
+
+    def test_organizers_dont_see_it(self):
+        from teams.tests import west_organizer
+
+        self.client.force_login(west_organizer())
+        self.assertEqual(self.client.get(reverse("admin:core_emaillog_changelist")).status_code, 403)
+
+    def test_erasing_a_person_removes_their_email_log(self):
+        from core.models import EmailLog
+        from core.privacy import erase_person
+
+        EmailLog.objects.create(to="gone@example.edu", subject="s", template="t", status="sent")
+        erase_person("gone@example.edu")
+        self.assertFalse(EmailLog.objects.exists())
+
+
+class AdminStylesTests(TestCase):
+    def test_portal_css_is_loaded_for_the_related_field_menu(self):
+        from teams.tests import staff_user
+
+        self.client.force_login(staff_user("admin@wccomps.org", "circus-admins"))
+        self.assertContains(self.client.get(reverse("admin:index")), "admin/css/portal.css")

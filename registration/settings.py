@@ -341,6 +341,7 @@ UNFOLD = {
                     {"title": "Documents", "icon": "description", "link": _admin_link("documents_document")},
                     {"title": "Region schedules", "icon": "event_upcoming", "link": _admin_link("core_regionschedule"), "permission": ORGANIZERS},
                     {"title": "Audit log", "icon": "history", "link": _admin_link("core_auditevent"), "permission": ADMIN_ONLY},
+                    {"title": "Email log", "icon": "mail", "link": _admin_link("core_emaillog"), "permission": ADMIN_ONLY},
                 ],
             },
             {

@@ -403,7 +403,21 @@ def mark_verified(member, user=None):
         _mark_verified(member, user)
 
 
-def _mark_verified(member, user):
+@transaction.atomic
+def staff_verify(member, *, actor):
+    """An organizer or administrator confirms the address themselves (e.g. the link email never
+    arrived). Only captains and coaches verify; the person's account isn't touched."""
+    _lock_member(member)
+    if member.kind not in (TeamMember.Kind.CAPTAIN, TeamMember.Kind.COACH):
+        raise TeamRuleError("Only the captain and coaches verify their emails.")
+    if member.declined_at:
+        raise TeamRuleError("This invitation was declined.")
+    if member.is_verified:
+        raise TeamRuleError(f"{member.email} is already verified.")
+    _mark_verified(member, None, actor=actor)
+
+
+def _mark_verified(member, user, *, actor=None):
     now = timezone.now()
     member.email_verified_at = now
     if user is not None:
@@ -412,12 +426,11 @@ def _mark_verified(member, user):
             user.email_verified_at = now
             user.save(update_fields=["email_verified_at"])
     member.save()
-    log_event(
-        "member.verified",
-        f"{member.get_kind_display()} {member.email} verified their email.",
-        team=member.team,
-        actor=user,
-    )
+    if actor is not None:
+        message = f"{member.get_kind_display()} {member.email} was marked verified by staff."
+    else:
+        message = f"{member.get_kind_display()} {member.email} verified their email."
+    log_event("member.verified", message, team=member.team, actor=actor or user, by_staff=actor is not None)
     notify_if_ready(member.team)
 
 

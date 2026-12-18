@@ -1,0 +1,6 @@
+{% autoescape off %}This is a test email from {{ site_name }}, sent by {{ sender }} from the Email log page.
+
+If you're reading this, the portal's email settings work.
+
+{{ site_url }}
+{% endautoescape %}

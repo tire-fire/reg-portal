@@ -256,3 +256,16 @@ div:has(> #header-inner) {
 .portal-timeline-list .portal-muted { font-size: .8125rem; }
 .portal-timeline-list time { font-variant-numeric: tabular-nums; }
 .portal-event-actor { margin-inline-start: .375rem; }
+
+/* The ⋮ menu beside a related field (Change / Add another / View / Delete selected …) is a fixed
+   14rem wide and cuts the labels off. Let it fit its text, within the screen. */
+nav[id^="related-widget-wrapper-"] {
+    width: max-content !important;
+    min-width: 14rem;
+    max-width: calc(100vw - 2rem);
+}
+nav[id^="related-widget-wrapper-"] > a,
+nav[id^="related-widget-wrapper-"] > a > span {
+    overflow: visible !important;
+    text-overflow: clip !important;
+}

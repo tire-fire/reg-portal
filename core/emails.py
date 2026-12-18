@@ -19,17 +19,47 @@ def absolute_url(path):
     return f"{site_url()}{path}"
 
 
+def _team_of(context):
+    team = context.get("team")
+    if team is None:
+        for key in ("member", "coach", "document"):
+            if getattr(context.get(key), "team_id", None):
+                return context[key].team
+    return team
+
+
+def _log(recipients, subject, template, context, status, error=""):
+    from core.models import EmailLog
+
+    team = _team_of(context)
+    try:
+        EmailLog.objects.create(
+            to=", ".join(recipients)[:5000], subject=subject[:300], template=template[:100], status=status,
+            error=error[:2000], team=team, team_label=str(team)[:250] if team is not None else "",
+        )
+    except Exception:  # the email log must never stop an email
+        logger.exception("Couldn't record email %r to %s", template, recipients)
+
+
 def send_system_email(to, subject, template, context):
     recipients = [to] if isinstance(to, str) else list(to)
-    from core.models import site_url
+    from core.models import EmailLog, site_url
 
     context = {"site_name": settings.SITE_NAME, "site_url": site_url(), **context}
     body = render_to_string(f"emails/{template}.txt", context)
-    sent = send_mail(
-        subject=f"[{settings.SITE_NAME}] {subject}",
-        message=body,
-        from_email=settings.DEFAULT_FROM_EMAIL,
-        recipient_list=recipients,
-    )
+    full_subject = f"[{settings.SITE_NAME}] {subject}"
+    try:
+        sent = send_mail(
+            subject=full_subject,
+            message=body,
+            from_email=settings.DEFAULT_FROM_EMAIL,
+            recipient_list=recipients,
+        )
+    except Exception as exc:
+        logger.exception("System email %r to %s failed", template, recipients)
+        _log(recipients, full_subject, template, context, EmailLog.Status.FAILED, f"{type(exc).__name__}: {exc}")
+        raise
     logger.info("System email %r to %s (sent=%s)", template, recipients, sent)
+    _log(recipients, full_subject, template, context,
+         EmailLog.Status.SENT if sent else EmailLog.Status.FAILED, "" if sent else "The mail server accepted nothing.")
     return sent

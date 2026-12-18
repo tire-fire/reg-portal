@@ -1,0 +1,8 @@
+{% extends "admin/teams/team/_action_page.html" %}
+{% load unfold %}
+{% block intro %}
+    <div class="mb-6">
+        {% component "unfold/components/text.html" %}Send a short test message through the portal's mail settings. It appears in the Email log as accepted or failed, with the error.{% endcomponent %}
+    </div>
+{% endblock %}
+{% block submit_label %}Send test email{% endblock %}

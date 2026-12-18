@@ -82,6 +82,12 @@
                                     {% if m.declined_at %}<p class="portal-muted">Reinviting restores this coach as pending.</p>{% endif %}
                                     {% component "unfold/components/button.html" with submit=1 variant="default" size="sm" %}{% if m.declined_at %}Reinvite coach<span class="sr-only"> {{ m.full_name }}</span>{% else %}{% if m.kind == "coach" %}Resend invite{% else %}Resend verification{% endif %}<span class="sr-only"> to {{ m.full_name }}</span>{% endif %}{% endcomponent %}
                                 </form>
+                                {% if not m.declined_at %}
+                                    <form method="post" action="{% url 'admin:teams_team_verify' team.pk m.pk %}" onsubmit="return confirm('Mark {{ m.email|escapejs }} as verified without them clicking the link? Only do this if you know the address is theirs.')">
+                                        {% csrf_token %}
+                                        {% component "unfold/components/button.html" with submit=1 variant="default" size="sm" %}Mark verified<span class="sr-only"> {{ m.full_name }}</span>{% endcomponent %}
+                                    </form>
+                                {% endif %}
                             {% endif %}
                             {% if m.kind == "coach" %}
                                 {% with pk_str=m.pk|stringformat:"s" %}
