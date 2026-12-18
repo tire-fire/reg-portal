@@ -1,26 +1,30 @@
 {% extends "base.html" %}
+{% block title %}{% if is_captain %}Captain{% else %}Coach{% endif %} invitation · {{ portal_name }}{% endblock %}
 {% block content %}
-<article>
-  <header>
-    <hgroup>
-      {% if is_captain %}
-      <h1>Captain invitation</h1>
-      <p>The organizers registered team <code>{{ team.team_id }}</code>, <strong>{{ team.school_name }}</strong>, with you as captain.</p>
-      {% else %}
-      <h1>Coach invitation</h1>
-      <p><strong>{{ team.captain.full_name }}</strong> is captain of team <code>{{ team.team_id }}</code>, <strong>{{ team.school_name }}</strong>, which lists you as coach.</p>
-      {% endif %}
-    </hgroup>
-  </header>
-  <p>{% if is_captain %}As captain you manage the team's roster, details and documents.{% else %}The coach is the team's point of contact with the organizers.{% endif %}</p>
+<section class="narrow team-form">
+  <hgroup>
+    {% if is_captain %}
+    <h1>Captain invitation</h1>
+    <p>The organizers registered <strong>{{ team.school_name }}</strong> (team <code>{{ team.team_id }}</code>) with you as captain.</p>
+    {% else %}
+    <h1>Coach invitation</h1>
+    <p><strong>{{ team.captain.full_name }}</strong> is captain of <strong>{{ team.school_name }}</strong> (team <code>{{ team.team_id }}</code>), which lists you as coach.</p>
+    {% endif %}
+  </hgroup>
+  <p>{% if is_captain %}As captain, you manage the team's roster, details and documents.{% else %}The coach is the team's point of contact with the organizers.{% endif %}</p>
   <form method="post">{% csrf_token %}
-    {% if existing %}<p><small>You already have an account as {{ coach.email }}. Accepting links it to this team.</small></p>{% endif %}
+    {% if existing %}
+    <p class="notice">Accept, then log in as {{ coach.email }} to see the registration checklist.</p>
+    {% else %}
+    <p>Set a password for {{ coach.email }}. Accepting signs you in and opens the team’s registration checklist.</p>
+    {% endif %}
+    {% if not is_captain %}<p><small>Not coaching this team? You can decline without filling out the form.</small></p>{% endif %}
     {% include "form_fields.html" %}
     {% include "_privacy_notice.html" %}
-    <div role="group">
+    <div class="actions">
       <button type="submit" name="action" value="accept">Accept and become {% if is_captain %}captain{% else %}coach{% endif %}</button>
-      {% if not is_captain %}<button type="submit" name="action" value="decline" class="secondary outline" formnovalidate>This isn't me / decline</button>{% endif %}
+      {% if not is_captain %}<button type="submit" name="action" value="decline" class="secondary outline" formnovalidate>Decline invitation</button>{% endif %}
     </div>
   </form>
-</article>
+</section>
 {% endblock %}

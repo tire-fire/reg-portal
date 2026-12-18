@@ -1,0 +1,14 @@
+<div class="notice upload-error" role="alert" tabindex="-1" autofocus>
+  {% if target_error %}
+  <p><strong>Upload not saved.</strong> {{ target_error }}</p>
+  {% else %}
+  <p><strong>Upload not saved: {{ upload_label }}.</strong></p>
+  <p>Review the fields below and select your file again.</p>
+  {% endif %}
+</div>
+<script>
+  {
+    const error = document.currentScript.previousElementSibling;
+    document.addEventListener("DOMContentLoaded", () => error.focus(), { once: true });
+  }
+</script>

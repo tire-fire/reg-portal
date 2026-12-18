@@ -307,15 +307,13 @@ UNFOLD = {
     "SITE_TITLE": f"{SITE_NAME} admin",
     "SITE_HEADER": SITE_NAME,
     "SITE_SUBHEADER": "Admin portal",
+    "STYLES": [_static("admin/css/portal.css")],
     "SITE_URL": "/",
-    **({
-        "SITE_ICON": _static(SITE_LOGO),
-        "SITE_FAVICONS": [{"rel": "icon", "href": _static(SITE_LOGO)}],
-    } if SITE_LOGO else {}),
+    "SITE_ICON": "core.context_processors.site_logo_url",
+    "SITE_FAVICONS": "core.context_processors.site_favicons",
     "ENVIRONMENT": "registration.admin_site.environment_label",
     "DASHBOARD_CALLBACK": "registration.admin_site.dashboard",
     "SHOW_VIEW_ON_SITE": False,
-    "STYLES": [_static("admin/css/portal.css")],
     "COLORS": {
         # Tailwind's red palette, matching the logo and Pico's red theme.
         "primary": {

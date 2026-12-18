@@ -8,7 +8,6 @@ Each role resolves to a region scope: ALL_REGIONS, or a set of region IDs.
 """
 
 from django.conf import settings
-from django.core.exceptions import PermissionDenied
 
 from .models import RoleMapping
 
@@ -57,10 +56,8 @@ def role_scopes(user):
     if user.is_superuser:
         for implied in IMPLIES[Role.ADMINISTRATOR]:
             _merge(scopes, implied, ALL_REGIONS)
-    elif _groups(user):
-        mappings = RoleMapping.objects.filter(
-            group_name__in=_groups(user)
-        ).prefetch_related("regions")
+    elif groups := _groups(user):
+        mappings = RoleMapping.objects.filter(group_name__in=groups).prefetch_related("regions")
         for mapping in mappings:
             region_ids = {r.id for r in mapping.regions.all()} or ALL_REGIONS
             for implied in IMPLIES[mapping.role]:
@@ -88,8 +85,3 @@ def region_scope(user, role):
 
 def is_staff_member(user):
     return bool(role_scopes(user))
-
-
-def require_role(user, role, region=None):
-    if not has_role(user, role, region):
-        raise PermissionDenied

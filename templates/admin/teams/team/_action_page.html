@@ -1,23 +1,30 @@
 {% extends "admin/base_site.html" %}
 {% load unfold %}
-{# A small form page for a team action (status change, change coach). #}
 
 {% block breadcrumbs %}{% endblock %}
 
 {% block content %}
-<div class="max-w-2xl">
-    {% component "unfold/components/card.html" with title=title %}
-        <form method="post" novalidate>{% csrf_token %}
-            {% block intro %}{% endblock %}
-            {% if form.non_field_errors %}
-                <div class="mb-4">{% include "unfold/helpers/messages/error.html" with errors=form.non_field_errors %}</div>
-            {% endif %}
-            {% for field in form %}{% include "unfold/helpers/field.html" %}{% endfor %}
-            <div class="flex flex-row gap-2">
-                {% component "unfold/components/button.html" with submit=1 %}{% block submit_label %}Save{% endblock %}{% endcomponent %}
-                {% component "unfold/components/button.html" with href=change_url variant="default" %}Cancel{% endcomponent %}
-            </div>
-        </form>
-    {% endcomponent %}
+<div class="portal-page">
+    <h2 class="portal-title">{{ title }}</h2>
+    <div class="portal-form">
+        <div class="portal-prose mb-6">{% block intro %}{% endblock %}</div>
+        {% if form %}
+            <form method="post" novalidate>
+                {% csrf_token %}
+                {% block hidden_inputs %}{% endblock %}
+                {% if form.non_field_errors %}
+                    {% include "unfold/helpers/messages/error.html" with errors=form.non_field_errors %}
+                {% endif %}
+                {% for field in form %}{% include "unfold/helpers/field.html" %}{% endfor %}
+                <div class="portal-actions">
+                    {% component "unfold/components/button.html" with submit=1 %}{% block submit_label %}Save{% endblock %}{% endcomponent %}
+                    {% block additional_actions %}{% endblock %}
+                    {% component "unfold/components/button.html" with href=change_url variant="default" %}Cancel{% endcomponent %}
+                </div>
+            </form>
+        {% else %}
+            {% component "unfold/components/button.html" with href=change_url variant="default" %}Back to teams{% endcomponent %}
+        {% endif %}
+    </div>
 </div>
 {% endblock %}

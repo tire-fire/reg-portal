@@ -1,9 +1,6 @@
 {% extends "admin/teams/team/_action_page.html" %}
-{% load unfold %}
 {% block intro %}
-    <div class="mb-6 flex flex-col gap-2">
-        {% component "unfold/components/text.html" %}Right now: {% if roster_open.0 %}the team can edit its roster{% else %}the roster is locked for the team{% endif %}.{% if roster_open.1 %} {{ roster_open.1 }}{% endif %}{% endcomponent %}
-        {% component "unfold/components/text.html" %}Reopening lets the captain and coach change members, answers and documents until the date you pick, even after the deadline. Staff can always edit the team here.{% endcomponent %}
-    </div>
+    <p><strong>{% if roster_open.0 %}Open to the team{% else %}Locked for the team{% endif %}.</strong>{% if roster_open.1 %} {{ roster_open.1 }}{% endif %}</p>
+    <p>Reopening lets the captain and coach change members, answers and documents until the date you pick, even after the deadline. Staff can still edit the team in the admin portal.</p>
 {% endblock %}
 {% block submit_label %}Save roster setting{% endblock %}

@@ -8,9 +8,11 @@ from django.db import connection
 from django.test import TestCase
 from django.urls import reverse
 from django.utils import timezone
+from django.utils.html import escape
 
 from core.custom_fields import format_answer
 from core.models import CustomField, Event, EventCategory, PortalSettings, Region, Season, TeamState
+from core.rules import open_regions, registration_available
 from core.templatetags.events import event_when
 from teams.models import Team
 
@@ -31,6 +33,59 @@ def make_team(team_id, *, season=None, state=None, **extra):
 
 
 class SeasonRegistrationTests(TestCase):
+    def test_open_regions_does_not_mix_schedule_versions(self):
+        season = Season.current()
+        season.registration_open = True
+        region = Region.objects.create(name="Snapshot Region", code="snapshot")
+        now = timezone.now()
+        schedule = season.region_schedules.create(region=region, registration_closes=now, max_coaches=1)
+        filter_regions = Region.objects.filter
+
+        def reopen_region(*args, **kwargs):
+            season.region_schedules.filter(pk=schedule.pk).update(registration_closes=None, max_coaches=2)
+            return filter_regions(*args, **kwargs)
+
+        with patch.object(Region.objects, "filter", side_effect=reopen_region):
+            snapshot = dict(open_regions(season, now=now))
+        self.assertNotIn(region, snapshot)
+        self.assertEqual(dict(open_regions(season, now=now))[region].max_coaches, 2)
+
+    def test_open_regions_uses_one_time_at_window_boundaries(self):
+        season = Season.current()
+        season.registration_open = True
+        Region.objects.update(selectable_at_registration=False)
+        opening = Region.objects.create(name="Opening", code="opening", order=10)
+        closing = Region.objects.create(name="Closing", code="closing", order=20)
+        unscheduled = Region.objects.create(name="Unscheduled", code="unscheduled", order=0)
+        now = timezone.now()
+        season.region_schedules.create(region=opening, registration_opens=now, max_coaches=3)
+        season.region_schedules.create(region=closing, registration_closes=now)
+
+        with patch("core.rules.timezone.now", return_value=now) as clock:
+            regions = open_regions(season)
+        clock.assert_called_once_with()
+        self.assertEqual([region for region, _ in regions], [unscheduled, opening])
+        self.assertEqual(regions[1][1].max_coaches, 3)
+
+        with patch("core.rules.timezone.now", return_value=now), self.assertNumQueries(1):
+            self.assertTrue(registration_available(season))
+        Region.objects.filter(pk__in=[unscheduled.pk, opening.pk]).update(selectable_at_registration=False)
+        with patch("core.rules.timezone.now", return_value=now), self.assertNumQueries(1):
+            self.assertFalse(registration_available(season))
+
+    def test_registration_links_follow_regional_windows(self):
+        season = Season.current()
+        west = Region.objects.get(code="western")
+        Region.objects.exclude(pk=west.pk).update(selectable_at_registration=False)
+        schedule, _ = season.region_schedules.update_or_create(
+            region=west, defaults={"registration_closes": timezone.now()}
+        )
+        link = f'href="{reverse("teams:register")}"'
+        for page in ("home", "event_list", "accounts:login"):
+            self.assertNotContains(self.client.get(reverse(page)), link)
+        schedule.delete()
+        self.assertContains(self.client.get(reverse("home")), link)
+
     def test_legacy_code_is_allowed_unchanged_but_cannot_accept_registrations(self):
         season = Season.current()
         url = reverse("teams:register")
@@ -161,6 +216,47 @@ class EventListTests(TestCase):
             with self.subTest(category=category[:20]):
                 self.assertContains(self.client.get(reverse("event_list"), {"category": category}), "Info night")
 
+    def test_past_pagination_is_stable_and_preserves_calendar_context(self):
+        Event.objects.update(is_published=False)
+        category = EventCategory.objects.get(name="Deadline")
+        west = Region.objects.get(code="western")
+        east = Region.objects.get(code="eastern")
+        start = timezone.now() - timedelta(days=30)
+        events = Event.objects.bulk_create(
+            Event(title=f"Archive record {i:02d}", starts_at=start, is_published=True, category=category)
+            for i in range(21)
+        )
+        events[-1].regions.add(west)
+        excluded = make_event("Other region", -1, category=category)
+        excluded.regions.add(east)
+        make_event("Other category", -1)
+        filters = {"when": "past", "region": west.code, "category": category.pk}
+        url = reverse("event_list")
+        second_page_url = reverse("event_list", query={**filters, "page": 2})
+
+        first = self.client.get(url, {**filters, "page": "-1", "next": "//elsewhere.test"})
+        self.assertContains(first, "Page 1 of 2")
+        self.assertContains(first, f'href="{escape(second_page_url.removeprefix(url))}"')
+        self.assertContains(first, events[1].title)
+        for excluded in (events[0].title, "Other category", "Other region", "elsewhere.test"):
+            self.assertNotContains(first, excluded)
+
+        second = self.client.get(url, {**filters, "page": 99})
+        detail_url = reverse("event_detail", args=[events[0].pk], query={**filters, "page": 2})
+        self.assertContains(second, "Page 2 of 2")
+        self.assertContains(second, f'href="{escape(detail_url)}"')
+        self.assertNotContains(second, events[1].title)
+        self.assertNotContains(second, "Next page")
+        detail = self.client.get(detail_url)
+        self.assertContains(detail, f'href="{escape(second_page_url)}"')
+        upcoming = reverse("event_list", query={"region": west.code, "category": category.pk})
+        self.assertContains(second, f'href="{escape(upcoming)}">Upcoming events</a>')
+
+    def test_empty_past_archive_with_out_of_range_page_has_no_pagination(self):
+        response = self.client.get(reverse("event_list"), {"when": "past", "page": 2})
+        self.assertContains(response, "No past events")
+        self.assertNotContains(response, 'aria-label="Past events pagination"')
+
     def test_configurable_title_and_intro_are_sanitized(self):
         portal = PortalSettings.load()
         portal.events_page_title = "Season calendar"
@@ -180,7 +276,26 @@ class EventDetailTests(TestCase):
         )
         response = self.client.get(reverse("event_detail", args=[event.pk]))
         self.assertContains(response, "<h2>Schedule</h2>", html=True)
-        self.assertContains(response, "RSVP")
+        self.assertContains(
+            response,
+            '<a href="https://example.test/rsvp" class="button-link" rel="noopener noreferrer">RSVP</a>',
+            html=True,
+        )
+
+    def test_detail_return_link_ignores_invalid_and_unrelated_parameters(self):
+        event = make_event("Info night", 4)
+        category = EventCategory.objects.get(name="Info session")
+        url = reverse("event_detail", args=[event.pk])
+        for params, kept, label in (
+            ({"when": "//elsewhere.test", "region": "\x00western", "category": category.pk,
+              "page": 2, "next": "//elsewhere.test"}, {"category": category.pk}, "Back to events"),
+            ({"when": "past", "page": "2&next=//elsewhere.test"}, {"when": "past"}, "Back to past events"),
+        ):
+            with self.subTest(params=params):
+                detail = self.client.get(url, params)
+                expected = reverse("event_list", query=kept)
+                self.assertContains(detail, f'href="{escape(expected)}">{label}</a>')
+                self.assertNotContains(detail, "elsewhere.test")
 
     def test_unpublished_is_404(self):
         event = make_event("Secret", 4, is_published=False)
@@ -260,17 +375,32 @@ class CcdcCalendarTests(TestCase):
         self.assertFalse(Competition.objects.filter(entries__isnull=False).exists())
 
     def test_region_view_lists_what_its_competitions_lead_to(self):
-        from core.models import Event
+        national = Event.objects.get(title="National CCDC")
+        western = Event.objects.get(title="WRCCDC Regionals")
+        pacific = Event.objects.get(title="PRCCDC Regionals")
+        with patch("core.models.timezone.now", return_value=datetime(2026, 12, 1, tzinfo=dt_timezone.utc)):
+            listing = self.client.get(reverse("event_list"), {"region": "western"})
+        self.assertContains(listing, western.title)
+        self.assertContains(listing, national.title)
+        self.assertNotContains(listing, pacific.title)
 
-        listing = self.client.get(reverse("event_list"), {"region": "western"})
-        self.assertContains(listing, "WRCCDC Regionals")
-        self.assertContains(listing, "National CCDC")
-        self.assertNotContains(listing, "PRCCDC Regionals")
-        national = self.client.get(reverse("event_detail", args=[Event.objects.get(title="National CCDC").pk]))
-        self.assertContains(national, "Leading up to it")
-        self.assertContains(national, "WRCCDC Regionals")
-        wr = self.client.get(reverse("event_detail", args=[Event.objects.get(title="WRCCDC Regionals").pk]))
-        self.assertContains(wr, "Part of")
+        pacific.is_published = False
+        pacific.save(update_fields=["is_published"])
+        query = {"when": "past", "region": "western", "page": 2}
+        national_url = reverse("event_detail", args=[national.pk], query=query)
+        western_url = reverse("event_detail", args=[western.pk], query=query)
+        calendar_url = reverse("event_list", query=query)
+        detail = self.client.get(national_url)
+        self.assertContains(detail, "Leading up to it")
+        self.assertContains(detail, f'href="{escape(western_url)}">{western.title}</a>')
+        self.assertNotContains(detail, pacific.title)
+        detail = self.client.get(western_url)
+        self.assertContains(detail, f'Part of <a href="{escape(national_url)}">{national.title}</a>')
+        self.assertContains(detail, f'href="{escape(calendar_url)}">Back to past events</a>')
+
+        national.is_published = False
+        national.save(update_fields=["is_published"])
+        self.assertNotContains(self.client.get(western_url), "Part of")
 
 
 class RegionScheduleSeedTests(TestCase):
@@ -321,6 +451,31 @@ class RegionRegistrationLinkTests(TestCase):
 
 
 class HealthCheckTests(TestCase):
+    def test_header_uses_collected_logo_and_omits_missing_logo(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory() as root, self.settings(DEBUG=False, STATIC_ROOT=root, SITE_LOGO="custom.png"):
+            self.assertNotContains(self.client.get(reverse("home")), "custom.png")
+            Path(root, "custom.png").touch()
+            self.assertContains(self.client.get(reverse("home")), 'src="/static/custom.png"')
+
+    def test_missing_page_needs_no_database(self):
+        with self.settings(DEBUG=False), self.assertNumQueries(0):
+            response = self.client.get("/missing-page/")
+        self.assertContains(response, "Page not found", status_code=404)
+
+    def test_server_error_survives_missing_static_manifest(self):
+        from tempfile import TemporaryDirectory
+
+        from django.test import RequestFactory
+        from django.views.defaults import server_error
+
+        storage = {"staticfiles": {"BACKEND": "django.contrib.staticfiles.storage.ManifestStaticFilesStorage"}}
+        with TemporaryDirectory() as root, self.settings(DEBUG=False, STATIC_ROOT=root, STORAGES=storage):
+            response = server_error(RequestFactory().get("/"))
+        self.assertContains(response, "Try again in a few minutes", status_code=500)
+
     def test_database_outage_affects_readiness_only(self):
         with patch("core.middleware.connection.cursor", side_effect=ConnectionError):
             self.assertEqual(self.client.get("/livez", HTTP_HOST="10.1.2.3:8000").status_code, 200)
@@ -341,13 +496,14 @@ class CsvToolTests(TestCase):
         self.admin = User.objects.create_superuser(email="root@example.org", password="x" * 20)
         self.client.force_login(self.admin)
 
-    def upload(self, model, text, step="preview", csv_text=None):
+    def upload(self, model, text, step="preview"):
         from django.core.files.uploadedfile import SimpleUploadedFile
 
         url = reverse(f"admin:core_{model}_csv_import")
-        if csv_text is not None:
-            return self.client.post(url, {"step": step, "csv_text": csv_text})
         return self.client.post(url, {"step": step, "file": SimpleUploadedFile("x.csv", text.encode())})
+
+    def confirm_import(self, model, text):
+        return self.client.post(reverse(f"admin:core_{model}_csv_import"), {"step": "import", "csv_text": text})
 
     def export(self, model):
         return self.client.get(reverse(f"admin:core_{model}_csv_export")).content.decode()
@@ -361,9 +517,50 @@ class CsvToolTests(TestCase):
         actions = {r.label: r.action for r in preview.context["results"]}
         self.assertEqual(actions["Test Region"], "create")
         self.assertEqual(actions["Pacific Rim CCDC"], "update")
-        self.upload("region", "", step="import", csv_text=preview.context["csv_text"])
+        self.confirm_import("region", preview.context["csv_text"])
         self.assertEqual(Region.objects.get(code="pacific-rim").name, "Pacific Rim CCDC")
         self.assertFalse(Region.objects.get(code="test-reg").selectable_at_registration)
+
+    def test_region_import_preserves_row_order_and_validation(self):
+        lower = Region.objects.create(code="csv-lower", name="Lower")
+        higher = Region.objects.create(code="csv-higher", name="Higher")
+        text = (
+            "code,name,active\n"
+            "CSV-HIGHER,Higher first,no\n"
+            "csv-lower,Lower updated,\n"
+            "csv-higher,,yes\n"
+            "csv-higher,Higher final,\n"
+            "csv-new,New Region,\n"
+        )
+        expected = [
+            (2, "Higher first", "update"),
+            (3, "Lower updated", "update"),
+            (4, "csv-higher", ""),
+            (5, "Higher final", "update"),
+            (6, "New Region", "create"),
+        ]
+        for step, saved in (
+            ("preview", ("Lower", "Higher", True, False)),
+            ("import", ("Lower updated", "Higher final", False, True)),
+        ):
+            with self.subTest(step=step):
+                results = self.upload("region", text, step=step).context["results"]
+                self.assertEqual([(r.line, r.label, r.action) for r in results], expected)
+                self.assertEqual([r.errors for r in results], [[], [], ["name is required."], [], []])
+                lower.refresh_from_db()
+                higher.refresh_from_db()
+                created = Region.objects.filter(code="csv-new").exists()
+                self.assertEqual((lower.name, higher.name, higher.active, created), saved)
+
+    def test_oversized_csv_field_rejects_entire_file(self):
+        import csv
+
+        text = "code,name\nnew-region,New Region\ntoo-big," + "x" * (csv.field_size_limit() + 1)
+        for step in ("preview", "import"):
+            with self.subTest(step=step):
+                response = self.upload("region", text, step=step)
+                self.assertContains(response, "Check field sizes and quoting")
+                self.assertFalse(Region.objects.filter(code="new-region").exists())
 
     def test_region_errors(self):
         results = self.upload("region", "code,name,states\nx,,\ny,Y,ZZ\n").context["results"]
@@ -381,7 +578,7 @@ class CsvToolTests(TestCase):
         )
         preview = self.upload("regionschedule", text)
         self.assertEqual([r.ok for r in preview.context["results"]], [True, False])
-        self.upload("regionschedule", "", step="import", csv_text=preview.context["csv_text"])
+        self.confirm_import("regionschedule", preview.context["csv_text"])
         s = RegionSchedule.objects.get(season=season, region__code="pacific-rim")
         self.assertEqual(timezone.localtime(s.registration_closes).strftime("%Y-%m-%d %H:%M"), "2027-03-19 23:59")
         self.assertEqual(timezone.localtime(s.registration_opens).strftime("%H:%M"), "00:00")
@@ -408,6 +605,21 @@ class CsvToolTests(TestCase):
         # Regions and events stay admin-only.
         self.assertEqual(self.client.get(reverse("admin:core_region_csv_import")).status_code, 403)
 
+    def test_multibyte_event_csv_can_be_confirmed_from_preview(self):
+        # Below 2 MiB, but over the request limit if percent-encoded. The test
+        # client defaults to multipart even if the browser form omits enctype.
+        body = "界" * 40_000
+        text = "title,starts_at,body\n" + "".join(f"Forum {i},2027-03-23,{body}\n" for i in range(17))
+        preview = self.upload("event", text)
+        self.assertEqual(preview.context["ok_count"], 17)
+        self.assertRegex(
+            preview.content.decode(),
+            r'<form\b(?=[^>]*\bportal-import-confirm\b)[^>]*enctype="multipart/form-data"',
+        )
+        response = self.confirm_import("event", preview.context["csv_text"])
+        self.assertRedirects(response, reverse("admin:core_event_changelist"))
+        self.assertEqual(Event.objects.filter(title__startswith="Forum ", body=body).count(), 17)
+
     def test_event_import_one_region_and_update_by_id(self):
         text = (
             "id,title,category,starts_at,ends_at,region,summary\n"
@@ -419,7 +631,7 @@ class CsvToolTests(TestCase):
         results = preview.context["results"]
         self.assertEqual([r.ok for r in results], [True, True, False])
         self.assertIn("only the first region", results[1].warnings[0])
-        self.upload("event", "", step="import", csv_text=preview.context["csv_text"])
+        self.confirm_import("event", preview.context["csv_text"])
         spring = Event.objects.get(title="Spring Invitational")
         self.assertTrue(spring.all_day and spring.is_published)
         self.assertEqual([r.code for r in spring.regions.all()], ["western"])
@@ -428,17 +640,36 @@ class CsvToolTests(TestCase):
         # Re-import an export: the multi-region seeded events keep all their regions.
         exported = self.export("event").replace("Spring Invitational", "Spring Invitational (moved)")
         shared = Event.objects.get(title="MA/MW/RM Invitational 1")
-        self.upload("event", "", step="import", csv_text=exported)
+        self.confirm_import("event", exported)
         self.assertEqual(shared.regions.count(), 3)
         self.assertEqual(Event.objects.get(pk=spring.pk).title, "Spring Invitational (moved)")
         self.assertEqual(Event.objects.filter(title__startswith="Spring").count(), 1)
+
+    def test_linked_event_import_edits_public_content_not_competition_fields(self):
+        event = Event.objects.get(title="WRCCDC Regionals")
+        schedule = event.title, event.category_id, event.starts_at, event.ends_at
+        regions = set(event.regions.values_list("pk", flat=True))
+        text = (
+            "id,title,category,starts_at,ends_at,region,summary,featured\n"
+            f"{event.pk},Renamed,Unknown,not a date,not a date,unknown,New public summary,yes\n"
+        )
+        preview = self.upload("event", text)
+        result, = preview.context["results"]
+        self.assertTrue(result.ok, result.errors)
+        self.assertIn("come from the competition", result.warnings[0])
+        response = self.confirm_import("event", preview.context["csv_text"])
+        self.assertRedirects(response, reverse("admin:core_event_changelist"))
+        event.refresh_from_db()
+        self.assertEqual((event.title, event.category_id, event.starts_at, event.ends_at), schedule)
+        self.assertEqual(set(event.regions.values_list("pk", flat=True)), regions)
+        self.assertEqual((event.summary, event.is_featured), ("New public summary", True))
 
     def test_all_day_round_trip_preserves_times(self):
         start = datetime(2027, 4, 16, 15, 30, 42, tzinfo=dt_timezone.utc)
         end = start + timedelta(hours=3)
         event = Event.objects.create(title="Practice day", starts_at=start, ends_at=end, all_day=True)
         text = self.export("event").replace("Practice day", "Revised practice day")
-        self.upload("event", "", step="import", csv_text=text)
+        self.confirm_import("event", text)
         event.refresh_from_db()
         self.assertEqual((event.title, event.starts_at, event.ends_at), ("Revised practice day", start, end))
 

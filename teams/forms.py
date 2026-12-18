@@ -1,6 +1,7 @@
+from itertools import chain
+
 from django import forms
 from django.contrib.auth import password_validation
-from django.urls import reverse
 from django.utils.html import format_html
 
 from core import custom_fields
@@ -8,7 +9,9 @@ from core.models import PresentationRole, Region
 from core.us_states import STATES as US_STATES
 
 from . import services
-from .models import Team
+from .models import TeamMember
+
+TEAM_MEMBER_EMAIL_MAX_LENGTH = TeamMember._meta.get_field("email").max_length
 
 SCHOOL_REGISTERED = (
     "A team from this school is already registered this season. If you're on that team, "
@@ -16,18 +19,18 @@ SCHOOL_REGISTERED = (
 )
 
 
-def email_error(problem):
-    """Turn a services.email_problem message into a form error, with a login link if useful."""
-    if problem == services.ACCOUNT_EXISTS:
-        return forms.ValidationError(
-            format_html(
-                'An account already exists for this email. <a href="{}?next={}">Log in</a> '
-                "first, then register your team.",
-                reverse("accounts:login"),
-                reverse("teams:register"),
-            )
-        )
-    return forms.ValidationError(problem)
+def _check_passwords(form):
+    password = form.cleaned_data.get("password")
+    if not password:
+        return
+    confirm = form.cleaned_data.get("password_confirm")
+    if confirm and password != confirm:
+        form.add_error("password_confirm", "Passwords don't match.")
+        return
+    try:
+        password_validation.validate_password(password)
+    except forms.ValidationError as exc:
+        form.add_error("password", exc)
 
 
 class RegistrationForm(forms.Form):
@@ -40,7 +43,7 @@ class RegistrationForm(forms.Form):
         help_text="Picked from your school's state. Staff may adjust it when they review your registration.",
     )
     captain_name = forms.CharField(label="Your name (team captain)", max_length=200)
-    captain_email = forms.EmailField(label="Your email")
+    captain_email = forms.EmailField(label="Your email", max_length=TEAM_MEMBER_EMAIL_MAX_LENGTH)
     captain_is_graduate = forms.BooleanField(label="I'm a graduate student", required=False)
     password = forms.CharField(
         widget=forms.PasswordInput(attrs={"autocomplete": "new-password"}),
@@ -56,10 +59,11 @@ class RegistrationForm(forms.Form):
         widget=forms.HiddenInput,
     )
 
-    def __init__(self, *args, season=None, user=None, open_regions=None, **kwargs):
+    def __init__(self, *args, season=None, user=None, open_regions=None, login_url, **kwargs):
         super().__init__(*args, **kwargs)
         self.season = season
         self.user = user
+        self.login_url = login_url
         # Only regions whose registration window is open right now.
         self.region_rules = dict(open_regions or [])
         self.fields["region"].queryset = Region.objects.filter(
@@ -105,8 +109,17 @@ class RegistrationForm(forms.Form):
     def clean_captain_email(self):
         email = self.cleaned_data["captain_email"].strip().lower()
         problem = services.email_problem(email, self.season, as_captain=True)
+        if problem == services.ACCOUNT_EXISTS:
+            raise forms.ValidationError(
+                format_html(
+                    'An account already exists for this email. <a href="{}">Log in</a> '
+                    "first, then register your team.",
+                    self.login_url,
+                ),
+                code="registration_email_conflict",
+            )
         if problem:
-            raise email_error(problem)
+            raise forms.ValidationError(problem, code="registration_email_conflict")
         return email
 
     @property
@@ -123,32 +136,43 @@ class RegistrationForm(forms.Form):
                 self.add_error(None, "Your account is already on a team this season.")
         school = data.get("school_name")
         region = data.get("region")
-        rules = self.region_rules.get(region) if region else None
-        if school and rules and rules.one_team_per_school and services.school_registered(school, self.season):
-            self.add_error(
-                "school_name",
-                f"{region} allows one team per school, and a team from this school is already "
-                "registered. Ask its captain or coach to add you instead.",
-            )
-        elif school and not data.get("another_team") and services.school_registered(school, self.season):
-            # A warning the user can acknowledge: schools may field several teams.
-            self.fields["another_team"].widget = forms.CheckboxInput()
-            self.add_error("school_name", SCHOOL_REGISTERED)
+        rules = self.region_rules.get(region)
+        one_team = rules and rules.one_team_per_school
+        if school and (one_team or not data.get("another_team")) and services.school_registered(school, self.season):
+            if one_team:
+                self.add_error(
+                    "school_name",
+                    f"{region} allows one team per school, and a team from this school is already "
+                    "registered. Ask its captain or coach to add you instead.",
+                )
+            else:
+                # A warning the user can acknowledge: schools may field several teams.
+                self.fields["another_team"].widget = forms.CheckboxInput()
+                self.add_error("school_name", SCHOOL_REGISTERED)
         if self.user is None:
-            password, confirm = data.get("password"), data.get("password_confirm")
-            if password and confirm and password != confirm:
-                self.add_error("password_confirm", "Passwords don't match.")
-            elif password:
-                try:
-                    password_validation.validate_password(password)
-                except forms.ValidationError as exc:
-                    self.add_error("password", exc)
+            _check_passwords(self)
         return data
 
 
-class MemberForm(forms.Form):
+class _PersonRowForm(forms.Form):
+    def clean(self):
+        data = super().clean()
+        if bool(data.get("full_name")) != bool(data.get("email")) and not self.errors:
+            raise forms.ValidationError("Enter both a name and an email, or leave both blank.")
+        return data
+
+    @property
+    def is_blank(self):
+        return not (self.cleaned_data.get("full_name") or self.cleaned_data.get("email"))
+
+
+class MemberForm(_PersonRowForm):
     full_name = forms.CharField(label="Name", max_length=200, required=False)
-    email = forms.EmailField(required=False, widget=forms.EmailInput(attrs={"data-check": "member_email"}))
+    email = forms.EmailField(
+        required=False,
+        max_length=TEAM_MEMBER_EMAIL_MAX_LENGTH,
+        widget=forms.EmailInput(attrs={"data-check": "member_email"}),
+    )
     presentation_role = forms.ModelChoiceField(
         queryset=PresentationRole.objects.all(), required=False, label="Presentation role"
     )
@@ -180,10 +204,7 @@ class MemberForm(forms.Form):
 
     def clean(self):
         data = super().clean()
-        name, email = data.get("full_name"), data.get("email")
-        if bool(name) != bool(email) and not self.errors:
-            raise forms.ValidationError("Enter both a name and an email, or leave both blank.")
-        if name or email or self.require:
+        if self.require or not self.is_blank:
             for field in custom_fields.required_missing(data, self.questions):
                 self.add_error(field, "This field is required.")
         return data
@@ -201,55 +222,42 @@ class MemberForm(forms.Form):
     def collected_answers(self):
         return custom_fields.collect(self.cleaned_data, self.questions, self.answers)
 
-    @property
-    def is_blank(self):
-        return not (self.cleaned_data.get("full_name") or self.cleaned_data.get("email"))
-
 
 class RequiredMemberForm(MemberForm):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, require=True, **kwargs)
 
 
-MemberFormSet = forms.formset_factory(MemberForm, extra=0)
-
-
-class RegistrationCoachForm(forms.Form):
+class RegistrationCoachForm(_PersonRowForm):
     """A coach row on the register page. Blank rows are ignored."""
 
     full_name = forms.CharField(label="Coach's name", max_length=200, required=False)
     email = forms.EmailField(
         label="Coach's email",
         required=False,
+        max_length=TEAM_MEMBER_EMAIL_MAX_LENGTH,
         widget=forms.EmailInput(attrs={"data-check": "coach_email"}),
         help_text="We'll email them an invitation to confirm.",
     )
 
-    def clean(self):
-        data = super().clean()
-        if bool(data.get("full_name")) != bool(data.get("email")) and not self.errors:
-            raise forms.ValidationError("Enter both a name and an email, or leave both blank.")
-        return data
 
-    @property
-    def is_blank(self):
-        return not (self.cleaned_data.get("full_name") or self.cleaned_data.get("email"))
-
-
-def check_member_emails(form, members, coaches=()):
+def check_member_emails(form, *formsets):
     """Per-row errors for coach and member emails: taken this season, or repeated on the form."""
     seen = {form.captain_email_value}
     ok = True
-    for member in [*coaches, *members]:
-        if member.is_blank:
+    for member in chain.from_iterable(formsets):
+        value = member.cleaned_data.get("email")
+        if not value:
             continue
-        email = member.cleaned_data["email"].strip().lower()
+        email = value.strip().lower()
         problem = services.email_problem(email, form.season)
         if problem:
-            member.add_error("email", problem)
+            member.add_error("email", forms.ValidationError(problem, code="registration_email_conflict"))
             ok = False
         elif email in seen:
-            member.add_error("email", "This email is already used elsewhere on this form.")
+            member.add_error("email", forms.ValidationError(
+                "This email is already used elsewhere on this form.", code="registration_duplicate"
+            ))
             ok = False
         seen.add(email)
     return ok
@@ -257,7 +265,7 @@ def check_member_emails(form, members, coaches=()):
 
 class CoachForm(forms.Form):
     full_name = forms.CharField(label="Coach's name", max_length=200)
-    email = forms.EmailField(label="Coach's email")
+    email = forms.EmailField(label="Coach's email", max_length=TEAM_MEMBER_EMAIL_MAX_LENGTH)
 
 
 class AcceptInviteForm(forms.Form):
@@ -285,17 +293,9 @@ class AcceptInviteForm(forms.Form):
         return custom_fields.collect(self.cleaned_data, self.questions, self.answers)
 
     def clean(self):
-        data = super().clean()
         if self.needs_password:
-            password, confirm = data.get("password"), data.get("password_confirm")
-            if password and confirm and password != confirm:
-                self.add_error("password_confirm", "Passwords don't match.")
-            elif password:
-                try:
-                    password_validation.validate_password(password)
-                except forms.ValidationError as exc:
-                    self.add_error("password", exc)
-        return data
+            _check_passwords(self)
+        return super().clean()
 
 
 class TeamDetailsForm(forms.Form):

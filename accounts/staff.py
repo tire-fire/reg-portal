@@ -26,16 +26,14 @@ def set_password_link(user):
 
 
 def create_local_staff(email, *, full_name="", groups=(), send_email=True):
-    user = User.objects.create_user(email=email, password=None, full_name=full_name)
-    user.staff_groups = list(groups)
-    user.save(update_fields=["staff_groups"])
+    user = User.objects.create_user(email=email, full_name=full_name, staff_groups=list(groups))
     if send_email:
         send_welcome(user)
     return user
 
 
 def send_welcome(user):
-    send_system_email(
+    return send_system_email(
         user.email,
         "Your staff account",
         "staff_welcome",

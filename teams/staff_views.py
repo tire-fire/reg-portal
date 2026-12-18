@@ -1,6 +1,6 @@
 from django.shortcuts import redirect, render
 
-from accounts.roles import Role, has_role, is_staff_member
+from accounts.roles import Role, has_role
 
 
 def home(request):
@@ -11,6 +11,4 @@ def home(request):
         return redirect("admin:index")
     if has_role(request.user, Role.GRADER):
         return redirect("competitions:grading")
-    if is_staff_member(request.user):
-        return render(request, "staff/grader_home.html")
     return render(request, "staff/no_access.html", status=403)

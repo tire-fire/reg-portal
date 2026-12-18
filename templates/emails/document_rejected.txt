@@ -1,8 +1,14 @@
 Hello,
 
-The organizers need a new upload of "{{ document.doc_type.name }}"{% if document.member %} for {{ document.member.full_name }}{% endif %} on team {{ team.team_id }} ({{ team.school_name }}).
+The organizers need a new upload of "{{ document.doc_type.name }}"{% if document.member %} for {{ document.member.full_name }}{% endif %} on team {{ team.team_id }} ({{ team.school_name }}){% if document.requirement %} for {{ document.requirement.region }}{% endif %}.
 {% if document.review_note %}
 Note from the organizers: {{ document.review_note }}
 {% endif %}
-Upload a new PDF here:
+{% if uploads_open %}Upload a new PDF here:
 {{ link }}
+{% else %}{% if slot_available %}Uploads are currently closed for this document.{% else %}This document can no longer be replaced through the portal.{% endif %}
+{% if student %}Ask your team captain or coach to contact{% else %}Contact{% endif %} {{ organizers }} about submitting a corrected PDF.
+{% if link %}
+View the review status on your team's Documents page:
+{{ link }}
+{% endif %}{% endif %}

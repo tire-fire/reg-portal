@@ -1,7 +1,9 @@
-{% extends "base.html" %}
-{% block content %}
-<article>
-  <header><hgroup><h1>{{ title }}</h1><p>{% if old %}The new coach gets an invitation by email. {{ old.full_name }} is removed from the team.{% else %}The coach gets an invitation by email to confirm.{% endif %}</p></hgroup></header>
-  <form method="post">{% csrf_token %}{% include "form_fields.html" %}<button type="submit">{% if old %}Change coach{% else %}Add coach{% endif %}</button></form>
-</article>
+{% extends "teams/member_form.html" %}
+{% block instructions %}
+  {% if old %}
+  <p class="notice">Changing coaches removes {{ old.full_name }} from the team and sends an invitation to the new coach.</p>
+  {% else %}
+  <p>The coach will receive an email invitation to confirm.</p>
+  {% endif %}
 {% endblock %}
+{% block submit_label %}{% if old %}Change coach{% else %}Add coach{% endif %}{% endblock %}

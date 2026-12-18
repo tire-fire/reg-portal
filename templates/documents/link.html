@@ -1,12 +1,15 @@
 {% extends "base.html" %}
 {% block title %}Your documents · {{ portal_name }}{% endblock %}
 {% block content %}
-<hgroup>
-  <h1>Your documents</h1>
-  <p>{{ member.full_name }} · team <code>{{ team.team_id }}</code>, {{ team.school_name }}</p>
-</hgroup>
-<article>
+<div class="upload-page">
+  <hgroup>
+    <h1>Your documents</h1>
+    <p><strong>{{ member.full_name }}</strong> · {{ team.school_name }} · Team ID <code>{{ team.team_id }}</code></p>
+  </hgroup>
+  <p class="muted prose">This link gives access to your documents. Don't share it.</p>
+  {% if slots and not can_upload and not upload_error %}
+  <p class="notice"><strong>Uploads are closed.</strong></p>
+  {% endif %}
   {% include "documents/_slots.html" %}
-</article>
-<p><small>This page is private to you. Don't share the link.</small></p>
+</div>
 {% endblock %}

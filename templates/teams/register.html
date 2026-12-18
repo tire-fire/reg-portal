@@ -1,21 +1,41 @@
 {% extends "base.html" %}
 {% block title %}Register a team · {{ portal_name }}{% endblock %}
 {% block content %}
-<hgroup>
-  <h1>Register a team</h1>
-  <p>{{ season.name }} season. Your team starts as <strong>Pending</strong> until the organizers confirm it.</p>
-</hgroup>
-<style>
-  .person-row { border: 1px solid var(--pico-muted-border-color); border-radius: var(--pico-border-radius); padding: 1rem; margin-bottom: 1rem; }
-  .person-row-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: .75rem; }
-  .person-row-head button { width: auto; margin: 0; padding: .25rem .75rem; }
-</style>
-<form method="post" novalidate>{% csrf_token %}
-  {% if form.non_field_errors %}<article role="alert">{% for e in form.non_field_errors %}<p>{{ e }}</p>{% endfor %}</article>{% endif %}
+<div class="team-registration">
+<header>
+  <hgroup>
+    <h1 id="registration-heading" tabindex="-1">Register a team</h1>
+    <p>Register as captain for {{ season.name }}. Have your school’s location{% if coaches.max_num %} and the name and email of each coach{% endif %} ready.</p>
+  </hgroup>
+  {% if user.is_authenticated %}
+    {{ user.email|json_script:"registration-captain-email" }}
+  {% else %}
+    <p>Already have an account? <a href="{{ form.login_url }}" id="registration-login">Log in</a> before registering.</p>
+  {% endif %}
+</header>
+<form method="post" id="team-registration-form" novalidate>{% csrf_token %}
+  {% if registration_errors %}
+  <div class="notice registration-errors" id="registration-errors" tabindex="-1" role="region" aria-labelledby="registration-errors-title">
+    <h2 id="registration-errors-title">Check your registration</h2>
+    <ul>
+      {% for error in registration_errors %}
+        <li{% if error.email_error %} data-email-error="{{ error.email_error }}"{% endif %}>
+          <a href="#{{ error.target }}">{% if error.row %}<span data-error-row>{{ error.row }}: </span>{% endif %}{% if error.label %}{{ error.label }}: {% endif %}<span data-error-message>{{ error.message|striptags|force_escape }}</span></a>
+        </li>
+      {% endfor %}
+    </ul>
+  </div>
+  {% endif %}
+  {% if form.non_field_errors %}<div class="notice" id="registration-form-errors" tabindex="-1">{% for e in form.non_field_errors %}<p>{{ e }}</p>{% endfor %}</div>{% endif %}
   <article>
-    <header><h2>School</h2></header>
+    <h2>School</h2>
     {% include "_field.html" with field=form.school_name %}
-    {% if form.another_team.is_hidden %}{{ form.another_team }}{% else %}{% include "_field.html" with field=form.another_team %}{% endif %}
+    {% if form.another_team.is_hidden %}
+      {{ form.another_team }}
+    {% else %}
+      <input type="hidden" name="another_team_shown" value="1">
+      {% include "_field.html" with field=form.another_team %}
+    {% endif %}
     <div class="grid">
       <div>{% include "_field.html" with field=form.school_city %}</div>
       <div>{% include "_field.html" with field=form.school_state %}</div>
@@ -24,20 +44,20 @@
     {{ form.state_regions|json_script:"state-regions" }}
     {{ region_limits|json_script:"region-limits" }}
     <details>
-      <summary><small>Deadlines and team rules by region</small></summary>
+      <summary>Deadlines and team rules by region</summary>
       <ul>{% for region, rules in open_regions %}
-        <li><strong>{{ region }}</strong>: {{ rules.summary }}{% if rules.registration_closes %}. Registration closes {{ rules.registration_closes|date:"M j, Y g:i A" }}{% endif %}{% if rules.roster_deadline and rules.roster_deadline != rules.registration_closes %}; roster changes until {{ rules.roster_deadline|date:"M j, Y g:i A" }}{% endif %}.</li>
+        <li><strong>{{ region }}</strong>: {{ rules.summary }}{% if rules.registration_closes %}. Registration closes {{ rules.registration_closes|date:"M j, Y g:i A" }}{% endif %}{% if rules.roster_deadline %}. Roster deadline: {{ rules.roster_deadline|date:"M j, Y g:i A" }}{% endif %}.</li>
       {% endfor %}</ul>
     </details>
   </article>
   {% if form.team_question_fields %}
   <article>
-    <header><h2>Team details</h2></header>
+    <h2>Team details</h2>
     {% for field in form.team_question_fields %}{% include "_field.html" %}{% endfor %}
   </article>
   {% endif %}
   <article>
-    <header><h2>Team captain (you)</h2></header>
+    <h2>Team captain (you)</h2>
     {% include "_field.html" with field=form.captain_name %}
     {% if form.captain_email %}
       {% include "_field.html" with field=form.captain_email %}
@@ -53,172 +73,304 @@
   </article>
   {{ coaches.management_form }}
   {{ members.management_form }}
-  {% if coaches.max_num %}
+  {% if coaches.max_num or coaches.total_form_count or coach_error or coaches.total_error_count %}
   <article id="coaches-section">
-    <header><hgroup><h2>Coaches</h2><p id="coach-rule">The coach is the team's point of contact. Each coach gets an email to confirm.{% if coaches.max_num > 1 %} Up to {{ coaches.max_num }}, depending on your region.{% endif %}</p></hgroup></header>
-    {% if coach_error %}<p role="alert"><small>{{ coach_error }}</small></p>{% endif %}
-    <div id="coaches-rows">{% for c in coaches %}{% include "teams/_register_coach.html" %}{% endfor %}</div>
-    <template id="coaches-template">{% include "teams/_register_coach.html" with c=coaches.empty_form %}</template>
-    <button type="button" class="secondary" id="coaches-add">+ Add coach</button>
+    <h2 id="coaches-heading" tabindex="-1">Coaches</h2>
+    <p>Each coach must accept their email invitation to confirm their role.</p>
+    <p class="muted" id="coach-rule" role="status">{% if coaches.max_num > 1 %}Up to {{ coaches.max_num }} coaches, depending on your region.{% endif %}</p>
+    {% if coach_error or coaches.non_form_errors %}<p class="notice">{{ coach_error|default_if_none:"" }} {{ coaches.non_form_errors|join:" " }}</p>{% endif %}
+    <div id="coaches-rows">{% for row in coaches %}{% include "teams/_register_person.html" with title="Coach" %}{% endfor %}</div>
+    <template id="coaches-template">{% include "teams/_register_person.html" with row=coaches.empty_form title="Coach" %}</template>
+    <button type="button" class="secondary outline" id="coaches-add" aria-controls="coaches-rows" hidden>+ Add coach</button>
+    {% if coaches.max_num > 1 %}<noscript><p>Complete as many coach rows as your region requires. Leave any unused rows blank.</p></noscript>{% endif %}
   </article>
   {% endif %}
-  {% if members.max_num %}
+  {% if members.max_num or members.total_form_count or members.total_error_count %}
   <article id="members-section">
-    <header><hgroup><h2>Other team members</h2><p>Optional. Add teammates now, or after registering share your team's private join link so they can add themselves. You can change members until your region's roster deadline.</p></hgroup></header>
-    <div id="members-rows">{% for m in members %}{% include "teams/_register_member.html" %}{% endfor %}</div>
-    <template id="members-template">{% include "teams/_register_member.html" with m=members.empty_form %}</template>
-    <button type="button" class="secondary" id="members-add">+ Add team member</button>
-    <small id="members-count"></small>
+    <h2 id="members-heading" tabindex="-1">Other team members</h2>
+    <p>Optional at registration. After registering, you can add teammates or share a private join link from Team Info if your roster is open.</p>
+    {% if members.non_form_errors %}<p class="notice">{{ members.non_form_errors|join:" " }}</p>{% endif %}
+    <div id="members-rows">{% for row in members %}{% include "teams/_register_person.html" with title="Team member" %}{% endfor %}</div>
+    <template id="members-template">{% include "teams/_register_person.html" with row=members.empty_form title="Team member" %}</template>
+    <div class="actions">
+      <button type="button" class="secondary outline" id="members-add" aria-controls="members-rows" hidden>+ Add team member</button>
+      <small class="muted" role="status" id="members-count"></small>
+    </div>
   </article>
   {% endif %}
-  {% include "_privacy_notice.html" %}
-  <button type="submit">Register team</button>
+  <footer class="team-registration-submit">
+    <p>After registering, check Team Info for outstanding requirements.</p>
+    {% include "_privacy_notice.html" %}
+    <button type="submit">Register team</button>
+  </footer>
 </form>
+</div>
 
 <script>
-// Suggest the regional from the school's state, unless the user picked one themselves.
 (() => {
-  const map = JSON.parse(document.getElementById("state-regions").textContent);
-  const state = document.getElementById("id_school_state");
-  const region = document.getElementById("id_region");
-  if (!state || !region) return;
-  let chosenByUser = region.value !== "";
-  region.addEventListener("change", () => { chosenByUser = true; });
-  state.addEventListener("change", () => {
-    const suggested = map[state.value];
-    if (suggested && !chosenByUser) region.value = String(suggested);
-  });
-})();
-
-// Live checks: as each field is left, ask the server whether the school or email
-// is already registered this season, and show the answer under the field.
-(() => {
+  const form = document.getElementById("team-registration-form");
   const checkUrl = "{% url 'teams:register_check' %}";
-  const emailInputs = () => [...document.querySelectorAll('input[type=email][data-check]')];
-
-  function messageSlot(input) {
-    let slot = input.nextElementSibling;
-    if (!slot || slot.tagName !== "SMALL") {
-      slot = document.createElement("small");
-      input.after(slot);
-    }
-    if (!("original" in slot.dataset)) slot.dataset.original = slot.innerHTML;
-    return slot;
-  }
-
-  function show(input, status, message, link) {
-    const slot = messageSlot(input);
-    if (status === "error") input.setAttribute("aria-invalid", "true");
-    else if (status === "ok" && input.type === "email") input.setAttribute("aria-invalid", "false");
-    else input.removeAttribute("aria-invalid");
-    if (!message) { slot.innerHTML = slot.dataset.original; return; }
-    slot.textContent = (status === "warning" ? "⚠ " : "") + message + " ";
-    if (link) {
-      const a = document.createElement("a");
-      a.href = link; a.textContent = "Log in";
-      slot.append(a);
+  const login = document.getElementById("registration-login");
+  const key = value => value.trim().toLowerCase();
+  const captainEmail = key(JSON.parse(document.getElementById("registration-captain-email")?.textContent ?? '""'));
+  const summary = document.getElementById("registration-errors");
+  const links = new Map();
+  const feedback = new WeakMap();
+  for (const link of summary?.querySelectorAll("li a") ?? []) {
+    const input = document.getElementById(link.hash.slice(1));
+    links.set(link, input);
+    const type = link.parentElement.dataset.emailError;
+    if (type) {
+      const slot = document.getElementById(`${input.id}_error`);
+      slot.setAttribute("role", "status");
+      const result = type === "duplicate" ? null : {
+        status: "error", message: slot.textContent, code: slot.querySelector("a") ? "account_exists" : "",
+      };
+      feedback.set(input, { slot, submitted: link, result });
     }
   }
 
-  function duplicateOnForm(input) {
-    const value = input.value.trim().toLowerCase();
-    return value && emailInputs().some(other => other !== input && other.value.trim().toLowerCase() === value);
+  function discard(link) {
+    link.parentElement.remove();
+    links.delete(link);
   }
 
-  async function check(input) {
+  function syncSummary() {
+    for (const [link, target] of links) {
+      if (!target?.isConnected) {
+        discard(link);
+        continue;
+      }
+      if (link.hash !== `#${target.id}`) {
+        link.hash = target.id;
+        const label = link.querySelector("[data-error-row]");
+        if (label) label.textContent = `${target.closest("[data-row]").querySelector("h3").textContent}: `;
+      }
+    }
+    if (summary) summary.hidden = links.size === 0;
+  }
+
+  summary?.addEventListener("click", event => {
+    const target = links.get(event.target.closest("a"));
+    if (!target || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    const control = target.matches("input, select, textarea, [tabindex]")
+      ? target : target.querySelector("input, select, textarea");
+    if (!control) return;
+    event.preventDefault();
+    control.focus();
+  });
+
+  function clearSummary(state) {
+    discard(state.submitted);
+    state.submitted = null;
+  }
+
+  function stateFor(input) {
+    if (!feedback.has(input)) feedback.set(input, {});
+    return feedback.get(input);
+  }
+
+  function message(element, result) {
+    element.textContent = result?.message ?? "";
+    if (result?.code !== "account_exists" || !login) return;
+    const link = login.cloneNode(true);
+    link.removeAttribute("id");
+    const start = result.message.indexOf(link.textContent);
+    if (start === -1) element.append(" ", link);
+    else element.replaceChildren(result.message.slice(0, start), link,
+      result.message.slice(start + link.textContent.length));
+  }
+
+  function show(input, state) {
+    if (!state.slot) {
+      const slot = document.createElement("small");
+      slot.id = `${input.id}_live`;
+      slot.setAttribute("role", "status");
+      const inline = document.getElementById(`${input.id}_helptext`) || input;
+      inline.after(slot);
+      const description = input.getAttribute("aria-describedby");
+      input.setAttribute("aria-describedby", description ? `${description} ${slot.id}` : slot.id);
+      state.slot = slot;
+    }
+    const status = state.duplicate ? "error" : state.result?.status ?? "";
+    state.slot.className = "team-live-check";
+    state.slot.dataset.status = status;
+    message(state.slot, state.result);
+    if (state.duplicate) {
+      if (state.slot.textContent) state.slot.append(" ");
+      state.slot.append("This email is already used elsewhere on this form.");
+    }
+    const submittedError = document.getElementById(`${input.id}_error`);
+    if (status === "error" || (submittedError && submittedError !== state.slot)) {
+      input.setAttribute("aria-invalid", "true");
+    } else if (status === "ok" && input.type === "email") {
+      input.setAttribute("aria-invalid", "false");
+    } else {
+      input.removeAttribute("aria-invalid");
+    }
+  }
+
+  function reconcileDuplicates(edited) {
+    const groups = new Map(captainEmail ? [[captainEmail, [null]]] : []);
+    for (const input of form.querySelectorAll('input[type=email][data-check]')) {
+      const email = key(input.value);
+      if (!groups.has(email)) groups.set(email, []);
+      groups.get(email).push(input);
+    }
+    for (const [email, inputs] of groups) {
+      const duplicate = email !== "" && inputs.length > 1;
+      for (const input of inputs) {
+        if (!input) continue;
+        const state = stateFor(input);
+        const cleared = state.submitted && (
+          (!duplicate && state.submitted.parentElement.dataset.emailError === "duplicate") ||
+          (!email && !input.required)
+        );
+        if (cleared) {
+          clearSummary(state);
+          if (!email || input === edited) state.result = null;
+        }
+        if (cleared || duplicate !== !!state.duplicate || input === edited) {
+          state.duplicate = duplicate;
+          show(input, state);
+        }
+      }
+    }
+    syncSummary();
+  }
+
+  async function check(input, state) {
     const value = input.value.trim();
-    if (!value) { input.removeAttribute("aria-invalid"); show(input, "clear", ""); return; }
-    if (input.type === "email" && !input.checkValidity()) return;
-    if (input.type === "email" && duplicateOnForm(input)) {
-      show(input, "error", "This email is already used elsewhere on this form.");
-      return;
-    }
+    if (!value) return;
     try {
       const params = new URLSearchParams({ field: input.dataset.check, value });
-      const response = await fetch(`${checkUrl}?${params}`, { headers: { Accept: "application/json" } });
-      if (!response.ok) return;  // rate limited: the form still checks on submit
+      const request = state.request = fetch(`${checkUrl}?${params}`);
+      const response = await request;
+      if (!response.ok) return;
       const result = await response.json();
-      show(input, result.status, result.message, result.login_url);
-    } catch (e) { /* offline: the form still checks on submit */ }
+      if (state.request !== request || !input.isConnected || input.value.trim() !== value) return;
+      state.result = result;
+      if (state.submitted?.parentElement.dataset.emailError === "lookup") {
+        if (result.status === "error") state.submitted.querySelector("[data-error-message]").textContent = result.message;
+        else clearSummary(state);
+        syncSummary();
+      }
+      show(input, state);
+    } catch {
+      // Offline or rate limited: the form still checks on submit.
+    }
   }
 
-  // Delegated, so rows added with the Add buttons are checked too.
-  document.addEventListener("change", event => {
-    if (event.target.matches("[data-check]")) check(event.target);
+  form.addEventListener("focusin", ({ target }) => {
+    if (target.matches("[data-check]")) show(target, stateFor(target));
   });
-})();
+  form.addEventListener("input", ({ target }) => {
+    if (!target.matches("[data-check]")) return;
+    const state = stateFor(target);
+    state.request = null;
+    if (!state.submitted) state.result = null;
+    if (target.type === "email") reconcileDuplicates(target);
+    else show(target, state);
+  });
+  form.addEventListener("change", ({ target }) => {
+    if (!target.matches("[data-check]")) return;
+    if (target.type === "email") reconcileDuplicates();
+    check(target, stateFor(target));
+  });
 
-// "Add team member" / "Add coach": each click adds one block (with that person's
-// questions) from the formset's empty form, up to the chosen region's limit.
-(() => {
   const limits = JSON.parse(document.getElementById("region-limits").textContent);
   const region = document.getElementById("id_region");
-  const chosen = () => (region && limits[region.value]) || null;
+  const chosen = () => limits[region.value];
+  const count = document.getElementById("members-count");
+  const coachRule = document.getElementById("coach-rule");
+  const defaultRule = coachRule?.textContent;
 
-  function rows(prefix, { max, limit, onUpdate }) {
+  function rows(prefix, label, maximum) {
     const container = document.getElementById(`${prefix}-rows`);
-    if (!container) return null;
+    if (!container) return () => {};
     const template = document.getElementById(`${prefix}-template`);
     const total = document.getElementById(`id_${prefix}-TOTAL_FORMS`);
     const add = document.getElementById(`${prefix}-add`);
     const pattern = new RegExp(`${prefix}-(\\d+|__prefix__)-`, "g");
-    const all = () => [...container.querySelectorAll(":scope > [data-row]")];
-
-    function renumber() {
-      all().forEach((row, i) => {
-        row.querySelectorAll("[name], [id], [for], [aria-describedby]").forEach(el => {
+    const children = container.children;
+    const cap = () => chosen()?.[prefix === "coaches" ? "max_coaches" : prefix] ?? maximum;
+    function update(start = children.length) {
+      for (let i = start; i < children.length; i++) {
+        children[i].querySelector("h3").textContent = `${label} ${i + 1}`;
+        for (const el of children[i].querySelectorAll("[name], [id], [for], [aria-describedby]")) {
           for (const attr of ["name", "id", "for", "aria-describedby"]) {
             const value = el.getAttribute(attr);
             if (value) el.setAttribute(attr, value.replace(pattern, `${prefix}-${i}-`));
           }
-        });
-      });
-      total.value = all().length;
-      update();
+        }
+      }
+      total.value = children.length;
+      add.disabled = children.length >= cap();
+      if (prefix === "members") count.textContent = `${children.length} of ${cap()} additional team members added.`;
     }
-    function update() {
-      const cap = Math.min(max, limit() ?? max);
-      const count = all().length;
-      add.hidden = count >= cap;
-      onUpdate?.(count, cap);
+    function append() {
+      container.append(template.content.cloneNode(true));
+      const row = container.lastElementChild;
+      row.querySelector("[data-remove]").hidden = false;
+      return row;
     }
-    add.addEventListener("click", () => {
-      container.insertAdjacentHTML("beforeend", template.innerHTML);
-      renumber();
-      all().at(-1).querySelector("input, select, textarea")?.focus();
-    });
-    container.addEventListener("click", event => {
+    add.onclick = () => {
+      const row = append();
+      update(children.length - 1);
+      row.querySelector("input").focus();
+    };
+    container.onclick = event => {
       const button = event.target.closest("[data-remove]");
       if (!button) return;
-      button.closest("[data-row]").remove();
-      renumber();
-    });
-    update();
-    return update;
+      const row = button.closest("[data-row]");
+      const index = Array.prototype.indexOf.call(children, row);
+      const neighbor = row.nextElementSibling || row.previousElementSibling;
+      row.remove();
+      update(index);
+      reconcileDuplicates();
+      (neighbor?.querySelector("input") || (add.disabled ? container.parentElement.querySelector("h2") : add)).focus();
+    };
+    for (const button of container.querySelectorAll("[data-remove]")) button.hidden = false;
+    add.hidden = maximum === 0;
+    return initial => {
+      const start = children.length;
+      if (prefix === "coaches") {
+        const minimum = Math.min(cap(), Math.max(1, chosen()?.min_coaches ?? 0));
+        while (children.length > (initial ? minimum : cap())) {
+          const last = container.lastElementChild;
+          if (last.querySelector(".notice, .field-error") || [...last.querySelectorAll("input")].some(input => input.value)) break;
+          last.remove();
+        }
+        while (children.length < minimum) append();
+      }
+      update(start);
+    };
   }
 
-  const count = document.getElementById("members-count");
-  const updates = [
-    rows("members", {
-      max: {{ members.max_num|default:0 }},
-      limit: () => chosen()?.members,
-      onUpdate: (n, cap) => { if (count) count.textContent = n ? ` ${n} of ${cap} added (besides you).` : ""; },
-    }),
-    rows("coaches", {
-      max: {{ coaches.max_num|default:0 }},
-      limit: () => chosen()?.max_coaches,
-      onUpdate: () => {
-        const rule = document.getElementById("coach-rule");
-        const limits = chosen();
-        if (!rule || !limits) return;
-        if (!rule.dataset.original) rule.dataset.original = rule.textContent;
-        const label = region.options[region.selectedIndex].text;
-        rule.textContent = `${rule.dataset.original.split(" Up to")[0]} ${label}: ${limits.coaches}.`;
-      },
-    }),
-  ].filter(Boolean);
-  region?.addEventListener("change", () => updates.forEach(update => update()));
-  document.getElementById("id_school_state")?.addEventListener("change", () => updates.forEach(update => update()));
+  const updateMembers = rows("members", "Team member", {{ members.max_num }});
+  const updateCoaches = rows("coaches", "Coach", {{ coaches.max_num }});
+  function updateRegion(initial = false) {
+    updateMembers();
+    updateCoaches(initial);
+    if (coachRule) {
+      coachRule.textContent = chosen() ? `${region.selectedOptions[0].text}: ${chosen().coaches}` : defaultRule;
+    }
+    reconcileDuplicates();
+  }
+
+  // Suggest the regional from the school's state until the user picks one.
+  const stateRegions = JSON.parse(document.getElementById("state-regions").textContent);
+  let pickedRegion = region.value !== "";
+  region.addEventListener("change", () => {
+    pickedRegion = true;
+    updateRegion();
+  });
+  document.getElementById("id_school_state").addEventListener("change", event => {
+    if (!pickedRegion) region.value = stateRegions[event.target.value] ?? "";
+    updateRegion();
+  });
+  updateRegion(true);
+  if (summary && !summary.hidden) summary.focus();
 })();
 </script>
 {% endblock %}

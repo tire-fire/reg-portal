@@ -1,6 +1,17 @@
 {% extends "base.html" %}
+{% block title %}Staff access required · {{ portal_name }}{% endblock %}
 {% block content %}
-<article><header><h1>No access</h1></header>
-<p>Your account ({{ user.email }}) doesn't have a staff role on this portal. Your groups: {{ user.groups_for_roles|join:", "|default:"none" }}.</p>
-<p><small>Ask an administrator to add you to the right group, then sign in again.</small></p></article>
+<section class="narrow" aria-labelledby="staff-access-heading">
+  <header class="account-heading">
+    <h1 id="staff-access-heading">Staff access required</h1>
+    <p>Your account doesn't have permission to open this staff page.</p>
+  </header>
+  <dl class="notice account-details">
+    <dt>Signed in as</dt>
+    <dd>{{ user.email }}</dd>
+    <dt>Staff groups</dt>
+    <dd>{{ user.groups_for_roles|join:", "|default:"none" }}</dd>
+  </dl>
+  <p>Ask an administrator to check your staff groups. Once your access changes, log out and sign in again.</p>
+</section>
 {% endblock %}

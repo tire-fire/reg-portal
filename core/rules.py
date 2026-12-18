@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from datetime import datetime
 
+from django.db.models import Q
 from django.utils import timezone
 
 from .models import PortalSettings, Region, RegionSchedule
@@ -88,14 +89,30 @@ def registration_open(rules, now=None):
     return True
 
 
+def _registration_regions():
+    return Region.objects.filter(active=True, selectable_at_registration=True)
+
+
+def registration_available(season):
+    if season is None or not season.can_register:
+        return False
+    # A missing schedule means the region follows the season's open flag.
+    now = timezone.now()
+    closed = RegionSchedule.objects.filter(season=season).filter(
+        Q(registration_opens__gt=now) | Q(registration_closes__lte=now)
+    )
+    return _registration_regions().exclude(pk__in=closed.values("region_id")).exists()
+
+
 def open_regions(season, now=None):
     """[(region, rules)] teams can register into right now, in display order."""
     if season is None or not season.can_register:
         return []
+    now = now or timezone.now()
     portal = PortalSettings.load()
-    schedules = {s.region_id: s for s in RegionSchedule.objects.filter(season=season)}
+    schedules = {s.region_id: s for s in RegionSchedule.objects.filter(season=season).order_by()}
     result = []
-    for region in Region.objects.filter(active=True, selectable_at_registration=True):
+    for region in _registration_regions():
         rules = rules_for(season, region, schedule=schedules.get(region.id), portal=portal)
         if registration_open(rules, now):
             result.append((region, rules))

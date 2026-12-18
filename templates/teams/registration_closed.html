@@ -1,5 +1,8 @@
 {% extends "base.html" %}
+{% block title %}Registration is closed · {{ portal_name }}{% endblock %}
 {% block content %}
-<article><header><h1>Registration is closed</h1></header>
-<p>Team registration{% if season %} for {{ season.name }}{% endif %} isn't open right now. Check back later, or contact the organizers.</p></article>
+<section class="narrow">
+  <h1>Registration is closed</h1>
+  <p>{% if season %}Teams can't register for {{ season.name }} right now. {% endif %}Check back later, or contact the organizers.</p>
+</section>
 {% endblock %}

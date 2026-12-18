@@ -11,5 +11,6 @@ See everything and upload here:
 
 {{ link }}
 
-Students can upload their own documents with the upload links on the team's Documents page.
+{% if has_student_links %}Students with open document uploads can get upload links from the team's Documents page.
+{% endif %}
 {% endautoescape %}

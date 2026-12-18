@@ -320,13 +320,13 @@ class CompetitionAdmin(ModelAdmin):
                     tds.append(mark_safe("<td style='padding:4px 8px'>—</td>"))
                 else:
                     tds.append(format_html(
-                        "<td style='padding:4px 8px'><a class='text-primary-600' href='{}'>✓ {}</a>{}</td>",
+                        "<td style='padding:4px 8px'><a class='portal-link' href='{}'>✓ {}</a>{}</td>",
                         reverse("competitions:download", args=[cell.pk]),
                         timezone.localtime(cell.uploaded_at).strftime("%b %-d %H:%M"),
                         mark_safe(" <strong>late</strong>") if cell.is_late else "",
                     ))
             body.append(format_html(
-                "<tr><td style='padding:4px 8px'><a class='text-primary-600' href='{}'>{}</a> {}</td>{}</tr>",
+                "<tr><td style='padding:4px 8px'><a class='portal-link' href='{}'>{}</a> {}</td>{}</tr>",
                 reverse("admin:teams_team_change", args=[team.pk]), team.team_id, team.school_name,
                 format_html_join("", "{}", ((t,) for t in tds)),
             ))
@@ -458,7 +458,7 @@ class SubmissionAdmin(ModelAdmin):
 
     @display(description="File")
     def file_link(self, obj):
-        return format_html('<a href="{}" class="text-primary-600">Download</a>',
+        return format_html('<a href="{}" class="portal-link">Download</a>',
                            reverse("competitions:download", args=[obj.pk]))
 
     @action(description="Download selected as ZIP", icon="folder_zip")

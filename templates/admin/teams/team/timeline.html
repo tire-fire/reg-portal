@@ -1,18 +1,20 @@
-{% load unfold %}
-{# Shown below the team's edit form (TeamAdmin.change_form_outer_after_template). #}
 {% if team %}
-<div class="mt-8">
-    {% component "unfold/components/card.html" with title="Timeline" title_icon="history" %}
-        <div class="flex flex-col gap-3">
+<section class="portal-section portal-timeline" aria-labelledby="team-timeline">
+    <h2 class="portal-display" id="team-timeline">Timeline</h2>
+    {% if events %}
+        <ol class="portal-timeline-list">
             {% for e in events %}
-                <div class="flex flex-col">
-                    {% component "unfold/components/text.html" with class="text-font-subtle-light dark:text-font-subtle-dark" %}{{ e.created_at|date:"M j, Y H:i" }}{% if e.actor %} · {{ e.actor.email }}{% endif %}{% endcomponent %}
-                    {% component "unfold/components/text.html" %}{{ e.message }}{% endcomponent %}
-                </div>
-            {% empty %}
-                {% component "unfold/components/text.html" %}Nothing yet.{% endcomponent %}
+                <li>
+                    <p class="portal-muted">
+                        <time datetime="{{ e.created_at|date:'c' }}">{{ e.created_at|date:"M j, Y H:i" }}</time>
+                        {% if e.actor %}<span class="portal-event-actor">{{ e.actor.email }}</span>{% endif %}
+                    </p>
+                    <p>{{ e.message }}</p>
+                </li>
             {% endfor %}
-        </div>
-    {% endcomponent %}
-</div>
+        </ol>
+    {% else %}
+        <p class="portal-muted">Nothing yet.</p>
+    {% endif %}
+</section>
 {% endif %}

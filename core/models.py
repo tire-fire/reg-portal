@@ -118,7 +118,6 @@ class Region(models.Model):
 
     def registration_url(self):
         """Shareable link to team registration with this region already picked."""
-        from django.conf import settings
         from django.urls import reverse
 
         return site_url() + reverse("teams:register_region", args=[self.registration_code])

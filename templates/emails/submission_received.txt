@@ -4,9 +4,11 @@ We received {{ slot.name }} for {{ competition.name }} from team {{ team.team_id
 
 File: {{ submission.original_name }}
 Received: {{ submission.uploaded_at }}
-SHA-256: {{ submission.sha256 }}{% if submission.is_late %}
+SHA-256: {{ submission.sha256 }}
+
+{% if submission.is_current %}This was the current submission when saved.{% else %}This upload was saved in history only. A newer upload was already current.{% endif %}{% if submission.is_late %}
 
 This upload arrived after the deadline and is marked late.{% if competition.late_policy == "penalty" %} {{ competition.late_penalty }}{% endif %}{% endif %}
 
-You can upload a new version until the deadline. The newest one counts:
+View the latest submissions:
 {{ link }}

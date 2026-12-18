@@ -1,4 +1,5 @@
 import json
+import logging
 
 from django import forms
 from django.conf import settings
@@ -14,6 +15,25 @@ from core.privacy import export_person
 
 from .models import RoleMapping, User
 from .staff import group_choices, send_welcome
+
+
+logger = logging.getLogger(__name__)
+_SET_PASSWORD_ACTION = "Email a set-password link"
+
+
+def _send_password_setup(request, user):
+    try:
+        if send_welcome(user):
+            return True
+    except Exception:
+        logger.exception("Could not send password setup email to %s", user.email)
+
+    messages.warning(
+        request,
+        f"The password setup email for {user.email} could not be sent. "
+        f"To retry, select the account in the Users list and choose “{_SET_PASSWORD_ACTION}”.",
+    )
+    return False
 
 
 @admin.register(RoleMapping)
@@ -77,15 +97,20 @@ class UserAdmin(ModelAdmin):
             # New local staff: no password yet; they choose one from the emailed link.
             obj.set_unusable_password()
         super().save_model(request, obj, form, change)
-        if not change:
-            transaction.on_commit(lambda: send_welcome(obj), robust=True)
-            messages.info(request, f"Requested a password setup email for {obj.email}.")
-            if not settings.LOCAL_STAFF_LOGIN:
-                messages.warning(
-                    request,
-                    "Staff login is set to SSO only, so this account can't sign in until staff "
-                    "login is local or both (STAFF_LOGIN, or [auth] staff_login in portal.ini).",
-                )
+        if change:
+            return
+
+        def send_password_setup():
+            if _send_password_setup(request, obj):
+                messages.success(request, f"Sent a password setup email to {obj.email}.")
+
+        transaction.on_commit(send_password_setup, using=obj._state.db, robust=True)
+        if not settings.LOCAL_STAFF_LOGIN:
+            messages.warning(
+                request,
+                "Staff login is set to SSO only, so this account can't sign in until staff "
+                "login is local or both (STAFF_LOGIN, or [auth] staff_login in portal.ini).",
+            )
 
     @admin.action(description="Export personal data (privacy request)")
     def export_personal_data(self, request, queryset):
@@ -97,13 +122,19 @@ class UserAdmin(ModelAdmin):
         response["Content-Disposition"] = 'attachment; filename="personal-data.json"'
         return response
 
-    @admin.action(description="Email a set-password link")
+    @admin.action(description=_SET_PASSWORD_ACTION)
     def resend_welcome(self, request, queryset):
         sent = 0
-        for user in queryset.exclude(auth_source=User.Source.OIDC):
-            send_welcome(user)
-            sent += 1
-        messages.success(request, f"Sent {sent} link(s). SSO accounts were skipped.")
+        skipped = False
+        for user in queryset.iterator():
+            if user.is_sso:
+                skipped = True
+            elif _send_password_setup(request, user):
+                sent += 1
+        if sent:
+            messages.success(request, f"Sent {sent} link(s).")
+        if skipped:
+            messages.info(request, "SSO accounts were skipped.")
 
 
 # Portal roles come from IdP groups via RoleMapping; Django's own groups are unused.

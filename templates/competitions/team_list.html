@@ -1,17 +1,37 @@
 {% extends "base.html" %}
 {% block title %}Competitions · {{ team.team_id }} · {{ portal_name }}{% endblock %}
 {% block content %}
-<hgroup>
-  <h1>Competitions</h1>
-  <p><strong>{{ team.school_name }}</strong> · Team ID <code>{{ team.team_id }}</code> · <a href="{% url 'teams:dashboard' %}?team={{ team.team_id }}">Back to Team Info</a></p>
-</hgroup>
-{% for competition, window, done, total in rows %}
-<article>
-  <header><h2><a href="{% url 'competitions:team_detail' team.team_id competition.pk %}">{{ competition.name }}</a></h2></header>
-  <p>{{ competition.category|default:"Competition" }}{% if competition.deadline and total %} · Deadline {{ competition.deadline|date:"M j, Y g:i A T" }}{% endif %}</p>
-  {% if not total %}{% include "competitions/_readiness.html" %}{% else %}<p>{{ done }} of {{ total }} uploaded. {% if window.0 %}{{ window.1|default:"Submissions are open." }}{% else %}{{ window.1 }}{% endif %}</p>{% endif %}
-</article>
-{% empty %}
-<p>Your team isn't taking part in any competitions yet.</p>
-{% endfor %}
+<div class="upload-page">
+  {% if is_team %}
+  <a class="back-link" href="{% url 'teams:dashboard' %}?team={{ team.team_id }}">Back to Team Info</a>
+  {% else %}
+  <a class="back-link" href="{% url 'admin:teams_team_change' team.pk %}">Back to team record</a>
+  {% endif %}
+  <hgroup>
+    <h1>Competitions</h1>
+    <p><strong>{{ team.school_name }}</strong> · Team ID <code>{{ team.team_id }}</code></p>
+  </hgroup>
+
+  {% for competition in competitions %}
+  <article class="upload-row upload-layout">
+    <div>
+      <h2>{% if can_view_submissions %}<a href="{% url 'competitions:team_detail' team.team_id competition.pk %}">{{ competition.name }}</a>{% else %}{{ competition.name }}{% endif %}</h2>
+      <p class="muted">{{ competition.category|default:"Competition" }}</p>
+      {% if competition.total and competition.deadline %}
+      <p><strong>Submission deadline:</strong> <time datetime="{{ competition.deadline|date:'c' }}">{{ competition.deadline|date:"M j, Y g:i A T" }}</time></p>
+      {% endif %}
+    </div>
+    <div>
+      {% if competition.total %}
+      <p><strong>{{ competition.uploaded }} of {{ competition.total }} files uploaded</strong></p>
+      <p class="muted">{{ competition.window.1|default:"Open for team uploads." }}</p>
+      {% else %}
+      {% include "competitions/_readiness.html" %}
+      {% endif %}
+    </div>
+  </article>
+  {% empty %}
+  <p class="notice">Your team isn't taking part in any competitions yet.</p>
+  {% endfor %}
+</div>
 {% endblock %}

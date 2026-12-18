@@ -1,5 +1,12 @@
 {% extends "base.html" %}
+{% block title %}Payment · {{ portal_name }}{% endblock %}
 {% block content %}
-<p><a href="{% url 'teams:dashboard' %}?team={{ team.team_id }}">← Back to team</a></p>
-<article>{{ body }}</article>
+<section class="prose">
+  <a class="back-link" href="{{ back_url }}">Back to team</a>
+  <hgroup>
+    <h1>Payment</h1>
+    <p>Team <code>{{ team.team_id }}</code> · {{ team.school_name }}</p>
+  </hgroup>
+  <article>{{ body }}</article>
+</section>
 {% endblock %}

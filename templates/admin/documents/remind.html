@@ -8,7 +8,7 @@
     {% component "unfold/components/card.html" with title=title %}
         <form method="post" novalidate>{% csrf_token %}
             <div class="mb-6">
-                {% component "unfold/components/text.html" %}{{ intro }} Students who still owe a document get their own upload link. Preview first to see who gets it.{% endcomponent %}
+                {% component "unfold/components/text.html" %}{{ intro }} Students get a private link only for outstanding documents they can still upload. Preview first to see who gets a reminder.{% endcomponent %}
             </div>
             {% if form.non_field_errors %}
                 <div class="mb-4">{% include "unfold/helpers/messages/error.html" with errors=form.non_field_errors %}</div>

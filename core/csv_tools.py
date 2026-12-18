@@ -7,30 +7,27 @@ saves the rows that passed and skips the rest.
 """
 
 import csv
-import io
 from dataclasses import dataclass, field
 from datetime import datetime, time
 
+from django import forms
 from django.contrib import messages
-from django.core.exceptions import PermissionDenied, ValidationError
+from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.http import HttpResponse
 from django.template.response import TemplateResponse
 from django.utils import timezone
 from django.utils.dateparse import parse_date, parse_datetime
 from unfold.decorators import action
+from unfold.widgets import UnfoldAdminFileFieldWidget
 
-MAX_ROWS = 5000
-YES = {"yes", "y", "true", "1", "x"}
+from .csv_rows import YES, FileError, import_batch, read_rows
+
 NO = {"no", "n", "false", "0"}
 
 
 class RowError(Exception):
     """A row can't be imported; the message says why."""
-
-
-class FileError(Exception):
-    """The file as a whole can't be read."""
 
 
 # Value helpers ---------------------------------------------------------------
@@ -105,6 +102,7 @@ class CsvSpec:
     title = "records"
     key_help = ""
     example = []  # rows of values for the template
+    _lock_targets = None  # optional hook before applying rows inside the batch transaction
 
     def __init__(self, model_admin, request):
         self.admin = model_admin
@@ -142,28 +140,6 @@ class RowResult:
         return not self.errors
 
 
-def read(text, spec):
-    text = text.lstrip("﻿")
-    reader = csv.DictReader(io.StringIO(text))
-    if not reader.fieldnames:
-        raise FileError("The file is empty.")
-    reader.fieldnames = [(h or "").strip().lower().replace(" ", "_") for h in reader.fieldnames]
-    required = {name for name, help_text in spec.columns if help_text.startswith("Required")}
-    missing = required - set(reader.fieldnames)
-    if missing:
-        raise FileError(f"Missing columns: {', '.join(sorted(missing))}. Download the template for the format.")
-    rows = []
-    for line, row in enumerate(reader, start=2):
-        if line > MAX_ROWS + 1:
-            raise FileError(f"The file has more than {MAX_ROWS} rows. Split it up.")
-        row = {k: (v or "").strip() for k, v in row.items() if k}
-        if any(row.values()):
-            rows.append((line, row))
-    if not rows:
-        raise FileError("The file has no rows.")
-    return rows
-
-
 def validation_messages(exc):
     if not hasattr(exc, "message_dict"):
         return list(exc.messages)
@@ -174,31 +150,26 @@ def validation_messages(exc):
     ]
 
 
-class _Preview(Exception):
-    pass
-
-
 def run(spec, text, *, commit):
+    required = {name for name, help_text in spec.columns if help_text.startswith("Required")}
+    rows = list(read_rows(text, required))
     results = []
-    try:
-        with transaction.atomic():
-            for line, row in read(text, spec):
-                result = RowResult(line=line, label=spec.label(row))
-                results.append(result)
-                try:
-                    with transaction.atomic():
-                        obj, created, warnings = spec.apply(row)
-                        result.obj, result.warnings = obj, warnings
-                        result.action = "create" if created else "update"
-                except RowError as exc:
-                    result.errors.append(str(exc))
-                except ValidationError as exc:
-                    result.errors.extend(validation_messages(exc))
-            if not commit:
-                raise _Preview
-    except _Preview:
-        for result in results:
-            result.obj = None
+    with import_batch(commit=commit):
+        if spec._lock_targets is not None:
+            spec._lock_targets(rows)
+        for line, row in rows:
+            result = RowResult(line=line, label=spec.label(row))
+            results.append(result)
+            try:
+                with transaction.atomic():
+                    obj, created, result.warnings = spec.apply(row)
+                    if commit:
+                        result.obj = obj
+                    result.action = "create" if created else "update"
+            except RowError as exc:
+                result.errors.append(str(exc))
+            except ValidationError as exc:
+                result.errors.extend(validation_messages(exc))
     return results
 
 
@@ -217,7 +188,25 @@ def write(spec, objects, *, template=False):
     return response
 
 
-# Admin mixin ---------------------------------------------------------------------
+class CsvUploadForm(forms.Form):
+    file = forms.FileField(
+        label="CSV file", required=False,
+        widget=UnfoldAdminFileFieldWidget(attrs={"accept": ".csv,text/csv"}),
+    )
+    csv_text = forms.CharField(required=False, widget=forms.HiddenInput)
+
+    def clean(self):
+        data = super().clean()
+        if upload := data.get("file"):
+            if upload.size > 2 * 1024 * 1024:
+                raise ValidationError({"file": "Keep the file under 2 MB."})
+            try:
+                data["csv_text"] = upload.read().decode("utf-8-sig")
+            except UnicodeDecodeError:
+                raise ValidationError({"file": "Save the file as CSV (UTF-8)."}) from None
+        if not data.get("csv_text"):
+            raise ValidationError({"file": "Choose a CSV file."})
+        return data
 
 
 class CsvAdminMixin:
@@ -236,35 +225,11 @@ class CsvAdminMixin:
 
     @action(description="Import CSV", url_path="import-csv", icon="upload", permissions=["csv_import"])
     def csv_import(self, request):
-        from django import forms
-        from unfold.widgets import UnfoldAdminFileFieldWidget
-
         spec = self.csv_spec(self, request)
         if request.GET.get("template"):
             return write(spec, [], template=True)
 
-        class UploadForm(forms.Form):
-            file = forms.FileField(
-                label="CSV file", required=False,
-                widget=UnfoldAdminFileFieldWidget(attrs={"accept": ".csv,text/csv"}),
-            )
-            csv_text = forms.CharField(required=False, widget=forms.HiddenInput)
-
-            def clean(self):
-                data = super().clean()
-                upload = data.get("file")
-                if upload:
-                    if upload.size > 2 * 1024 * 1024:
-                        raise ValidationError({"file": "Keep the file under 2 MB."})
-                    try:
-                        data["csv_text"] = upload.read().decode("utf-8-sig")
-                    except UnicodeDecodeError:
-                        raise ValidationError({"file": "Save the file as CSV (UTF-8)."}) from None
-                if not data.get("csv_text"):
-                    raise ValidationError({"file": "Choose a CSV file."})
-                return data
-
-        form = UploadForm(request.POST or None, request.FILES or None)
+        form = CsvUploadForm(request.POST or None, request.FILES or None)
         results = text = None
         commit = request.POST.get("step") == "import"
         if request.method == "POST" and form.is_valid():
@@ -295,7 +260,6 @@ class CsvAdminMixin:
                         from django.shortcuts import redirect
 
                         return redirect(f"admin:{self.opts.app_label}_{self.opts.model_name}_changelist")
-        ok = [r for r in results or [] if r.ok]
         return TemplateResponse(request, "admin/csv_import.html", {
             **self.admin_site.each_context(request),
             "title": f"Import {spec.title} from CSV",
@@ -303,7 +267,7 @@ class CsvAdminMixin:
             "spec": spec,
             "form": form,
             "results": results,
-            "ok_count": len(ok),
+            "ok_count": sum(r.ok for r in results or ()),
             "csv_text": text,
             "committed": commit,
         })
