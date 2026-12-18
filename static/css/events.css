@@ -8,8 +8,7 @@
 .calendar-heading :is(h1, h2) { margin: 0; }
 .filters { align-items: end; margin-bottom: var(--pico-spacing); }
 .filters label { flex: 1 1 14rem; min-width: 0; }
-.filters :is(label, select, button) { margin-bottom: 0; }
-.filters button { width: auto; }
+.filters :is(label, select) { margin-bottom: 0; }
 .event-row { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: var(--pico-spacing); }
 .day { text-align: center; }
 .day strong { display: block; }

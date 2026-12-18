@@ -1,5 +1,6 @@
 .account-login { display: grid; gap: var(--pico-spacing); }
 .account-support { margin-block-start: var(--pico-spacing); }
+.staff-jump { display: inline-block; margin-bottom: var(--pico-spacing); }
 .privacy-policy { margin-inline: auto; }
 
 @media (min-width: 48rem) {

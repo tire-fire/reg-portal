@@ -10,7 +10,7 @@ body { overflow-wrap: anywhere; }
 .masthead [aria-current] { text-decoration: underline; }
 .colophon { justify-content: space-between; }
 .actions { gap: var(--pico-spacing); }
-.actions > * { margin-block: 0; }
+.actions > *, .actions > form > button { margin-block: 0; }
 .actions > :is(button, [type=submit]) { width: auto; }
 .prose { max-width: 72ch; }
 .narrow { max-width: 38rem; margin-inline: auto; }
@@ -19,9 +19,11 @@ body { overflow-wrap: anywhere; }
 .notice { border-inline-start: .25rem solid var(--pico-muted-border-color); padding-inline-start: var(--pico-spacing); margin-bottom: var(--pico-spacing); }
 [role=alert], .registration-errors { border-color: var(--pico-del-color); }
 .field-error { display: block; color: var(--pico-del-color); }
+.field-error:has(+ small) { margin-bottom: 0; }
+.field-error + small { display: block; margin-bottom: var(--pico-spacing); color: var(--pico-muted-color); }
 .status > span { display: inline-block; width: .75em; height: .75em; margin-inline-end: .4em; border-radius: 50%; }
 
-.skip { position: absolute; z-index: 5; padding: var(--pico-spacing); background: var(--pico-background-color); }
+.skip { position: absolute; z-index: 5; padding: var(--pico-spacing); background: var(--pico-card-background-color); }
 .skip:not(:focus) { transform: translateY(-110%); }
 body :focus-visible:not(main) { outline: 2px solid var(--pico-contrast); outline-offset: 2px; }
 :target, [tabindex="-1"] { scroll-margin-block-start: var(--pico-spacing); }

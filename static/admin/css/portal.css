@@ -1,8 +1,11 @@
 /* Additional layouts for portal pages; Unfold supplies the theme and controls. */
 :where(a[href], button, input, select, textarea, summary, [tabindex]):focus-visible {
-    outline: 2px solid currentColor;
+    outline: 2px solid var(--color-primary-700);
     outline-offset: 2px;
 }
+.dark :focus-visible { outline-color: var(--color-primary-300); }
+fieldset.module, .related-widget-wrapper > .selector, .selector-filter input { min-inline-size: 0; }
+.portal-import .form-checkbox label { white-space: normal; }
 .portal-link, .portal-stats a, .portal-directory-groups a { text-decoration: underline; }
 .portal-link, .portal-stats a { color: var(--color-primary-700); }
 .dark :is(.portal-link, .portal-stats a) { color: var(--color-primary-300); }
@@ -27,6 +30,7 @@
 .portal-directory { display: grid; gap: 2rem; margin-block-start: 2rem; }
 .portal-directory-groups a { align-items: center; overflow-wrap: anywhere; }
 .portal-dashboard #content-related { min-inline-size: 0; align-self: start; }
+.portal-dashboard #recent-actions-module { height: auto; }
 .portal-dashboard #recent-actions-module .truncate { white-space: normal; overflow-wrap: anywhere; }
 @container (min-width: 55rem) {
     .portal-directory:has(#content-related) { grid-template-columns: minmax(0, 1fr) minmax(15rem, 28%); }
@@ -35,10 +39,10 @@
 .portal-import { --portal-column: 19rem; align-items: start; }
 .portal-section + .portal-import { margin-block-start: 2rem; }
 .portal-import-confirm { display: grid; justify-items: start; gap: .5rem; margin-block-end: .75rem; }
-.portal-scroll { max-inline-size: 100%; overflow: auto; }
+.portal-scroll { max-inline-size: 100%; overflow: auto; container-type: inline-size; }
 .portal-table { inline-size: 100%; min-inline-size: 28rem; }
 .portal-table :is(th, td) { padding: .5rem; text-align: start; vertical-align: top; overflow-wrap: anywhere; }
-.portal-review { container: portal-review / inline-size; }
+.portal-review { container-name: portal-review; }
 .portal-review-label { display: none; }
 .portal-review-warnings ul { list-style: disc; padding-inline-start: 1.25rem; }
 

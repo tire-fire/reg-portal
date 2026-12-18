@@ -22,8 +22,10 @@
     <select name="category"><option value="">All types</option>
       {% for c in categories %}<option value="{{ c.pk }}" {% if selected_category == c %}selected{% endif %}>{{ c }}</option>{% endfor %}
     </select></label>
-    <button type="submit">Filter events</button>
-    {% if selected_region or selected_category %}<a href="{% url 'event_list' %}{% if show_past %}?when=past{% endif %}">Clear filters</a>{% endif %}
+    <div class="actions">
+      <button type="submit">Filter events</button>
+      {% if selected_region or selected_category %}<a href="{% url 'event_list' %}{% if show_past %}?when=past{% endif %}">Clear filters</a>{% endif %}
+    </div>
 </form>
 
 {% querystring calendar_query as calendar_suffix %}
