@@ -8,7 +8,6 @@ variables win. Defaults are safe for local development only.
 
 import logging
 import os
-import sys
 from pathlib import Path
 
 import dj_database_url
@@ -142,9 +141,6 @@ if DATABASES["default"]["ENGINE"] == "django.db.backends.sqlite3":
     DATABASES["default"].setdefault("OPTIONS", {})["transaction_mode"] = "IMMEDIATE"
 
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
-
-# Large rosters post two fields per coach plus school, captain and member fields.
-DATA_UPLOAD_MAX_NUMBER_FIELDS = 2000
 
 
 # Authentication
@@ -402,14 +398,8 @@ STATICFILES_DIRS = [BASE_DIR / "static"]
 STATIC_ROOT = Path(env("STATIC_ROOT", BASE_DIR / "staticfiles"))
 STORAGES = {
     "default": {"BACKEND": "django.core.files.storage.FileSystemStorage"},
-    "staticfiles": {"BACKEND": "whitenoise.storage.CompressedManifestStaticFilesStorage"},
+    "staticfiles": {"BACKEND": "whitenoise.storage.CompressedStaticFilesStorage"},
 }
-
-
-# A clean checkout has no manifest. Use production asset resolution when
-# collectstatic has run and allow Django's test client to render without it.
-if sys.argv[1:2] == ["test"] and not (STATIC_ROOT / "staticfiles.json").is_file():
-    STORAGES["staticfiles"]["BACKEND"] = "django.contrib.staticfiles.storage.StaticFilesStorage"
 
 
 # Uploaded documents (resumes, media releases). Kept outside the web root and

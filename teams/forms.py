@@ -1,6 +1,7 @@
 from itertools import chain
 
 from django import forms
+from django.conf import settings
 from django.contrib.auth import password_validation
 from django.utils.html import format_html
 
@@ -12,7 +13,6 @@ from . import services
 from .models import TeamMember
 
 TEAM_MEMBER_EMAIL_MAX_LENGTH = TeamMember._meta.get_field("email").max_length
-COACH_ROW_BATCH = 10
 
 SCHOOL_REGISTERED = (
     "A team from this school is already registered this season. If you're on that team, "
@@ -20,19 +20,10 @@ SCHOOL_REGISTERED = (
 )
 
 
-def post_field_count(form):
-    """Maximum POST values from these widgets, counting each checkbox choice."""
-    return sum(
-        len(field.widget.choices) if isinstance(field.widget, forms.CheckboxSelectMultiple) else 1
-        for field in form.fields.values()
-    )
-
-
-def _restore_registration_draft(form, data):
-    """Seed an unbound form from widget values without running its validators."""
-    for name, field in form.fields.items():
-        if not isinstance(field.widget, forms.PasswordInput):
-            form.initial[name] = field.widget.value_from_datadict(data, form.files, form.add_prefix(name))
+def coach_row_capacity():
+    # Each coach posts a name and email. Reserve half the request for the
+    # captain, school, custom questions and roster, not a second team rule.
+    return settings.DATA_UPLOAD_MAX_NUMBER_FIELDS // 4
 
 
 def _check_passwords(form):
@@ -47,26 +38,6 @@ def _check_passwords(form):
         password_validation.validate_password(password)
     except forms.ValidationError as exc:
         form.add_error("password", exc)
-
-
-class _RegistrationFormSet(forms.BaseFormSet):
-    _draft_count = None
-
-    def restore_draft(self, data, *, additional=0, limit=None):
-        try:
-            submitted = min(int(data.get(f"{self.prefix}-TOTAL_FORMS", 0)), self.absolute_max)
-        except ValueError:
-            submitted = 0
-        # Keep submitted rows if limits changed; only append rows up to the current limit.
-        limit = self.max_num if limit is None else min(self.max_num, limit)
-        self._draft_count = max(submitted, min(max(self.extra, submitted) + additional, limit))
-        for form in self:
-            _restore_registration_draft(form, data)
-
-    def total_form_count(self):
-        if self._draft_count is not None:
-            return self._draft_count
-        return super().total_form_count()
 
 
 class RegistrationForm(forms.Form):

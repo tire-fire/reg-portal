@@ -1,5 +1,3 @@
-from urllib.parse import urlencode
-
 from django.core import mail
 from django.test import TestCase
 from django.urls import reverse
@@ -82,133 +80,50 @@ class StaffTeamCreationTests(TestCase):
         self.assertContains(duplicate, "Each person on the team needs a different email address.")
         self.assertFalse(Team.objects.exists())
 
-    def test_high_optional_limit_keeps_other_region_usable(self):
+        response = self.post(coach_name_2="Second Coach", coach_email_2="second@example.edu")
+        team = Team.objects.get()
+        self.assertRedirects(response, reverse("admin:teams_team_change", args=[team.pk]))
+        self.assertCountEqual([coach.email for coach in team.coaches], ["first@example.edu", "second@example.edu"])
+
+    def test_overlong_captain_coach_and_stale_coach_emails_are_field_errors(self):
         self.set_coach_rules(1, 1)
-        southwest = Region.objects.get(code="southwest")
-        RoleMapping.objects.get(group_name="circus-org-west").regions.add(southwest)
-        self.set_coach_rules(1, 500, region=southwest)
-
-        page = self.client.get(self.add_url)
-        self.assertContains(page, 'name="coach_email_10"')
-        self.assertNotContains(page, 'name="coach_email_11"')
-        self.assertNotContains(page, 'name="coach_email_500"')
-        expanded = self.post(
-            add_coach_rows="1", region=southwest.pk, school_name="", captain_email="unfinished",
-            coach_name_10="Tenth Coach", coach_email_10="tenth@example.edu",
-        )
-        self.assertContains(expanded, 'name="coach_email_20"')
-        self.assertNotContains(expanded, 'name="coach_email_21"')
-        self.assertContains(expanded, 'name="coach_email_10" value="tenth@example.edu"')
-        self.assertContains(expanded, 'name="captain_email" value="unfinished"')
-        self.assertNotContains(expanded, "This field is required.")
-        self.assertNotContains(expanded, "Enter a valid email address.")
-        self.assertFalse(Team.objects.exists())
-
-        rejected = self.post(coach_name_2="Second Coach", coach_email_2="second@example.edu")
-        self.assertContains(rejected, "A team can have at most 1 coach.")
-        self.assertFalse(Team.objects.exists())
-
-        response = self.post(**{f"coach_email_{i}": "" for i in range(2, 11)})
-        team = Team.objects.get()
-        self.assertRedirects(response, reverse("admin:teams_team_change", args=[team.pk]))
-        self.assertEqual(team.region, self.region)
-
-    def test_legacy_coach_limit_expansion_stays_under_browser_post_budget(self):
-        self.set_coach_rules(1, 1000)
-        fields = {
-            "school_city": "Portland", "school_state": "OR", "captain_is_graduate": "on",
-            "allow_same_school": "on", "csrfmiddlewaretoken": "unused",
-        }
-        for number in range(2, 991):
-            fields.update({f"coach_name_{number}": "", f"coach_email_{number}": ""})
-        fields.update(coach_name_990="Last coach", coach_email_990="last@example.edu")
-        draft = self.post(add_coach_rows="1", **fields)
-        self.assertContains(draft, "fit as many coach rows as the regional rules allow")
-        self.assertContains(draft, 'name="coach_email_990" value="last@example.edu"')
-        self.assertNotContains(draft, 'name="add_coach_rows"')
-
-        form = draft.context["form"]
-        self.assertGreater(len(form.coach_fields), 990)
-        rendered = dict.fromkeys(form.fields, "")
-        rendered.update(fields, **self.data, coach_row_limit=form.coach_row_limit)
-        response = self.client.post(
-            self.add_url, urlencode(rendered), content_type="application/x-www-form-urlencoded",
-        )
-        self.assertEqual(response.status_code, 302)
-        self.assertCountEqual(
-            [coach.email for coach in Team.objects.get().coaches], ["first@example.edu", "last@example.edu"],
-        )
-
-    def test_keeps_submitted_high_row_without_allocating_sparse_rows(self):
-        self.set_coach_rules(1, 500)
-        data = {"coach_name_500": "Last Coach", "coach_email_500": "last@example.edu"}
-        response = self.post(**data, coach_email_100000000="outside@example.edu")
-        self.assertContains(response, "The available coach fields have changed.")
-        self.assertContains(response, 'name="coach_email_500" value="last@example.edu"')
-        self.assertNotContains(response, 'name="coach_email_499"')
-        self.assertFalse(Team.objects.exists())
-
-        response = self.post(**data)
-        team = Team.objects.get()
-        self.assertRedirects(response, reverse("admin:teams_team_change", args=[team.pk]))
-        self.assertCountEqual(
-            [coach.email for coach in team.coaches], ["first@example.edu", "last@example.edu"],
-        )
-
-    def test_overlong_captain_coach_and_extra_coach_emails_are_field_errors(self):
-        self.set_coach_rules(1, 500)
         response = self.post(
             captain_email=OVERLONG_TEAM_EMAIL,
             coach_email=OVERLONG_TEAM_EMAIL,
-            coach_name_11="Extra Coach",
-            coach_email_11=OVERLONG_TEAM_EMAIL,
+            coach_name_2="Extra Coach",
+            coach_email_2=OVERLONG_TEAM_EMAIL,
         )
-        for field in ("captain_email", "coach_email", "coach_email_11"):
+        for field in ("captain_email", "coach_email", "coach_email_2"):
             self.assertFormError(
                 response.context["form"], field, "Ensure this value has at most 254 characters (it has 255).",
             )
         self.assertFalse(Team.objects.exists())
 
-    def test_stale_second_row_survives_over_limit_retry_and_can_be_the_only_coach(self):
+    def test_region_limit_applies_even_when_another_region_allows_more_coaches(self):
         self.set_coach_rules(1, 1)
-        second_coach = {"coach_name_2": "Second Coach", "coach_email_2": "second@example.edu"}
-        response = self.post(**second_coach)
+        southwest = Region.objects.get(code="southwest")
+        RoleMapping.objects.get(group_name="circus-org-west").regions.add(southwest)
+        self.set_coach_rules(1, 2, region=southwest)
+        second = {"coach_name_2": "Second Coach", "coach_email_2": "second@example.edu"}
+        self.assertContains(self.client.get(self.add_url), 'name="coach_email_2"')
+        self.set_coach_rules(1, 1, region=southwest)
+        response = self.post(**second)
         self.assertContains(response, "A team can have at most 1 coach.")
-        self.assertContains(response, 'name="coach_name_2" value="Second Coach"')
         self.assertContains(response, 'name="coach_email_2" value="second@example.edu"')
         self.assertFalse(Team.objects.exists())
-
-        response = self.post(coach_name="", coach_email="", **second_coach)
+        response = self.post(coach_name="", coach_email="", **second)
         team = Team.objects.get()
         self.assertRedirects(response, reverse("admin:teams_team_change", args=[team.pk]))
-        self.assertEqual([(coach.full_name, coach.email) for coach in team.coaches], [
-            ("Second Coach", "second@example.edu"),
-        ])
+        self.assertEqual([coach.email for coach in team.coaches], ["second@example.edu"])
 
-    def test_stale_high_row_survives_with_signed_bound_but_rejects_tampering(self):
-        self.set_coach_rules(1, 500)
-        high_coach = {"coach_name_500": "Last Coach", "coach_email_500": "last@example.edu"}
-        draft = self.post(add_coach_rows="1", **high_coach)
-        token = draft.context["form"].coach_row_limit
-        self.assertContains(draft, f'name="coach_row_limit" value="{token}"')
-        self.set_coach_rules(1, 1)
-
-        forged = self.post(coach_row_limit=f"{token}x", **high_coach)
-        self.assertContains(forged, "The available coach fields have changed.")
-        self.assertNotContains(forged, 'name="coach_email_500"')
-
-        retry = self.post(coach_row_limit=token, **high_coach)
-        self.assertContains(retry, "A team can have at most 1 coach.")
-        self.assertContains(retry, 'name="coach_email_500" value="last@example.edu"')
-        self.assertNotContains(retry, 'name="coach_email_499"')
-        self.assertFalse(Team.objects.exists())
-
-        token = retry.context["form"].coach_row_limit
-        self.assertContains(retry, f'name="coach_row_limit" value="{token}"')
-        response = self.post(coach_name="", coach_email="", coach_row_limit=token, **high_coach)
+    def test_creates_a_team_without_coaches_when_region_does_not_allow_them(self):
+        self.set_coach_rules(0, 0)
+        self.assertNotContains(self.client.get(self.add_url), 'name="coach_email"')
+        data = {key: value for key, value in self.data.items() if not key.startswith("coach_")}
+        response = self.client.post(self.add_url, data)
         team = Team.objects.get()
         self.assertRedirects(response, reverse("admin:teams_team_change", args=[team.pk]))
-        self.assertEqual([coach.email for coach in team.coaches], ["last@example.edu"])
+        self.assertEqual(list(team.coaches), [])
 
     def test_add_get_and_post_explain_no_current_season(self):
         Season.objects.filter(pk=self.season.pk).update(is_current=False)

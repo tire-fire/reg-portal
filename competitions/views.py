@@ -85,19 +85,16 @@ def team_detail(request, team_id, pk):
     now = timezone.now()
     can_submit, window_message = services.can_submit(request.user, competition, team, now=now)
     is_team = bool(team_services.member_role_for(request.user, team))
-    failed_form = failed_slot = None
+    failed_form = failed_slot = denied = None
     if request.method == "POST":
         if not can_submit:
             raise PermissionDenied
         failed_form = SubmissionForm(request.POST, request.FILES, competition=competition, is_team=is_team)
-        valid = failed_form.is_valid()
-        data = failed_form.cleaned_data
-        failed_slot = data.get("slot")
-        denied = None
-        if valid:
+        if failed_form.is_valid():
+            data = failed_form.cleaned_data
             ai_used = {"yes": True, "no": False}.get(data.get("ai_used"))
             try:
-                submission = services.submit(competition, team, failed_slot, data["file"], actor=request.user,
+                submission = services.submit(competition, team, data["slot"], data["file"], actor=request.user,
                                              ai_used=ai_used, ai_description=data.get("ai_description", ""), now=now)
             except services.TeamDeleted as exc:
                 messages.error(request, exc.messages[0])
@@ -107,17 +104,16 @@ def team_detail(request, team_id, pk):
             except PermissionDenied as exc:
                 denied = str(exc)
             else:
-                if submission.is_current:
-                    result = "This was the current submission when saved."
-                else:
-                    result = "This upload was saved in history only. A newer upload was already current."
+                result = ("This was the current submission when saved." if submission.is_current else
+                          "This upload was saved in history only. A newer upload was already current.")
                 if submission.is_late:
                     result += " This upload arrived after the deadline and is marked late."
                     if competition.late_policy == Competition.LatePolicy.PENALTY:
                         result += f" {competition.late_penalty}"
-                messages.success(request, f"Uploaded {failed_slot.name}: {submission.original_name}. {result}")
+                messages.success(request, f"Uploaded {submission.slot.name}: {submission.original_name}. {result}")
                 return redirect("competitions:team_detail", team.team_id, competition.pk)
 
+        failed_slot = failed_form.cleaned_data.get("slot")
         # A failed upload can be retried only if the user still has access now.
         try:
             team = load_team(team_id)
@@ -143,6 +139,8 @@ def team_detail(request, team_id, pk):
         if not any(s.slot == failed_slot for s in statuses):
             failed_slot = None
             upload_error = services.SLOT_REMOVED_MESSAGE
+        elif "ai_used" in failed_form.fields and not (is_team and competition.require_ai_disclosure):
+            messages.info(request, "AI disclosure is no longer required for this upload.")
     elif failed_form is not None:
         upload_error = ("Choose a submission item on this page and select your file again." if statuses
                         else "There are no submission items available.")

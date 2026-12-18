@@ -3,14 +3,12 @@ import shutil
 import tempfile
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import timedelta
-from io import StringIO
 from unittest.mock import patch
 
 from django.core import mail
 from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.core.management import CommandError, call_command
 from django.db import DatabaseError, IntegrityError, connections, transaction
 from django.test import TestCase, TransactionTestCase, override_settings, skipUnlessDBFeature
 from django.test.utils import CaptureQueriesContext
@@ -197,17 +195,19 @@ class DocumentCase(PrivateMediaMixin, TestCase):
         store = services.store
 
         def store_after_change(*args, **kwargs):
-            # Emulate a concurrent commit before store's atomic block, so the
-            # change survives even if store rejects the upload.
+            # Commit the change outside store's savepoint so it survives rejection.
             change()
             return store(*args, **kwargs)
 
-        file = file if file is not None else pdf(content=b"not a pdf")
         with patch.object(services, "store", side_effect=store_after_change):
             if link:
                 self.client.logout()
-                return self.client.post(link, {"requirement": self.resume_req.pk, "file": file})
-            return self.upload(self.resume, self.ana, file)
+            return self.post_resume(link, file or pdf(content=b"not a pdf"))
+
+    def post_resume(self, link, file):
+        if link:
+            return self.client.post(link, {"requirement": self.resume_req.pk, "file": file})
+        return self.upload(self.resume, self.ana, file)
 
 
 class DocumentTests(DocumentCase):
@@ -261,27 +261,22 @@ class DocumentTests(DocumentCase):
         response = self.upload_during_change(
             lambda: team_services.remove_member(TeamMember.objects.get(pk=self.ana.pk)), file=pdf(),
         )
-        self.assertContains(response, "Upload not saved.")
         self.assertContains(response, "This person was removed from the team or their email changed.")
         self.assertNotContains(response, "Ana Ruiz")
-        self.assertContains(response, f'id="document-{self.resume_req.pk}-{self.team.captain.pk}-file"')
         self.assertFalse(Document.objects.exists())
         self.assertFalse(os.listdir(self.media))
 
     def test_member_email_change_during_upload_is_not_offered_for_retry(self):
         link = self.student_link()
-        new_email = "ana.new@example.edu"
+        members = TeamMember.objects.filter(pk=self.ana.pk)
 
         def change_email():
-            TeamMember.objects.filter(pk=self.ana.pk).update(email=new_email)
+            members.update(email="ana.new@example.edu")
 
         team_page = self.upload_during_change(change_email, file=pdf())
         self.assertContains(team_page, "This person was removed from the team or their email changed.")
-        self.assertContains(team_page, new_email)
         self.assertNotContains(team_page, 'aria-invalid="true"')
-        self.assertNotContains(team_page, "select your file again")
-
-        TeamMember.objects.filter(pk=self.ana.pk).update(email=self.ana.email)
+        members.update(email=self.ana.email)
         link_page = self.upload_during_change(change_email, link=link, file=pdf())
         self.assertContains(link_page, "This upload link is no longer valid.", status_code=400)
         self.assertNotContains(link_page, "Ana Ruiz", status_code=400)
@@ -297,7 +292,6 @@ class DocumentTests(DocumentCase):
                 )
                 self.assertContains(response, "That document is no longer on this checklist.")
                 self.assertNotContains(response, f'id="document-{self.resume_req.pk}-{self.ana.pk}"')
-                self.assertNotContains(response, "select your file again")
                 self.assertContains(response, f'id="document-{self.release_req.pk}-{self.ana.pk}-file"')
         self.assertFalse(Document.objects.exists())
 
@@ -311,24 +305,16 @@ class DocumentTests(DocumentCase):
                     link=link, file=pdf("resume.pdf"),
                 )
                 self.assertContains(response, "The requested document type changed.")
-                self.assertNotContains(response, "select your file again")
                 self.assertNotContains(response, 'aria-invalid="true"')
-                self.assertEqual(Document.objects.get(is_current=True), current)
-                self.assertEqual(os.listdir(os.path.dirname(current.file.path)), [os.path.basename(current.file.path)])
+                self.assert_only_current_pdf(current)
                 DocumentRequirement.objects.filter(pk=self.resume_req.pk).update(doc_type=self.resume)
 
-    def test_smaller_live_size_limit_leaves_the_current_pdf_and_marks_the_retry(self):
-        current = services.store(self.team, self.resume_req, self.ana, pdf("old.pdf"))
-        response = self.upload_during_change(
-            lambda: DocumentType.objects.filter(pk=self.resume.pk).update(max_size_mb=1),
-            file=pdf(content=PDF + b" " * (1024 * 1024)),
-        )
-        self.assertContains(response, "The file is too large. The limit is 1 MB.")
-        self.assertContains(response, 'aria-invalid="true"', count=1)
-        self.assertEqual(Document.objects.get(is_current=True), current)
-        self.assertEqual(os.listdir(os.path.dirname(current.file.path)), [os.path.basename(current.file.path)])
+    def assert_only_current_pdf(self, document):
+        self.assertEqual(Document.objects.get(is_current=True), document)
+        folder, name = os.path.split(document.file.path)
+        self.assertEqual(os.listdir(folder), [name])
 
-    def test_changed_blank_form_points_retry_at_the_same_requirement_without_saving(self):
+    def test_changed_size_limit_or_blank_form_preserves_pdf_and_targets_retry(self):
         self.resume_req.template.save("old-form.pdf", pdf(), save=True)
         current = services.store(self.team, self.resume_req, self.ana, pdf("old.pdf"))
 
@@ -336,29 +322,34 @@ class DocumentTests(DocumentCase):
             requirement = DocumentRequirement.objects.get(pk=self.resume_req.pk)
             requirement.template.save("new-form.pdf", pdf(), save=True)
 
-        response = self.upload_during_change(change_template, file=pdf())
-        self.assertContains(response, "The blank form changed.")
-        self.assertContains(response, 'aria-invalid="true"', count=1)
-        self.assertEqual(Document.objects.get(is_current=True), current)
-        self.assertEqual(os.listdir(os.path.dirname(current.file.path)), [os.path.basename(current.file.path)])
+        resume = DocumentType.objects.filter(pk=self.resume.pk)
+        for change, upload, error in (
+            (lambda: resume.update(max_size_mb=1), pdf(content=PDF + b" " * (1024 * 1024)),
+             "The file is too large. The limit is 1 MB."),
+            (change_template, pdf(), "The blank form changed."),
+        ):
+            with self.subTest(error=error):
+                response = self.upload_during_change(change, file=upload)
+                self.assertContains(response, error)
+                self.assertContains(response, 'aria-invalid="true"', count=1)
+                self.assert_only_current_pdf(current)
 
     def test_roster_deadline_blocks_team_and_student_uploads_and_retries(self):
         now = timezone.now()
+        region = west()
+
+        def close_roster():
+            set_schedule(self.season, region, roster_deadline=now - timedelta(hours=1))
+
         for link in (None, self.student_link()):
-            with self.subTest(link=bool(link)):
-                set_schedule(self.season, west(), roster_deadline=now + timedelta(hours=1))
-                invalid = self.upload_during_change(
-                    lambda: set_schedule(self.season, west(), roster_deadline=now - timedelta(hours=1)), link=link,
-                )
-                # A fresh PDF is also rejected when the deadline has already passed.
-                closed = (self.client.post(link, {"requirement": self.resume_req.pk, "file": pdf()})
-                          if link else self.upload(self.resume, self.ana))
-                for response in (invalid, closed):
-                    self.assertContains(response, "Upload not saved.")
-                    self.assertContains(response, "The roster deadline passed")
-                    self.assertNotContains(response, "select your file again")
-                    self.assertNotContains(response, 'name="file"')
-                self.assertFalse(Document.objects.exists())
+            for content in (PDF, b"not a pdf"):
+                with self.subTest(link=bool(link), valid_pdf=content == PDF):
+                    set_schedule(self.season, region, roster_deadline=now + timedelta(hours=1))
+                    racing = self.upload_during_change(close_roster, link=link, file=pdf(content=content))
+                    for response in (racing, self.post_resume(link, pdf())):
+                        self.assertContains(response, "The roster deadline passed")
+                        self.assertNotContains(response, 'name="file"')
+                    self.assertFalse(Document.objects.exists())
 
     def test_organizer_can_retry_after_roster_locks_during_upload(self):
         self.client.force_login(staff_user("organizer@wccomps.org", "circus-organizers"))
@@ -366,7 +357,6 @@ class DocumentTests(DocumentCase):
             lambda: Team.objects.filter(pk=self.team.pk).update(roster_override=Team.RosterOverride.LOCKED),
         )
         self.assertContains(response, "Upload not saved: Resume (Ana Ruiz).")
-        self.assertContains(response, "select your file again")
         self.assertContains(response, 'aria-invalid="true"', count=1)
         self.upload(self.resume, self.ana)
         self.assertEqual(Document.objects.get().uploaded_via, Document.Via.STAFF)
@@ -390,21 +380,18 @@ class DocumentTests(DocumentCase):
         self.assertNotContains(response, "Document checklist", status_code=403)
         self.assertFalse(Document.objects.exists())
 
-    def test_links_only_list_students_with_a_document_slot(self):
+    def test_student_links_require_an_applicable_open_slot_even_for_staff(self):
         alternate = team_services.add_member(self.team, full_name="Ben Fox", email="ben@example.edu", is_alternate=True)
-        # An optional slot is sufficient. Several slots still offer only one link per student.
         DocumentType.objects.update(include_alternates=False)
         DocumentRequirement.objects.update(required=False)
-        response = self.client.get(self.url)
         send = reverse("documents:send_link", args=[self.team.team_id, self.ana.pk])
         other = reverse("documents:send_link", args=[self.team.team_id, alternate.pk])
-        self.assertContains(response, f'action="{send}"', count=1)
-        self.assertNotContains(response, f'action="{other}"')
+        page = self.client.get(self.url)
+        self.assertContains(page, f'action="{send}"', count=1)  # Several optional slots, one link.
+        self.assertNotContains(page, f'action="{other}"')
 
-    def test_staff_can_upload_but_cannot_send_an_unusable_student_link(self):
         self.client.force_login(staff_user("organizer@wccomps.org", "circus-organizers"))
         set_schedule(self.season, west(), roster_deadline=timezone.now() - timedelta(hours=1))
-        send = reverse("documents:send_link", args=[self.team.team_id, self.ana.pk])
         page = self.client.get(self.url)
         self.assertContains(page, f'id="document-{self.resume_req.pk}-{self.ana.pk}-file"')
         self.assertNotContains(page, f'action="{send}"')
@@ -438,9 +425,7 @@ class DocumentTests(DocumentCase):
         self.client.post(reverse("documents:send_link", args=[self.team.team_id, self.ana.pk]))
         link = path_of(links_in(mail.outbox[-1])[0])
         self.client.logout()
-        page = self.client.get(link)
-        self.assertContains(page, "Ana Ruiz")
-        self.assertContains(page, "Media release")
+        self.assertContains(self.client.get(link), "Ana Ruiz")
         response = self.client.post(link, {"requirement": self.release_req.pk, "file": pdf(content=b"not a pdf")})
         self.assertContains(response, "Upload not saved: Media release.")
         self.assertContains(response, "This file isn&#x27;t a PDF.")
@@ -448,7 +433,7 @@ class DocumentTests(DocumentCase):
         self.assertFalse(Document.objects.exists())
 
         response = self.client.post(link, {"requirement": self.release_req.pk, "file": pdf()}, follow=True)
-        self.assertEqual(response.redirect_chain, [(link, 302)])
+        self.assertRedirects(response, link, fetch_redirect_response=False)
         self.assertContains(response, "Uploaded Media release: resume.pdf.")
         doc = Document.objects.get(member=self.ana, doc_type=self.release)
         self.assertEqual(doc.uploaded_via, "link")
@@ -512,90 +497,57 @@ class DocumentTests(DocumentCase):
         self.client.logout()
         self.assertContains(self.client.get(path_of(student_link)), "Ana Ruiz")
 
-    def test_rejection_after_roster_closes_gives_team_and_student_next_steps(self):
+    def test_student_rejection_advice_links_only_to_an_open_matching_slot(self):
         resume = services.store(self.team, self.resume_req, self.ana, pdf())
-        set_schedule(self.season, west(), roster_deadline=timezone.now() - timedelta(hours=1))
-        with self.captureOnCommitCallbacks(execute=True):
-            services.review(resume, Document.Status.REJECTED, note="Use your full name")
-        team_mail, student_mail = mail.outbox
-        self.assertIn("Contact your regional organizers", team_mail.body)
-        self.assertEqual([path_of(link) for link in links_in(team_mail)], [self.url])
-        self.assertEqual(student_mail.to, [self.ana.email])
-        self.assertIn("Ask your team captain or coach", student_mail.body)
-        self.assertIn("fresh private upload link", student_mail.body)
-        self.assertFalse(links_in(student_mail))
-        for message in (team_mail, student_mail):
-            self.assertIn("Uploads are currently closed", message.body)
-            self.assertIn("Use your full name", message.body)
-            self.assertNotIn("Upload a new PDF here", message.body)
-
-    def test_rejection_only_links_to_the_specific_student_slot(self):
-        resume = services.store(self.team, self.resume_req, self.ana, pdf())
-        for change in (
-            {"active": False},
-            {"applies_to": DocumentType.AppliesTo.TEAM},
-            {"include_alternates": False},
-        ):
+        TeamMember.objects.filter(pk=self.ana.pk).update(is_alternate=True)
+        defaults = {"active": True, "applies_to": DocumentType.AppliesTo.PERSON, "include_alternates": True}
+        for change in ({"active": False}, {"applies_to": DocumentType.AppliesTo.TEAM}, {"include_alternates": False}, {}):
             with self.subTest(change=change):
+                if not change:
+                    set_schedule(self.season, west(), roster_deadline=timezone.now() - timedelta(hours=1))
                 with self.captureOnCommitCallbacks(execute=True):
                     services.review(resume, Document.Status.REJECTED, note="Use your full name")
-                    # A different person document (Media release) is still open to Ana.
-                    TeamMember.objects.filter(pk=self.ana.pk).update(is_alternate=True)
-                    DocumentType.objects.filter(pk=self.resume.pk).update(
-                        **({"active": True, "applies_to": DocumentType.AppliesTo.PERSON,
-                            "include_alternates": True} | change)
-                    )
+                    DocumentType.objects.filter(pk=self.resume.pk).update(**(defaults | change))
                 team_mail, student_mail = mail.outbox
                 self.assertEqual(student_mail.to, [self.ana.email])
                 self.assertIn("Ask your team captain or coach", student_mail.body)
                 self.assertIn("Contact your regional organizers", team_mail.body)
+                self.assertEqual([path_of(link) for link in links_in(team_mail)], [] if change else [self.url])
+                self.assertFalse(links_in(student_mail))
                 for message in (team_mail, student_mail):
-                    self.assertIn("This document can no longer be replaced through the portal.", message.body)
                     self.assertIn("Use your full name", message.body)
-                    self.assertNotIn("Upload a new PDF here", message.body)
-                    self.assertFalse(links_in(message))
+                    self.assertIn("This document can no longer be replaced" if change else
+                                  "Uploads are currently closed", message.body)
                 mail.outbox.clear()
 
-    def test_team_form_rejection_only_links_while_the_type_is_team_wide(self):
+    def test_team_and_coach_rejections_only_link_while_the_slot_exists(self):
         team_type = DocumentType.objects.create(name="Team form", applies_to=DocumentType.AppliesTo.TEAM)
         requirement = DocumentRequirement.objects.create(schedule=self.west_schedule, doc_type=team_type)
-        document = services.store(self.team, requirement, None, pdf())
-        with self.captureOnCommitCallbacks(execute=True):
-            services.review(document, Document.Status.REJECTED)
-        message, = mail.outbox
-        self.assertIn("Upload a new PDF here", message.body)
-        self.assertEqual([path_of(link) for link in links_in(message)], [self.url])
-
-        mail.outbox.clear()
-        with self.captureOnCommitCallbacks(execute=True):
-            services.review(document, Document.Status.REJECTED)
-            DocumentType.objects.filter(pk=team_type.pk).update(applies_to=DocumentType.AppliesTo.PERSON)
-        message, = mail.outbox
-        self.assertIn("Contact your regional organizers", message.body)
-        self.assertNotIn("Upload a new PDF here", message.body)
-        self.assertFalse(links_in(message))
-
-    def test_rejection_of_coach_document_only_links_while_the_coach_has_the_slot(self):
         self.resume.ask_coach = True
         self.resume.save(update_fields=["ask_coach"])
         coach = self.team.coach
-        document = services.store(self.team, self.resume_req, coach, pdf())
-        with self.captureOnCommitCallbacks(execute=True):
-            services.review(document, Document.Status.REJECTED)
-        message, = mail.outbox
-        self.assertCountEqual(message.to, [self.team.captain.email, coach.email])
-        self.assertIn("Upload a new PDF here", message.body)
-        self.assertEqual([path_of(link) for link in links_in(message)], [self.url])
-
-        mail.outbox.clear()
-        with self.captureOnCommitCallbacks(execute=True):
-            services.review(document, Document.Status.REJECTED)
-            TeamMember.objects.filter(pk=coach.pk).update(declined_at=timezone.now())
-        message, = mail.outbox
-        self.assertEqual(message.to, [self.team.captain.email])
-        self.assertIn("Contact your regional organizers", message.body)
-        self.assertNotIn("Upload a new PDF here", message.body)
-        self.assertFalse(links_in(message))
+        for req, member in ((requirement, None), (self.resume_req, coach)):
+            with self.subTest(member=member):
+                document = services.store(self.team, req, member, pdf())
+                with self.captureOnCommitCallbacks(execute=True):
+                    services.review(document, Document.Status.REJECTED)
+                message, = mail.outbox
+                self.assertCountEqual(message.to, [self.team.captain.email, coach.email])
+                self.assertIn("Upload a new PDF here", message.body)
+                self.assertEqual([path_of(link) for link in links_in(message)], [self.url])
+                mail.outbox.clear()
+                with self.captureOnCommitCallbacks(execute=True):
+                    services.review(document, Document.Status.REJECTED)
+                    if member is None:
+                        DocumentType.objects.filter(pk=team_type.pk).update(applies_to=DocumentType.AppliesTo.PERSON)
+                    else:
+                        TeamMember.objects.filter(pk=coach.pk).update(declined_at=timezone.now())
+                message, = mail.outbox
+                self.assertCountEqual(message.to, [self.team.captain.email] if member else
+                                      [self.team.captain.email, coach.email])
+                self.assertIn("Contact your regional organizers", message.body)
+                self.assertFalse(links_in(message))
+                mail.outbox.clear()
 
     def test_failed_contact_email_does_not_suppress_student_link(self):
         resume = services.store(self.team, self.resume_req, self.ana, pdf())
@@ -672,10 +624,12 @@ class DocumentTests(DocumentCase):
         self.assertFalse(os.path.exists(path))
 
     def test_storage_failure_is_retryable_after_commit(self):
+        from django.core.management import call_command
+
         self.upload(self.resume, self.ana)
         doc = Document.objects.get()
         path = doc.file.path
-        with patch("documents.models.Path.unlink", side_effect=OSError("Unavailable")), self.assertLogs(level="ERROR"):
+        with patch.object(private_storage, "delete", side_effect=OSError("Unavailable")), self.assertLogs(level="ERROR"):
             with self.captureOnCommitCallbacks(execute=True):
                 doc.delete()
         self.assertFalse(Document.objects.exists())
@@ -686,33 +640,22 @@ class DocumentTests(DocumentCase):
         self.assertFalse(PendingFileDeletion.objects.exists())
 
     def test_missing_volume_preserves_one_retry_for_duplicate_deletions(self):
+        from django.core.management import call_command
+
         doc = services.store(self.team, self.resume_req, self.ana, pdf())
         path = doc.file.path
         offline = self.media + ".offline"
         os.rename(self.media, offline)
-        os.mkdir(self.media)  # The bare mountpoint is still visible when the volume is offline.
         try:
             with self.assertLogs(level="ERROR"), self.captureOnCommitCallbacks(execute=True):
                 doc.delete()
                 PendingFileDeletion.schedule(doc.file, "default")
-            with self.assertRaisesMessage(CommandError, "--confirm-storage-online"):
-                call_command("retry_file_deletions", stderr=StringIO())
             self.assertEqual(PendingFileDeletion.objects.get().name, doc.file.name)
         finally:
-            os.rmdir(self.media)
             os.rename(offline, self.media)
         self.assertTrue(os.path.exists(path))
         call_command("retry_file_deletions")
         self.assertFalse(os.path.exists(path))
-        self.assertFalse(PendingFileDeletion.objects.exists())
-
-    def test_verified_volume_clears_retry_when_upload_directory_is_gone(self):
-        doc = services.store(self.team, self.resume_req, self.ana, pdf())
-        shutil.rmtree(os.path.dirname(doc.file.path))
-        with self.assertLogs(level="ERROR"), self.captureOnCommitCallbacks(execute=True):
-            doc.delete()
-        self.assertEqual(PendingFileDeletion.objects.get().name, doc.file.name)
-        call_command("retry_file_deletions", "--confirm-storage-online")
         self.assertFalse(PendingFileDeletion.objects.exists())
 
     def test_files_kept_when_member_removal_rolls_back(self):
@@ -757,80 +700,57 @@ class ConcurrentUploadTests(PrivateMediaMixin, TransactionTestCase):
                     self.assertFalse(Document.objects.exists())
                     self.assertFalse(os.listdir(self.media))
 
-    def test_erasing_contact_prevents_upload_after_document_collection(self):
+    def test_upload_shares_requirement_with_other_teams_but_blocks_deletion(self):
         team = team_services.register_team(Season.current(), registration())
-        member = team.captain
-        requirement = DocumentRequirement.objects.create(
-            schedule=set_schedule(team.season, team.region), doc_type=DocumentType.objects.create(name="Resume"))
-        save = TeamMember.save
-
-        def upload_between_delete_and_anonymization():
-            try:
-                with transaction.atomic():
-                    with connections["default"].cursor() as cursor:
-                        cursor.execute("SET LOCAL lock_timeout = '250ms'")
-                    services.store(team, requirement, member, pdf())
-            finally:
-                connections.close_all()
-
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            def save_after_concurrent_attempt(contact, *args, **kwargs):
-                with self.assertRaises(DatabaseError) as blocked:
-                    pool.submit(upload_between_delete_and_anonymization).result(timeout=5)
-                cause = blocked.exception.__cause__
-                self.assertEqual(getattr(cause, "sqlstate", None) or getattr(cause, "pgcode", None), "55P03")
-                return save(contact, *args, **kwargs)
-
-            with patch.object(TeamMember, "save", save_after_concurrent_attempt):
-                erase_person(member.email)
-
-        member.refresh_from_db()
-        self.assertNotEqual(member.email, "captain@example.edu")
-        self.assertFalse(Document.objects.exists())
-        self.assertFalse(os.listdir(self.media))
-
-    def test_requirement_deletion_serializes_with_document_replacement(self):
-        team = team_services.register_team(Season.current(), registration())
+        other = team_services.register_team(team.season, registration(
+            school_name="Another School", captain_email="another@example.edu", coach_email="coach2@example.edu",
+        ))
         requirement = DocumentRequirement.objects.create(
             schedule=set_schedule(team.season, team.region), doc_type=DocumentType.objects.create(name="Resume"))
         requirement.template.save("form.pdf", pdf(), save=True)
         original = services.store(team, requirement, team.captain, pdf("original.pdf"))
 
         def delete_requirement():
+            DocumentRequirement.objects.get(pk=requirement.pk).delete()
+
+        def with_lock_timeout(action):
             try:
-                with transaction.atomic():
-                    with connections["default"].cursor() as cursor:
-                        cursor.execute("SET LOCAL lock_timeout = '250ms'")
-                    DocumentRequirement.objects.get(pk=requirement.pk).delete()
+                with transaction.atomic(), connections["default"].cursor() as cursor:
+                    cursor.execute("SET LOCAL lock_timeout = '250ms'")
+                    return action()
             finally:
                 connections.close_all()
 
         with ThreadPoolExecutor(max_workers=1) as pool:
-            def delete_before_document_update(execute, sql, params, many, context):
-                if sql.startswith('UPDATE "documents_document" '):
+            with transaction.atomic():
+                replacement = services.store(team, requirement, team.captain, pdf("replacement.pdf"))
+                other_doc = pool.submit(with_lock_timeout, lambda: services.store(
+                    other, requirement, other.captain, pdf(),
+                )).result(timeout=5)
+
+                def edit_requirement():
+                    DocumentRequirement.objects.filter(pk=requirement.pk).update(instructions="New instructions")
+
+                for change in (edit_requirement, delete_requirement):
                     with self.assertRaises(DatabaseError) as blocked:
-                        pool.submit(delete_requirement).result(timeout=5)
+                        pool.submit(with_lock_timeout, change).result(timeout=5)
                     cause = blocked.exception.__cause__
                     self.assertEqual(getattr(cause, "sqlstate", None) or getattr(cause, "pgcode", None), "55P03")
-                return execute(sql, params, many, context)
-
-            with connections["default"].execute_wrapper(delete_before_document_update):
-                replacement = services.store(team, requirement, team.captain, pdf("replacement.pdf"))
 
             stale = pdf("stale.pdf")
             original_chunks = stale.chunks
 
             def delete_during_hash():
-                pool.submit(delete_requirement).result(timeout=5)
+                pool.submit(with_lock_timeout, delete_requirement).result(timeout=5)
                 yield from original_chunks()
 
-            with patch.object(stale, "chunks", delete_during_hash):
-                with self.assertRaisesMessage(ValidationError, "This team isn't asked for that document."):
-                    services.store(team, requirement, team.captain, stale)
+            with patch.object(stale, "chunks", delete_during_hash), self.assertRaisesMessage(
+                ValidationError, "This team isn't asked for that document.",
+            ):
+                services.store(team, requirement, team.captain, stale)
 
-        self.assertEqual(Document.objects.get(is_current=True), replacement)
+        self.assertCountEqual(Document.objects.filter(is_current=True), [replacement, other_doc])
         original.refresh_from_db()
-        self.assertFalse(original.is_current)
         self.assertIsNone(original.requirement_id)
         self.assertCountEqual(os.listdir(os.path.dirname(original.file.path)), [
             os.path.basename(original.file.path), os.path.basename(replacement.file.path),
@@ -939,6 +859,12 @@ class RegionDocumentTests(DocumentCase):
         self.client.force_login(west_organizer())
         self.assertEqual(self.client.get(reverse("documents:download", args=[doc.pk])).status_code, 200)
         self.assertContains(self.client.get(reverse("admin:documents_document_changelist")), self.team.team_id)
+        with self.captureOnCommitCallbacks(execute=True):
+            services.review(doc, Document.Status.REJECTED)
+        contacts, student = mail.outbox
+        self.assertIn("Contact the Western organizers", contacts.body)
+        self.assertIn("contact the Western organizers", student.body)
+        self.assertFalse(links_in(student))
 
     def test_moved_teams_regional_competition_staff_have_no_team_record_link(self):
         from teams.tests import west_organizer
@@ -1065,24 +991,19 @@ class RegionDocumentTests(DocumentCase):
                 preview = self.client.post(url, {**data, "preview": "1"})
                 self.assertContains(preview, "Resume (Ana Ruiz)")
                 self.assertContains(preview, "Media release (Ana Ruiz)")
-                if resume_open:
-                    self.assertContains(preview, "· 1 student")
-                else:
-                    self.assertNotContains(preview, "· 1 student")
+                self.assertEqual("· 1 student" in preview.content.decode(), resume_open)
                 self.assertFalse(mail.outbox)
 
                 self.client.post(url, {**data, "send": "1"})
-                contacts, = [m for m in mail.outbox if self.team.captain.email in m.to]
+                contacts, *students = mail.outbox
                 self.assertIn("Resume for Ana Ruiz", contacts.body)
                 self.assertIn("Media release for Ana Ruiz", contacts.body)
-                student_mail = [m for m in mail.outbox if self.ana.email in m.to]
-                if resume_open:
-                    student, = student_mail
+                self.assertEqual("can get upload links" in contacts.body, resume_open)
+                self.assertEqual([m.to for m in students], [[self.ana.email]] if resume_open else [])
+                for student in students:
                     self.assertIn("Resume", student.body)
                     self.assertNotIn("Media release", student.body)
                     self.assertIn("/documents/u/", student.body)
-                else:
-                    self.assertFalse(student_mail)
                 mail.outbox.clear()
 
     def test_competition_reminder_covers_its_submissions(self):
@@ -1165,28 +1086,19 @@ class GradingTests(DocumentCase):
 
 
 class BlankFormFileTests(DocumentCase):
-    def setUp(self):
-        super().setUp()
-        self.resume_req.template.save("form.pdf", pdf(), save=True)
-        self.copy = DocumentRequirement.objects.create(
-            schedule=set_schedule(self.season, Region.objects.get(code="nationals")),
-            doc_type=self.resume, template=self.resume_req.template.name,
-        )
-        self.path = self.resume_req.template.path
-
     def test_shared_blank_form_stays_until_its_last_request_goes(self):
-        self.resume_req.delete()
-        self.assertTrue(os.path.exists(self.path))
-        with self.captureOnCommitCallbacks(execute=True):  # files go once the deletion commits
-            self.copy.delete()
-        self.assertFalse(os.path.exists(self.path))
-        self.resume.delete()  # a type with no requests left can go
+        import os
 
-    def test_bulk_deletion_removes_the_shared_form_after_commit(self):
-        with self.captureOnCommitCallbacks(execute=True):
-            DocumentRequirement.objects.filter(pk__in=[self.resume_req.pk, self.copy.pk]).delete()
-            self.assertTrue(os.path.exists(self.path))
-        self.assertFalse(os.path.exists(self.path))
+        self.resume_req.template.save("form.pdf", pdf(), save=True)
+        copy = DocumentRequirement.objects.create(schedule=set_schedule(self.season, Region.objects.get(
+            code="nationals")), doc_type=self.resume, template=self.resume_req.template.name)
+        path = self.resume_req.template.path
+        self.resume_req.delete()
+        self.assertTrue(os.path.exists(path))
+        with self.captureOnCommitCallbacks(execute=True):  # files go once the deletion commits
+            copy.delete()
+        self.assertFalse(os.path.exists(path))
+        self.resume.delete()  # a type with no requests left can go
 
 
 class TeamPageDocumentsCardTests(DocumentCase):

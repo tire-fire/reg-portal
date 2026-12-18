@@ -1,6 +1,5 @@
 import nh3
 from django import forms as django_forms
-from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth import get_user_model, login
 from django.contrib.auth.decorators import login_required
@@ -22,7 +21,6 @@ from documents import services as document_services
 from . import services
 from .forms import (
     AcceptInviteForm,
-    COACH_ROW_BATCH,
     CoachForm,
     MemberForm,
     RegistrationCoachForm,
@@ -30,10 +28,8 @@ from .forms import (
     SCHOOL_REGISTERED,
     RequiredMemberForm,
     TeamDetailsForm,
-    _RegistrationFormSet,
-    _restore_registration_draft,
     check_member_emails,
-    post_field_count,
+    coach_row_capacity,
 )
 from .models import Team, TeamMember
 from .services import TeamRuleError
@@ -64,18 +60,18 @@ def _registration_errors(form, coaches, members, coach_error):
 
     def collect(bound_form, heading, row="", non_field_target=None):
         for field in bound_form:
-            for message, error in zip(field.errors, field.errors.as_data()):
-                errors.append({
-                    "target": heading if field.is_hidden else (field.id_for_label or field.auto_id),
-                    "label": field.label,
-                    "message": message,
-                    "row": row,
-                    "duplicate": error.code == "registration_duplicate",
-                    "email_conflict": error.code == "registration_email_conflict",
-                    "email_format": (
-                        isinstance(field.field, django_forms.EmailField) and error.code in {"invalid", "max_length"}
-                    ),
-                })
+            if not field.errors:
+                continue
+            code = field.errors.as_data()[0].code if isinstance(field.field, django_forms.EmailField) else None
+            errors.append({
+                "target": heading if field.is_hidden else (field.id_for_label or field.auto_id),
+                "label": field.label,
+                "message": " ".join(field.errors),
+                "row": row,
+                "email_error": "duplicate" if code == "registration_duplicate" else (
+                    "lookup" if code in {"registration_email_conflict", "invalid", "max_length"} else ""
+                ),
+            })
         for message in bound_form.non_field_errors():
             errors.append({"target": non_field_target or heading, "message": message, "row": row})
 
@@ -89,32 +85,6 @@ def _registration_errors(form, coaches, members, coach_error):
         for index, row in enumerate(formset, 1):
             collect(row, f"{row.prefix}-heading", f"{label} {index}")
     return errors
-
-
-def _fit_coach_draft(data, capacity, formset):
-    """Compact blank rows from an older form when its rows no longer fit."""
-    if data is None:
-        return data
-    try:
-        total = int(data.get("coaches-TOTAL_FORMS", ""))
-    except ValueError:
-        return data
-    if not capacity < total <= formset.absolute_max or data.get("coaches-INITIAL_FORMS") != "0":
-        return data
-
-    compact = data.copy()
-    names = RegistrationCoachForm.base_fields
-    count = 0
-    for index in range(total):
-        keys = tuple(f"coaches-{index}-{name}" for name in names)
-        values = tuple(compact.pop(key, []) for key in keys)
-        if any(values_for_key and values_for_key[-1].strip() for values_for_key in values):
-            for name, values_for_key in zip(names, values):
-                if values_for_key:
-                    compact.setlist(f"coaches-{count}-{name}", values_for_key)
-            count += 1
-    compact["coaches-TOTAL_FORMS"] = str(max(count, min(capacity, formset.max_num)))
-    return compact
 
 
 def register(request, code=None):
@@ -134,28 +104,35 @@ def register(request, code=None):
 
     all_rules = [rules for _, rules in open_regions]
     max_members = max(max(r.max_students for r in all_rules) - 1, 0)
-    max_coaches = max(r.max_coaches for r in all_rules)
-    MemberFormSet = django_forms.formset_factory(
-        MemberForm, formset=_RegistrationFormSet, extra=0, max_num=max_members
+    coach_limit = coach_row_capacity()
+    max_coaches = min(coach_limit, max(r.max_coaches for r in all_rules))
+    coach_import = (
+        f"Online registration supports up to {coach_limit} coaches. "
+        "Ask your organizers to import your team by CSV."
+    )
+    MemberFormSet = django_forms.formset_factory(MemberForm, extra=0, max_num=max_members)
+    CoachFormSet = django_forms.formset_factory(
+        RegistrationCoachForm, extra=max_coaches, max_num=max_coaches, absolute_max=coach_limit
     )
     region_limits = {
         region.pk: {
             "members": max(rules.max_students - 1, 0),
             "min_coaches": rules.min_coaches,
-            "max_coaches": rules.max_coaches,
-            "coaches": rules.coach_summary(),
+            "max_coaches": min(rules.max_coaches, coach_limit),
+            "coaches": rules.coach_summary() + "." + (
+                f" {coach_import}" if rules.min_coaches > coach_limit else
+                f" Online registration accepts up to {coach_limit}." if rules.max_coaches > coach_limit else ""
+            ),
         }
         for region, rules in open_regions
     }
     # A region's registration link (/register/<code>/) picks the region in advance.
     initial = {"region": r.pk for r, _ in open_regions if code and r.registration_code == code}
-    submitted = request.POST if request.method == "POST" else None
-    expand_coaches = submitted is not None and "add_coach_rows" in submitted
-    data = None if expand_coaches else submitted
+    data = request.POST if request.method == "POST" else None
     form = RegistrationForm(
         data, season=season, user=user, open_regions=open_regions, initial=initial, login_url=login_url
     )
-    if submitted is not None and "another_team_shown" in submitted:
+    if data is not None and "another_team_shown" in data:
         form.fields["another_team"].widget = django_forms.CheckboxInput()
     members = MemberFormSet(
         data,
@@ -166,41 +143,24 @@ def register(request, code=None):
             "show_graduate": any(r.max_graduates is not None for r in all_rules),
         },
     )
-    if expand_coaches:
-        _restore_registration_draft(form, submitted)
-        members.restore_draft(submitted)
-    member_template = members.empty_form
-    member_cost = post_field_count(member_template)
-    coach_cost = len(RegistrationCoachForm.base_fields)
-    # Reserve management forms, CSRF, the school acknowledgement marker and
-    # the no-JS expansion button in addition to normal registration fields.
-    budget = settings.DATA_UPLOAD_MAX_NUMBER_FIELDS - 12 - post_field_count(form)
-    coach_capacity = max(0, (budget - members.total_form_count() * member_cost) // coach_cost)
-    initial_coaches = min(COACH_ROW_BATCH, max_coaches, coach_capacity)
-    CoachFormSet = django_forms.formset_factory(
-        RegistrationCoachForm, formset=_RegistrationFormSet, extra=initial_coaches, max_num=max_coaches
-    )
-    coach_data = _fit_coach_draft(submitted, coach_capacity, CoachFormSet)
-    coaches = CoachFormSet(None if expand_coaches else coach_data, prefix="coaches")
-    if expand_coaches:
-        coaches.restore_draft(coach_data, additional=COACH_ROW_BATCH, limit=coach_capacity)
-    elif (
-        coaches.is_bound and coaches.management_form.is_valid()
-        and 0 <= coaches.total_form_count() < initial_coaches
-    ):
-        # On retry, restore the initial blank allowance and keep all submitted rows.
-        retry_data = coach_data.copy()
-        retry_data["coaches-TOTAL_FORMS"] = str(initial_coaches)
-        coaches = CoachFormSet(retry_data, prefix="coaches")
+    coaches = CoachFormSet(data, prefix="coaches")
+    if data is not None and coaches.management_form.is_valid() and coaches.total_form_count() < max_coaches:
+        # Restore blank rows for a retry without JS, including after a rule change.
+        coach_data = data.copy()
+        coach_data["coaches-TOTAL_FORMS"] = str(max_coaches)
+        coaches = CoachFormSet(coach_data, prefix="coaches")
 
     form_valid, coaches_valid, members_valid = (item.is_valid() for item in (form, coaches, members))
     coach_error = None
-    if form_valid and coaches_valid:
+    rules = form.region_rules.get(form.cleaned_data.get("region")) if form.is_bound else None
+    if rules and rules.min_coaches > coach_limit:
+        coach_error = f"This region requires at least {rules.min_coaches} coaches. {coach_import}"
+    elif form_valid and coaches_valid:
         coach_rows = tuple(
             (row.cleaned_data["full_name"], row.cleaned_data["email"]) for row in coaches if not row.is_blank
         )
         try:
-            services.check_coaches(form.region_rules[form.cleaned_data["region"]], len(coach_rows))
+            services.check_coaches(rules, len(coach_rows))
         except TeamRuleError as exc:
             coach_error = str(exc)
 
@@ -247,11 +207,8 @@ def register(request, code=None):
             "form": form,
             "members": members,
             "coaches": coaches,
-            "can_expand_coaches": coaches.total_form_count() < min(max_coaches, coach_capacity),
-            "coach_capacity": coach_capacity,
-            "coach_budget_limited": coach_capacity < max_coaches,
-            "row_budget": {"fields": budget, "coaches": coach_cost, "members": member_cost},
-            "member_template": member_template,
+            "coach_limit": coach_limit,
+            "coach_import": coach_import,
             "coach_error": coach_error,
             "registration_errors": _registration_errors(form, coaches, members, coach_error) if form.is_bound else (),
             "registration_available": True,

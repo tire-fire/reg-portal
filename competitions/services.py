@@ -88,7 +88,7 @@ def competition_summaries(team):
         ),
         total=Count("slots", filter=active_slot),
         uploaded=Count("current_upload", filter=active_slot),
-    )
+    ).order_by("tree_path")
 
 
 def teams_to_enter(competition):

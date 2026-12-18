@@ -94,13 +94,15 @@ class EligibilityTests(CompetitionTestCase):
         other = Competition.objects.create(
             name="Practice", season=self.season, status=Competition.Status.PUBLISHED,
         )
-        other.regions.add(self.west)
-        services.enter_teams(other, [self.team], actor=None)
+        CompetitionEntry.objects.create(competition=other, team=self.team)
+        # The parent was created later, so tree order differs from primary-key order.
+        self.competition.parent = other
+        self.competition.save()
 
         team = load_team(self.team.team_id)
         with self.assertNumQueries(1):
-            counts = {c.pk: (c.uploaded, c.total) for c in services.competition_summaries(team)}
-        self.assertEqual(counts, {self.competition.pk: (1, 4), other.pk: (0, 0)})
+            counts = [(c, c.uploaded, c.total) for c in services.competition_summaries(team)]
+        self.assertEqual(counts, [(other, 0, 0), (self.competition, 1, 4)])
 
     def test_submission_items_load_active_slots_in_bulk_across_competitions_with_history(self):
         other = Competition.objects.create(name="Practice", season=self.season, status=Competition.Status.PUBLISHED)
@@ -147,58 +149,31 @@ class EligibilityTests(CompetitionTestCase):
 
 
 class SubmitTests(CompetitionTestCase):
-    def test_upload_versions_receipt_and_timeline(self):
-        first = self.submit()
-        second = self.submit(upload=pdf("report-v2.pdf", PDF + b"v2"))
-        first.refresh_from_db()
-        self.assertFalse(first.is_current)
-        self.assertTrue(second.is_current)
-        self.assertEqual(Submission.objects.filter(team=self.team).count(), 2)
-        self.assertIn("Report received for Western Regional", mail.outbox[-1].subject)
-        self.assertIn(second.sha256, mail.outbox[-1].body)
-        self.assertTrue(self.team.events.filter(kind="submission.uploaded").exists())
+    def test_upload_rechecks_team_entry_and_slot_after_hashing(self):
+        organizer = west_organizer()
+        for queryset, actor, error, message in (
+            (type(self.team).objects.filter(pk=self.team.pk), organizer, services.TeamDeleted,
+             "team no longer exists"),
+            (self.competition.entries.filter(team=self.team), organizer, PermissionDenied,
+             "Your team isn't taking part in this competition."),
+            (self.competition.slots.filter(pk=self.report.pk), self.captain, ValidationError,
+             "The organizers have removed that upload slot."),
+        ):
+            with self.subTest(change=queryset.model.__name__), transaction.atomic():
+                upload = pdf()
+                chunks = upload.chunks
 
-    def test_team_deleted_during_staff_upload_leaves_no_file(self):
-        upload = pdf()
-        chunks = upload.chunks
+                def delete_then_read():
+                    queryset.delete()
+                    yield from chunks()
 
-        def delete_then_read():
-            type(self.team).objects.filter(pk=self.team.pk).delete()
-            yield from chunks()
-
-        with patch.object(upload, "chunks", delete_then_read):
-            with self.assertRaisesMessage(ValidationError, "team no longer exists"):
-                self.submit(upload=upload, actor=west_organizer())
-        self.assertFalse(Submission.objects.exists())
-        self.assertFalse(os.listdir(self.media))
-
-    def test_staff_upload_rechecks_team_entry_after_hashing(self):
-        upload = pdf()
-        chunks = upload.chunks
-
-        def remove_entry_then_read():
-            self.competition.entries.filter(team=self.team).delete()
-            yield from chunks()
-
-        with patch.object(upload, "chunks", remove_entry_then_read):
-            with self.assertRaisesMessage(PermissionDenied, "Your team isn't taking part in this competition."):
-                self.submit(upload=upload, actor=west_organizer())
-        self.assertFalse(Submission.objects.exists())
-        self.assertFalse(os.listdir(self.media))
-
-    def test_upload_rejects_a_slot_deleted_during_hashing(self):
-        upload = pdf()
-        chunks = upload.chunks
-
-        def delete_slot_then_read():
-            self.competition.slots.filter(pk=self.report.pk).delete()
-            yield from chunks()
-
-        with patch.object(upload, "chunks", delete_slot_then_read):
-            with self.assertRaisesMessage(ValidationError, "The organizers have removed that upload slot."):
-                self.submit(upload=upload)
-        self.assertFalse(Submission.objects.exists())
-        self.assertFalse(os.listdir(self.media))
+                # submit() refreshes its model arguments in place.
+                with patch.object(upload, "chunks", delete_then_read), self.assertRaisesMessage(error, message):
+                    services.submit(self.competition, load_team(self.team.team_id), self.report, upload,
+                                    actor=actor, ai_used=False)
+                self.assertFalse(Submission.objects.exists())
+                self.assertFalse(os.listdir(self.media))
+                transaction.set_rollback(True)
 
     def test_content_is_checked_not_just_the_name(self):
         with self.assertRaisesRegex(ValidationError, "real PDF"):
@@ -260,6 +235,19 @@ class PageTests(CompetitionTestCase):
         self.client.force_login(self.captain)
         self.url = reverse("competitions:team_detail", args=[self.team.team_id, self.competition.pk])
 
+    def post_upload(self, file=None, *, follow=False, **answers):
+        data = {"slot": self.report.pk, "file": file if file is not None else pdf(), "ai_used": "no", "confirm": "on"}
+        return self.client.post(self.url, {**data, **answers}, follow=follow)
+
+    def change_during_validation(self, change):
+        validate = services.validate_upload
+
+        def validate_after_change(upload, slot):
+            change()
+            return validate(upload, slot)
+
+        return patch.object(services, "validate_upload", validate_after_change)
+
     def test_no_upload_wording_once_every_slot_is_gone(self):
         self.competition.instructions = "Submit your report as one PDF."
         self.competition.save()
@@ -282,13 +270,11 @@ class PageTests(CompetitionTestCase):
     def test_team_uploads_through_the_page(self):
         self.assertContains(self.client.get(reverse("teams:dashboard")), "Western Regional")
         self.assertContains(self.client.get(self.url), "Upload Report")
-        data = {"slot": self.report.pk, "file": pdf(), "ai_used": "no"}
-        with self.captureOnCommitCallbacks(execute=True):
-            response = self.client.post(self.url, data, follow=True)
+        response = self.client.post(self.url, {"slot": self.report.pk, "file": pdf(), "ai_used": "no"})
         self.assertContains(response, "Tick the box")
         self.assertFalse(Submission.objects.exists())
         with self.captureOnCommitCallbacks(execute=True):
-            response = self.client.post(self.url, {**data, "file": pdf(), "confirm": "on"}, follow=True)
+            response = self.post_upload(follow=True)
         self.assertContains(response, "Uploaded Report: report.pdf. This was the current submission when saved.")
         self.assertContains(response, "Required files still missing:")
         self.assertEqual([slot.name for slot in response.context["missing"]], ["MSA", "SOW", "Final invoice"])
@@ -300,9 +286,7 @@ class PageTests(CompetitionTestCase):
 
     def test_receipt_and_notice_describe_status_when_saved_even_after_replacement(self):
         with self.captureOnCommitCallbacks(execute=True):
-            upload_response = self.client.post(self.url, {
-                "slot": self.report.pk, "file": pdf("first.pdf"), "ai_used": "no", "confirm": "on",
-            })
+            upload_response = self.post_upload(pdf("first.pdf"))
             first = Submission.objects.get()
             replacement = services.submit(
                 self.competition, self.team, self.report, pdf("replacement.pdf"),
@@ -313,11 +297,14 @@ class PageTests(CompetitionTestCase):
         response = self.client.get(upload_response.url)
         self.assertContains(response, "Uploaded Report: first.pdf. This was the current submission when saved.")
         self.assertEqual(next(s.current for s in response.context["statuses"] if s.slot == self.report), replacement)
-        receipt = mail.outbox[-2].body
-        self.assertIn("File: first.pdf", receipt)
-        self.assertIn("This was the current submission when saved.", receipt)
-        self.assertIn("View the latest submissions:\n", receipt)
-        self.assertIn(self.url, receipt)
+        self.assertQuerySetEqual(Submission.objects.filter(team=self.team, is_current=False), [first])
+        self.assertTrue(self.team.events.filter(kind="submission.uploaded").exists())
+        first_receipt, latest_receipt = mail.outbox[-2:]
+        self.assertIn("Report received for Western Regional", latest_receipt.subject)
+        self.assertIn(replacement.sha256, latest_receipt.body)
+        for text in ("File: first.pdf", "This was the current submission when saved.",
+                     "View the latest submissions:\n", self.url):
+            self.assertIn(text, first_receipt.body)
 
     def test_out_of_order_upload_preserves_newest_and_reports_which_file_counts(self):
         admitted_at = timezone.now()
@@ -328,9 +315,7 @@ class PageTests(CompetitionTestCase):
         newest = self.submit(now=admitted_at + timedelta(seconds=1), upload=pdf("final.pdf"))
         with patch("django.utils.timezone.now", return_value=admitted_at), \
                 self.captureOnCommitCallbacks(execute=True):
-            response = self.client.post(self.url, {
-                "slot": self.report.pk, "file": pdf("draft.pdf"), "ai_used": "no", "confirm": "on",
-            }, follow=True)
+            response = self.post_upload(pdf("draft.pdf"), follow=True)
         self.assertContains(
             response, "Uploaded Report: draft.pdf. This upload was saved in history only. "
                       "A newer upload was already current. This upload arrived after the deadline and is marked late. "
@@ -351,10 +336,9 @@ class PageTests(CompetitionTestCase):
         self.assertIn("This was the current submission when saved.", mail.outbox[-1].body)
 
     def test_failed_file_keeps_answers_only_on_the_selected_row(self):
-        response = self.client.post(self.url, {
-            "slot": self.report.pk, "file": pdf("fake.pdf", b"not a pdf"),
-            "ai_used": "yes", "ai_description": "Checked <grammar> only.", "confirm": "on",
-        })
+        response = self.post_upload(
+            pdf("fake.pdf", b"not a pdf"), ai_used="yes", ai_description="Checked <grammar> only.",
+        )
         self.assertContains(response, "Upload not saved: Report.")
         self.assertContains(response, "real PDF file")
         self.assertContains(response, "select your file again")
@@ -383,127 +367,72 @@ class PageTests(CompetitionTestCase):
         retired = self.competition.slots.create(name="Removed task", retired=True)
         for slot_id in (foreign.pk, retired.pk, -1):
             with self.subTest(slot_id=slot_id):
-                response = self.client.post(self.url, {
-                    "slot": slot_id, "file": pdf(), "ai_used": "yes",
-                    "ai_description": "A private answer", "confirm": "on",
-                })
+                response = self.post_upload(slot=slot_id, ai_used="yes", ai_description="A private answer")
                 self.assertContains(response, "Choose a submission item on this page")
-                self.assertNotContains(response, "The organizers have removed that upload slot.")
-                self.assertNotContains(response, "Hidden task")
-                self.assertNotContains(response, "Removed task")
-                self.assertNotContains(response, "A private answer")
-                self.assertNotContains(response, 'name="confirm" required checked')
+                for hidden in (services.SLOT_REMOVED_MESSAGE, foreign.name, retired.name,
+                               "A private answer", 'name="confirm" required checked'):
+                    self.assertNotContains(response, hidden)
         self.assertFalse(Submission.objects.exists())
 
     def test_slot_removed_during_upload_explains_why_the_target_disappeared(self):
         selected = self.competition.slots.filter(pk=self.report.pk)
-        validate = services.validate_upload
         for deleted in (False, True):
             with self.subTest(deleted=deleted), transaction.atomic():
                 if deleted:
                     self.competition.slots.exclude(pk=self.report.pk).update(retired=True)
-
-                def validate_after_removal(upload, slot):
-                    if deleted:
-                        selected.delete()
-                    else:
-                        selected.update(retired=True)
-                    return validate(upload, slot)
-
-                with patch.object(services, "validate_upload", validate_after_removal):
-                    response = self.client.post(self.url, {
-                        "slot": self.report.pk, "file": pdf(content=PDF if deleted else b"not a pdf"),
-                        "ai_used": "yes", "ai_description": "Private answer", "confirm": "on",
-                    })
-                self.assertContains(response, "The organizers have removed that upload slot.")
-                self.assertNotContains(response, "select your file again")
-                self.assertNotContains(response, f'id="submission-{self.report.pk}"')
-                self.assertNotContains(response, "Private answer")
-                if deleted:
-                    self.assertContains(response, "nothing to upload for this competition")
-                else:
-                    self.assertContains(response, f'id="submission-{self.slides.pk}"')
+                change = selected.delete if deleted else lambda: selected.update(retired=True)
+                with self.change_during_validation(change):
+                    response = self.post_upload(pdf(content=PDF if deleted else b"not a pdf"),
+                                                ai_used="yes", ai_description="Private answer")
+                self.assertContains(response, services.SLOT_REMOVED_MESSAGE)
+                for hidden in ("select your file again", f'id="submission-{self.report.pk}"', "Private answer"):
+                    self.assertNotContains(response, hidden)
+                remaining = ("nothing to upload for this competition" if deleted else
+                             f'id="submission-{self.slides.pk}"')
+                self.assertContains(response, remaining)
                 self.assertFalse(Submission.objects.exists())
                 transaction.set_rollback(True)
 
-    def test_deleted_team_redirects_to_a_working_page(self):
-        validate = services.validate_upload
-
-        def delete_during_upload(upload, slot):
-            self.team.delete()
-            return validate(upload, slot)
-
-        with patch.object(services, "validate_upload", delete_during_upload):
-            response = self.client.post(self.url, {
-                "slot": self.report.pk, "file": pdf(), "ai_used": "no", "confirm": "on",
-            }, follow=True)
-        self.assertContains(response, "This team no longer exists.")
-        self.assertFalse(os.listdir(self.media))
-
-    def test_team_becomes_ineligible_while_upload_is_processed(self):
-        pending = TeamState.objects.get(slug="pending")
-        validate = services.validate_upload
-
-        def withdraw_eligibility(upload, slot):
-            self.team.state = pending
-            self.team.save(update_fields=["state"])
-            return validate(upload, slot)
-
-        with patch.object(services, "validate_upload", withdraw_eligibility):
-            response = self.client.post(self.url, {
-                "slot": self.report.pk, "file": pdf(), "ai_used": "no", "confirm": "on",
-            }, follow=True)
-
-        self.assertRedirects(response, reverse("competitions:team_list", args=[self.team.team_id]))
-        self.assertContains(response, "Your team isn&#x27;t taking part in this competition.")
-        self.assertNotContains(response, "select your file again")
-        self.assertFalse(Submission.objects.exists())
-        self.assertFalse(os.listdir(self.media))
-
-    def test_invalid_file_cannot_be_retried_after_availability_changes(self):
-        team_list = reverse("competitions:team_list", args=[self.team.team_id])
-        validate = services.validate_upload
-
+    def test_retry_explains_why_ai_fields_disappeared(self):
         competition = Competition.objects.filter(pk=self.competition.pk)
-        for change, reason in (
-            (lambda: competition.update(status=Competition.Status.ARCHIVED), "Submissions are closed."),
-            (lambda: competition.update(deadline=timezone.now() - timedelta(minutes=1)), "The deadline has passed."),
-            (competition.delete, "This competition is no longer available to your team."),
-            (self.competition.entries.filter(team=self.team).delete, "Your team isn&#x27;t taking part in this competition."),
+        with self.change_during_validation(lambda: competition.update(require_ai_disclosure=False)):
+            response = self.post_upload(pdf(content=b"not a pdf"), ai_used="yes", ai_description="Private answer")
+        self.assertContains(response, "AI disclosure is no longer required for this upload.")
+        self.assertContains(response, "select your file again")
+        for hidden in ('name="ai_used"', 'name="ai_description"', "Private answer"):
+            self.assertNotContains(response, hidden)
+
+    def test_upload_redirects_instead_of_retrying_when_access_changes(self):
+        team = type(self.team).objects.filter(pk=self.team.pk)
+        members = self.team.members.filter(user=self.captain)
+        pending = TeamState.objects.get(slug="pending")
+        competition = Competition.objects.filter(pk=self.competition.pk)
+        home = reverse("home")
+        team_list = reverse("competitions:team_list", args=[self.team.team_id])
+        not_entered = "Your team isn&#x27;t taking part in this competition."
+        # Valid files exercise the save-time checks. Invalid files exercise the retry checks.
+        for change, valid_file, destination, reason in (
+            (team.delete, True, home, "This team no longer exists."),
+            (lambda: team.update(state=pending), True, team_list, not_entered),
+            (lambda: members.update(user=None), True, home, "Only the captain and coaches can submit."),
+            (lambda: competition.update(status=Competition.Status.ARCHIVED), False, team_list, "Submissions are closed."),
+            (lambda: competition.update(deadline=timezone.now() - timedelta(minutes=1)),
+             False, team_list, "The deadline has passed."),
+            (competition.delete, False, team_list, "This competition is no longer available to your team."),
+            (self.competition.entries.filter(team=self.team).delete, False, team_list, not_entered),
         ):
-            with self.subTest(reason=reason), transaction.atomic():
-                def validate_after_change(upload, slot):
-                    change()
-                    return validate(upload, slot)
-
-                with patch.object(services, "validate_upload", validate_after_change):
-                    response = self.client.post(self.url, {
-                        "slot": self.report.pk, "file": pdf("fake.pdf", b"not a pdf"),
-                        "ai_used": "no", "confirm": "on",
-                    }, follow=True)
-
-                self.assertRedirects(response, team_list)
-                self.assertContains(response, f"Upload not saved. {reason}")
+            with (
+                self.subTest(reason=reason, valid_file=valid_file),
+                transaction.atomic(),
+                self.change_during_validation(change),
+            ):
+                response = self.post_upload(pdf(content=PDF if valid_file else b"not a pdf"), follow=True)
+                self.assertEqual(response.redirect_chain[0], (destination, 302))
+                self.assertContains(response, reason if valid_file else f"Upload not saved. {reason}")
                 self.assertNotContains(response, "select your file again")
                 self.assertFalse(Submission.objects.exists())
+                self.assertFalse(os.listdir(self.media))
                 transaction.set_rollback(True)
-
-    def test_lost_team_access_redirects_to_home_instead_of_team_competitions(self):
-        validate = services.validate_upload
-
-        def remove_access(upload, slot):
-            self.team.members.filter(user=self.captain).update(user=None)
-            return validate(upload, slot)
-
-        with patch.object(services, "validate_upload", remove_access):
-            response = self.client.post(self.url, {
-                "slot": self.report.pk, "file": pdf(), "ai_used": "no", "confirm": "on",
-            }, follow=True)
-
-        self.assertEqual(response.redirect_chain[0], (reverse("home"), 302))
-        self.assertContains(response, "Only the captain and coaches can submit.")
-        self.assertNotContains(response, "select your file again")
-        self.assertFalse(Submission.objects.exists())
 
     def test_upload_crossing_deadline_uses_admission_time(self):
         received_at = timezone.now()
@@ -518,11 +447,10 @@ class PageTests(CompetitionTestCase):
             now = self.competition.deadline
             return result
 
-        data = {"slot": self.report.pk, "file": pdf(), "ai_used": "no", "confirm": "on"}
         with patch("django.utils.timezone.now", side_effect=lambda: now), \
                 patch.object(SubmissionForm, "is_valid", validate_form), \
                 self.captureOnCommitCallbacks(execute=True):
-            response = self.client.post(self.url, data)
+            response = self.post_upload()
         self.assertRedirects(response, self.url, fetch_redirect_response=False)
         submission = Submission.objects.get(team=self.team)
         self.assertEqual(submission.uploaded_at, received_at)

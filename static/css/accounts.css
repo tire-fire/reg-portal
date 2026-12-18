@@ -19,6 +19,8 @@
 }
 
 .account-support {
+  display: grid;
+  gap: 0.4rem;
   margin-block-start: 1.5rem;
   padding-block-start: 1rem;
   border-block-start: 1px solid var(--line);
@@ -26,11 +28,7 @@
 }
 
 .account-support p {
-  margin-block-end: 0;
-}
-
-.account-support p + p {
-  margin-block-start: 0.4rem;
+  margin: 0;
 }
 
 .account-staff-path {

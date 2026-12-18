@@ -19,7 +19,9 @@
     <h2 id="registration-errors-title">Check your registration</h2>
     <ul>
       {% for error in registration_errors %}
-        <li{% if error.duplicate %} data-duplicate{% elif error.email_conflict %} data-email-conflict{% elif error.email_format %} data-email-format{% endif %}><a href="#{{ error.target }}">{% if error.row %}<span data-error-row>{{ error.row }}: </span>{% endif %}{% if error.label %}{{ error.label }}: {% endif %}<span data-error-message>{{ error.message|striptags|force_escape }}</span></a></li>
+        <li{% if error.email_error %} data-email-error="{{ error.email_error }}"{% endif %}>
+          <a href="#{{ error.target }}">{% if error.row %}<span data-error-row>{{ error.row }}: </span>{% endif %}{% if error.label %}{{ error.label }}: {% endif %}<span data-error-message>{{ error.message|striptags|force_escape }}</span></a>
+        </li>
       {% endfor %}
     </ul>
   </div>
@@ -41,11 +43,10 @@
     {% include "_field.html" with field=form.region %}
     {{ form.state_regions|json_script:"state-regions" }}
     {{ region_limits|json_script:"region-limits" }}
-    {{ row_budget|json_script:"registration-row-budget" }}
     <details>
       <summary>Deadlines and team rules by region</summary>
       <ul>{% for region, rules in open_regions %}
-        <li><strong>{{ region }}</strong>: {{ rules.summary }}{% if rules.registration_closes %}. Registration closes {{ rules.registration_closes|date:"M j, Y g:i A" }}{% endif %}{% if rules.roster_deadline and rules.roster_deadline != rules.registration_closes %}; roster changes until {{ rules.roster_deadline|date:"M j, Y g:i A" }}{% endif %}.</li>
+        <li><strong>{{ region }}</strong>: {{ rules.summary }}{% if rules.registration_closes %}. Registration closes {{ rules.registration_closes|date:"M j, Y g:i A" }}{% endif %}{% if rules.roster_deadline and rules.roster_deadline != rules.registration_closes %}; roster changes until {{ rules.roster_deadline|date:"M j, Y g:i A" }}{% endif %}.{% if rules.min_coaches > coach_limit %} {{ coach_import }}{% endif %}</li>
       {% endfor %}</ul>
     </details>
   </article>
@@ -77,7 +78,6 @@
     <h2 id="coaches-heading" tabindex="-1">Coaches</h2>
     <p>Each coach must accept their email invitation to confirm their role.</p>
     <p class="muted" id="coach-rule" role="status">{% if coaches.max_num > 1 %}Up to {{ coaches.max_num }} coaches, depending on your region.{% endif %}</p>
-    <p class="muted" id="coach-budget-limit"{% if not coach_budget_limited %} hidden{% endif %}>This form fits up to <span>{{ coach_capacity }}</span> coach rows. If you need more, remove optional team member rows or contact your organizers.</p>
     {% if coach_error or coaches.non_form_errors %}<p class="notice">{{ coach_error|default_if_none:"" }} {{ coaches.non_form_errors|join:" " }}</p>{% endif %}
     <div id="coaches-rows">{% for row in coaches %}{% include "teams/_register_person.html" with title="Coach" %}{% endfor %}</div>
     <template id="coaches-template">{% include "teams/_register_person.html" with row=coaches.empty_form title="Coach" %}</template>
@@ -91,7 +91,7 @@
     <p>Optional at registration. You can share a private join link from Team Info after you register. Roster changes close at your regional deadline.</p>
     {% if members.non_form_errors %}<p class="notice">{{ members.non_form_errors|join:" " }}</p>{% endif %}
     <div id="members-rows">{% for row in members %}{% include "teams/_register_person.html" with title="Team member" %}{% endfor %}</div>
-    <template id="members-template">{% include "teams/_register_person.html" with row=member_template title="Team member" %}</template>
+    <template id="members-template">{% include "teams/_register_person.html" with row=members.empty_form title="Team member" %}</template>
     <div class="actions">
       <button type="button" class="secondary outline" id="members-add" aria-controls="members-rows" hidden>+ Add team member</button>
       <small class="muted" role="status" id="members-count"></small>
@@ -102,12 +102,6 @@
     <p>After registering, check Team Info for outstanding requirements.{% if members.max_num %} You can also add teammates there while the roster is open.{% endif %}</p>
     {% include "_privacy_notice.html" %}
     <button type="submit">Register team</button>
-    {% if can_expand_coaches %}
-    <noscript>
-      <button type="submit" name="add_coach_rows" value="1" class="secondary outline" formnovalidate>Add coach rows</button>
-      <p>This adds more rows without registering the team.{% if not user.is_authenticated %} You'll need to re-enter your password.{% endif %}</p>
-    </noscript>
-    {% endif %}
   </footer>
 </form>
 </div>
@@ -117,97 +111,97 @@
   const form = document.getElementById("team-registration-form");
   const checkUrl = "{% url 'teams:register_check' %}";
   const login = document.getElementById("registration-login");
-  const emailKey = value => value.trim().toLowerCase();
-  const captainEmail = emailKey(JSON.parse(document.getElementById("registration-captain-email")?.textContent ?? '""'));
+  const key = value => value.trim().toLowerCase();
+  const captainEmail = key(JSON.parse(document.getElementById("registration-captain-email")?.textContent ?? '""'));
   const summary = document.getElementById("registration-errors");
-  const summaryTargets = new Map();
-  const submittedEmails = new WeakMap();
+  const links = new Map();
+  const feedback = new WeakMap();
   for (const link of summary?.querySelectorAll("li a") ?? []) {
-    const target = document.getElementById(link.hash.slice(1));
-    summaryTargets.set(link, target);
-    const item = link.closest("[data-duplicate], [data-email-conflict], [data-email-format]");
-    if (!item) continue;
-    let submitted = submittedEmails.get(target);
-    if (!submitted) {
-      const message = document.getElementById(`${target.id}_error`);
-      const duplicate = item.hasAttribute("data-duplicate");
-      const format = item.hasAttribute("data-email-format");
-      if (!duplicate) message.setAttribute("role", "status");
-      submitted = { message, links: [], duplicate, format, value: emailKey(target.defaultValue) };
-      submittedEmails.set(target, submitted);
+    const input = document.getElementById(link.hash.slice(1));
+    links.set(link, input);
+    const type = link.parentElement.dataset.emailError;
+    if (type) {
+      const slot = document.getElementById(`${input.id}_error`);
+      slot.setAttribute("role", "status");
+      const result = type === "duplicate" ? null : {
+        status: "error", message: slot.textContent, code: slot.querySelector("a") ? "account_exists" : "",
+      };
+      feedback.set(input, { slot, submitted: link, result });
     }
-    submitted.links.push(link);
+  }
+
+  function discard(link) {
+    link.parentElement.remove();
+    links.delete(link);
   }
 
   function syncSummary() {
-    for (const [link, target] of summaryTargets) {
-      const cleared = target?.isConnected && target.type === "email" && !target.required
-        && target.dataset.check && !target.value.trim();
-      if (cleared) {
-        // Several format errors can share one inline message.
-        const message = document.getElementById(`${target.id}_error`);
-        if (message) removeMessage(target, message);
-      }
-      if (!target?.isConnected || cleared) {
-        link.closest("li").remove();
-        summaryTargets.delete(link);
+    for (const [link, target] of links) {
+      if (!target?.isConnected) {
+        discard(link);
         continue;
       }
-      const hash = `#${target.id}`;
-      if (link.hash !== hash) link.hash = hash;
-      const row = link.querySelector("[data-error-row]");
-      if (row) {
-        const label = `${target.closest("[data-row]").querySelector("[data-row-title]").textContent}: `;
-        if (row.textContent !== label) row.textContent = label;
+      if (link.hash !== `#${target.id}`) {
+        link.hash = target.id;
+        const label = link.querySelector("[data-error-row]");
+        if (label) label.textContent = `${target.closest("[data-row]").querySelector("h3").textContent}: `;
       }
     }
-    if (summary) summary.hidden = summaryTargets.size === 0;
+    if (summary) summary.hidden = links.size === 0;
   }
 
   summary?.addEventListener("click", event => {
-    const target = summaryTargets.get(event.target.closest("a"));
-    if (!target?.isConnected || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    const target = links.get(event.target.closest("a"));
+    if (!target || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
     const control = target.matches("input, select, textarea, [tabindex]")
       ? target : target.querySelector("input, select, textarea");
-    if (control) {
-      event.preventDefault();
-      control.focus();
-    }
+    if (!control) return;
+    event.preventDefault();
+    control.focus();
   });
 
-  // Local duplicate feedback is separate from lookup and submission errors.
-  const slots = new WeakMap();
-  const duplicateSlots = new WeakMap();
-  const pending = new WeakMap();
-  function describe(input, id, add) {
-    const ids = (input.getAttribute("aria-describedby") || "").split(/\s+/).filter(Boolean);
-    if (add) ids.push(id);
-    else {
-      const index = ids.indexOf(id);
-      if (index !== -1) ids.splice(index, 1);
+  function clearSummary(state) {
+    discard(state.submitted);
+    state.submitted = null;
+  }
+
+  function stateFor(input) {
+    if (!feedback.has(input)) feedback.set(input, {});
+    return feedback.get(input);
+  }
+
+  function message(element, result) {
+    element.textContent = result?.message ?? "";
+    if (result?.code !== "account_exists" || !login) return;
+    const link = login.cloneNode(true);
+    link.removeAttribute("id");
+    const start = result.message.indexOf(link.textContent);
+    if (start === -1) element.append(" ", link);
+    else element.replaceChildren(result.message.slice(0, start), link,
+      result.message.slice(start + link.textContent.length));
+  }
+
+  function show(input, state) {
+    if (!state.slot) {
+      const slot = document.createElement("small");
+      slot.id = `${input.id}_live`;
+      slot.setAttribute("role", "status");
+      const inline = document.getElementById(`${input.id}_helptext`) || input;
+      inline.after(slot);
+      const description = input.getAttribute("aria-describedby");
+      input.setAttribute("aria-describedby", description ? `${description} ${slot.id}` : slot.id);
+      state.slot = slot;
     }
-    if (ids.length) input.setAttribute("aria-describedby", ids.join(" "));
-    else input.removeAttribute("aria-describedby");
-  }
-
-  function messageSlot(input, messages, suffix) {
-    const existing = messages.get(input);
-    if (existing) return existing;
-    const slot = document.createElement("small");
-    slot.id = `${input.id}_${suffix}`;
-    slot.className = "team-live-check";
-    slot.setAttribute("role", "status");
-    const after = document.getElementById(`${input.id}_helptext`)
-      || document.getElementById(`${input.id}_error`) || input;
-    after.after(slot);
-    describe(input, slot.id, true);
-    messages.set(input, slot);
-    return slot;
-  }
-
-  function updateInvalid(input) {
-    const status = slots.get(input)?.dataset.status;
-    if (status === "error" || duplicateSlots.has(input) || document.getElementById(`${input.id}_error`)) {
+    const status = state.duplicate ? "error" : state.result?.status ?? "";
+    state.slot.className = "team-live-check";
+    state.slot.dataset.status = status;
+    message(state.slot, state.result);
+    if (state.duplicate) {
+      if (state.slot.textContent) state.slot.append(" ");
+      state.slot.append("This email is already used elsewhere on this form.");
+    }
+    const submittedError = document.getElementById(`${input.id}_error`);
+    if (status === "error" || (submittedError && submittedError !== state.slot)) {
       input.setAttribute("aria-invalid", "true");
     } else if (status === "ok" && input.type === "email") {
       input.setAttribute("aria-invalid", "false");
@@ -216,147 +210,103 @@
     }
   }
 
-  function removeMessage(input, message) {
-    describe(input, message.id, false);
-    message.remove();
-    updateInvalid(input);
-  }
-
-  function clearSubmittedError(input, { message, links }) {
-    removeMessage(input, message);
-    for (const link of links) {
-      link.closest("li").remove();
-      summaryTargets.delete(link);
-    }
-    submittedEmails.delete(input);
-  }
-
-  function reconcileDuplicates() {
-    const counts = new Map();
-    if (captainEmail) counts.set(captainEmail, 1);
-    const emails = new Map();
+  function reconcileDuplicates(edited) {
+    const groups = new Map(captainEmail ? [[captainEmail, [null]]] : []);
     for (const input of form.querySelectorAll('input[type=email][data-check]')) {
-      const email = emailKey(input.value);
-      emails.set(input, email);
-      if (email) counts.set(email, (counts.get(email) || 0) + 1);
+      const email = key(input.value);
+      if (!groups.has(email)) groups.set(email, []);
+      groups.get(email).push(input);
     }
-    for (const [input, email] of emails) {
-      const duplicate = counts.get(email) > 1;
-      const submitted = submittedEmails.get(input);
-      if (submitted && !(submitted.duplicate ? duplicate : email)) clearSubmittedError(input, submitted);
-      const slot = duplicateSlots.get(input);
-      if (duplicate && !submitted?.duplicate && !slot) {
-        const message = messageSlot(input, duplicateSlots, "duplicate");
-        message.dataset.status = "error";
-        message.textContent = "This email is already used elsewhere on this form.";
-        updateInvalid(input);
-      } else if (!duplicate && slot) {
-        duplicateSlots.delete(input);
-        removeMessage(input, slot);
+    for (const [email, inputs] of groups) {
+      const duplicate = email !== "" && inputs.length > 1;
+      for (const input of inputs) {
+        if (!input) continue;
+        const state = stateFor(input);
+        const cleared = state.submitted && (
+          (!duplicate && state.submitted.parentElement.dataset.emailError === "duplicate") ||
+          (!email && !input.required)
+        );
+        if (cleared) {
+          clearSummary(state);
+          if (!email || input === edited) state.result = null;
+        }
+        if (cleared || duplicate !== !!state.duplicate || input === edited) {
+          state.duplicate = duplicate;
+          show(input, state);
+        }
       }
     }
     syncSummary();
   }
 
-  function writeMessage(element, message, showLogin) {
-    element.textContent = message || "";
-    if (!showLogin || !login) return;
-    const link = document.createElement("a");
-    link.href = login.href;
-    link.textContent = login.textContent;
-    const start = message.indexOf(link.textContent);
-    if (start === -1) element.append(" ", link);
-    else element.replaceChildren(message.slice(0, start), link, message.slice(start + link.textContent.length));
-  }
-
-  function show(input, status, message, showLogin) {
-    const slot = messageSlot(input, slots, "live");
-    slot.dataset.status = status;
-    writeMessage(slot, message, showLogin);
-    updateInvalid(input);
-  }
-
-  async function check(input) {
+  async function check(input, state) {
     const value = input.value.trim();
     if (!value) return;
     try {
       const params = new URLSearchParams({ field: input.dataset.check, value });
-      const request = fetch(`${checkUrl}?${params}`, { headers: { Accept: "application/json" } });
-      pending.set(input, request);
+      const request = state.request = fetch(`${checkUrl}?${params}`);
       const response = await request;
-      if (!response.ok) return;  // rate limited: the form still checks on submit
+      if (!response.ok) return;
       const result = await response.json();
-      if (pending.get(input) !== request || !input.isConnected || input.value.trim() !== value) return;
-      const submitted = submittedEmails.get(input);
-      const showLogin = result.code === "account_exists";
-      if (submitted?.format) {
-        if (result.code === "email_format") return;
-        clearSubmittedError(input, submitted);
+      if (state.request !== request || !input.isConnected || input.value.trim() !== value) return;
+      state.result = result;
+      if (state.submitted?.parentElement.dataset.emailError === "lookup") {
+        if (result.status === "error") state.submitted.querySelector("[data-error-message]").textContent = result.message;
+        else clearSummary(state);
         syncSummary();
-      } else if (submitted && !submitted.duplicate && result.code !== "email_format") {
-        if (result.status === "error") {
-          submitted.value = emailKey(value);
-          const summaryMessage = submitted.links[0].querySelector("[data-error-message]");
-          if (summaryMessage.textContent !== result.message) {
-            writeMessage(submitted.message, result.message, showLogin);
-            summaryMessage.textContent = result.message;
-          }
-          return;
-        }
-        if (result.status === "ok" && emailKey(value) !== submitted.value) {
-          clearSubmittedError(input, submitted);
-          syncSummary();
-        }
       }
-      show(input, result.status, result.message, showLogin);
-    } catch (e) { /* offline: the form still checks on submit */ }
+      show(input, state);
+    } catch {
+      // Offline or rate limited: the form still checks on submit.
+    }
   }
 
-  form.addEventListener("focusin", event => {
-    if (event.target.matches("[data-check]")) messageSlot(event.target, slots, "live");
+  form.addEventListener("focusin", ({ target }) => {
+    if (target.matches("[data-check]")) show(target, stateFor(target));
   });
-  form.addEventListener("input", event => {
-    const input = event.target;
-    if (!input.matches("[data-check]")) return;
-    pending.delete(input);
-    if (slots.has(input)) show(input, "clear", "");
-    if (input.type === "email") reconcileDuplicates();
+  form.addEventListener("input", ({ target }) => {
+    if (!target.matches("[data-check]")) return;
+    const state = stateFor(target);
+    state.request = null;
+    if (!state.submitted) state.result = null;
+    if (target.type === "email") reconcileDuplicates(target);
+    else show(target, state);
   });
-  form.addEventListener("change", event => {
-    const input = event.target;
-    if (!input.matches("[data-check]")) return;
-    if (input.type === "email") reconcileDuplicates();
-    check(input);
+  form.addEventListener("change", ({ target }) => {
+    if (!target.matches("[data-check]")) return;
+    if (target.type === "email") reconcileDuplicates();
+    check(target, stateFor(target));
   });
 
   const limits = JSON.parse(document.getElementById("region-limits").textContent);
-  const budget = JSON.parse(document.getElementById("registration-row-budget").textContent);
   const region = document.getElementById("id_region");
-  const chosen = () => limits[region?.value];
-  const firstControl = "input:not([type=hidden]), select, textarea";
+  const chosen = () => limits[region.value];
+  const count = document.getElementById("members-count");
+  const coachRule = document.getElementById("coach-rule");
+  const defaultRule = coachRule?.textContent;
 
-  function rows(prefix, { max, label, limit, minimum, other, onUpdate }) {
+  function rows(prefix, label, maximum) {
     const container = document.getElementById(`${prefix}-rows`);
-    if (!container) return null;
-    const otherRows = document.getElementById(`${other}-rows`);
+    if (!container) return () => {};
     const template = document.getElementById(`${prefix}-template`);
-    const initialRows = container.childElementCount;
     const total = document.getElementById(`id_${prefix}-TOTAL_FORMS`);
     const add = document.getElementById(`${prefix}-add`);
     const pattern = new RegExp(`${prefix}-(\\d+|__prefix__)-`, "g");
-    function renumber(start) {
-      const children = container.children;
+    const children = container.children;
+    const cap = () => chosen()?.[prefix === "coaches" ? "max_coaches" : prefix] ?? maximum;
+    function update(start = children.length) {
       for (let i = start; i < children.length; i++) {
-        const index = `${prefix}-${i}-`;
-        children[i].querySelector("[data-row-title]").textContent = `${label} ${i + 1}`;
+        children[i].querySelector("h3").textContent = `${label} ${i + 1}`;
         for (const el of children[i].querySelectorAll("[name], [id], [for], [aria-describedby]")) {
           for (const attr of ["name", "id", "for", "aria-describedby"]) {
             const value = el.getAttribute(attr);
-            if (value) el.setAttribute(attr, value.replace(pattern, index));
+            if (value) el.setAttribute(attr, value.replace(pattern, `${prefix}-${i}-`));
           }
         }
       }
       total.value = children.length;
+      add.disabled = children.length >= cap();
+      if (prefix === "members") count.textContent = `${children.length} of ${cap()} additional team members added.`;
     }
     function append() {
       container.append(template.content.cloneNode(true));
@@ -364,106 +314,62 @@
       row.querySelector("[data-remove]").hidden = false;
       return row;
     }
-    const regionalCapacity = () => Math.min(max, limit() ?? max);
-    const capacity = () => Math.max(0, Math.min(regionalCapacity(),
-      Math.floor((budget.fields - (otherRows?.childElementCount ?? 0) * budget[other]) / budget[prefix])));
-    function updateControls() {
-      const count = container.childElementCount;
-      const cap = capacity();
-      add.disabled = count >= cap;
-      onUpdate?.(count, cap, regionalCapacity());
-    }
-    function update(initial = false) {
-      const cap = capacity();
-      if (minimum) {
-        const start = container.childElementCount;
-        const needed = Math.min(cap, initialRows, Math.max(1, minimum() ?? 0));
-        // Only trim unused rows; keep entered values and any submission errors.
-        while (container.childElementCount > (initial ? needed : regionalCapacity())) {
-          const row = container.lastElementChild;
-          if (row.querySelector(".notice, .field-error") || Array.from(row.querySelectorAll(firstControl)).some(input => input.value)) break;
-          row.remove();
-        }
-        while (container.childElementCount < needed) append();
-        if (start !== container.childElementCount) renumber(start);
-      }
-    }
-    add.addEventListener("click", () => {
-      if (container.childElementCount >= capacity()) return;
+    add.onclick = () => {
       const row = append();
-      renumber(container.childElementCount - 1);
-      refreshRowControls();
-      row.querySelector(firstControl)?.focus();
-    });
-    container.addEventListener("click", event => {
+      update(children.length - 1);
+      row.querySelector("input").focus();
+    };
+    container.onclick = event => {
       const button = event.target.closest("[data-remove]");
       if (!button) return;
       const row = button.closest("[data-row]");
-      const index = Array.prototype.indexOf.call(container.children, row);
+      const index = Array.prototype.indexOf.call(children, row);
       const neighbor = row.nextElementSibling || row.previousElementSibling;
       row.remove();
-      renumber(index);
-      refreshRowControls();
+      update(index);
       reconcileDuplicates();
-      const target = neighbor?.querySelector(firstControl) ||
-        (add.disabled ? container.parentElement.querySelector("h2") : add);
-      target.focus();
-    });
+      (neighbor?.querySelector("input") || (add.disabled ? container.parentElement.querySelector("h2") : add)).focus();
+    };
     for (const button of container.querySelectorAll("[data-remove]")) button.hidden = false;
-    add.hidden = max === 0;
-    update(true);
-    return { update, updateControls };
+    add.hidden = maximum === 0;
+    return initial => {
+      const start = children.length;
+      if (prefix === "coaches") {
+        const minimum = Math.min(cap(), Math.max(1, chosen()?.min_coaches ?? 0));
+        while (children.length > (initial ? minimum : cap())) {
+          const last = container.lastElementChild;
+          if (last.querySelector(".notice, .field-error") || [...last.querySelectorAll("input")].some(input => input.value)) break;
+          last.remove();
+        }
+        while (children.length < minimum) append();
+      }
+      update(start);
+    };
   }
 
-  const count = document.getElementById("members-count");
-  const rule = document.getElementById("coach-rule");
-  const defaultRule = rule?.textContent;
-  const coachBudgetLimit = document.getElementById("coach-budget-limit");
-  const updates = [
-    rows("members", {
-      max: {{ members.max_num|default:0 }},
-      label: "Team member",
-      other: "coaches",
-      limit: () => chosen()?.members,
-      onUpdate: (n, cap) => {
-        count.textContent = `${n} of ${cap} additional team members added.`;
-      },
-    }),
-    rows("coaches", {
-      max: {{ coaches.max_num|default:0 }},
-      label: "Coach",
-      other: "members",
-      limit: () => chosen()?.max_coaches,
-      minimum: () => chosen()?.min_coaches,
-      onUpdate: (_, cap, regionalCap) => {
-        coachBudgetLimit.hidden = cap >= regionalCap;
-        coachBudgetLimit.querySelector("span").textContent = cap;
-        const limits = chosen();
-        rule.textContent = limits ? `${region.options[region.selectedIndex].text}: ${limits.coaches}.` : defaultRule;
-      },
-    }),
-  ].filter(Boolean);
-  function refreshRowControls() {
-    updates.forEach(rows => rows.updateControls());
-  }
-  function updateRegion() {
-    updates.forEach(rows => rows.update());
-    refreshRowControls();
+  const updateMembers = rows("members", "Team member", {{ members.max_num }});
+  const updateCoaches = rows("coaches", "Coach", {{ coaches.max_num }});
+  function updateRegion(initial = false) {
+    updateMembers();
+    updateCoaches(initial);
+    if (coachRule) {
+      coachRule.textContent = chosen() ? `${region.selectedOptions[0].text}: ${chosen().coaches}` : defaultRule;
+    }
     reconcileDuplicates();
   }
+
   // Suggest the regional from the school's state until the user picks one.
   const stateRegions = JSON.parse(document.getElementById("state-regions").textContent);
-  let chosenByUser = region?.value !== "";
-  region?.addEventListener("change", () => {
-    chosenByUser = true;
+  let pickedRegion = region.value !== "";
+  region.addEventListener("change", () => {
+    pickedRegion = true;
     updateRegion();
   });
-  document.getElementById("id_school_state")?.addEventListener("change", event => {
-    if (!chosenByUser) region.value = stateRegions[event.target.value] ?? "";
+  document.getElementById("id_school_state").addEventListener("change", event => {
+    if (!pickedRegion) region.value = stateRegions[event.target.value] ?? "";
     updateRegion();
   });
-  refreshRowControls();
-  reconcileDuplicates();
+  updateRegion(true);
   if (summary && !summary.hidden) summary.focus();
 })();
 </script>

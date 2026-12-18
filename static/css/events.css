@@ -1,5 +1,5 @@
 .welcome { margin-bottom: clamp(2.5rem, 5vw, 4rem); }
-.intro, .intro p { color: var(--muted); }
+.intro, .intro p, .empty-calendar p, .event-pagination span { color: var(--muted); }
 .welcome .actions { gap: 1rem 1.75rem; margin-top: 1.75rem; }
 .welcome .button-link { padding-inline: 1.4rem; }
 .welcome .text-link { color: var(--ink); }
@@ -25,9 +25,7 @@
 .event-detail hgroup { border-bottom: 1px solid var(--line); padding-block: .5rem 1.6rem; }
 .empty-calendar { padding-block: 2.5rem; }
 .empty-calendar h2 { margin-bottom: .5rem; }
-.empty-calendar p { color: var(--muted); }
 .event-pagination { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: center; gap: .6rem 1.5rem; padding-block: 1rem; border-top: 1px solid var(--line); }
-.event-pagination span { color: var(--muted); }
 @media (max-width: 36rem) {
   .event-row { grid-template-columns: 2.6rem minmax(0, 1fr); gap: 1rem; }
   .day strong { font-size: 1.8rem; }

@@ -8,12 +8,10 @@ team's timeline.
 
 from collections import Counter
 from datetime import timedelta
-from itertools import chain, islice
+from itertools import chain
 
 from django import forms
-from django.conf import settings
 from django.contrib import admin, messages
-from django.core import signing
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
 from django.db.models import Count, Q
@@ -46,7 +44,7 @@ from core.us_states import STATES as US_STATES
 from . import services
 from . import csv_import
 from .exports import people_csv, roster_csv, teams_csv
-from .forms import COACH_ROW_BATCH, TEAM_MEMBER_EMAIL_MAX_LENGTH, post_field_count
+from .forms import TEAM_MEMBER_EMAIL_MAX_LENGTH, coach_row_capacity
 from .models import Team, TeamMember
 from .services import TeamRuleError
 
@@ -534,10 +532,9 @@ class TeamAdmin(ModelAdmin):
             ))
             for region in regions
         ]
-        data = request.POST if request.method == "POST" else None
+        max_coaches = max((rules.max_coaches for _, rules in region_rules), default=0)
         form = StaffTeamForm(
-            data, regions=regions,
-            max_coaches=max((rules.max_coaches for _, rules in region_rules), default=0),
+            request.POST if request.method == "POST" else None, regions=regions, max_coaches=max_coaches,
         )
         if form.is_bound and form.is_valid():
             data = form.cleaned_data
@@ -559,8 +556,8 @@ class TeamAdmin(ModelAdmin):
                 messages.success(request, f"Created {team.team_id}. Add the rest of the roster below.")
                 return redirect("admin:teams_team_change", team.pk)
         return self._admin_page(
-            request, "admin/teams/team/add.html", "Add team", form=form, season=season,
-            region_rules=region_rules,
+            request, "admin/teams/team/add.html", "Add team", form=form, season=season, region_rules=region_rules,
+            needs_csv=max_coaches > coach_row_capacity(),
         )
 
     @action(description="Export CSV", url_path="export-csv", icon="download", permissions=["view"])
@@ -1068,67 +1065,18 @@ class StaffTeamForm(forms.Form):
     )
 
     def __init__(self, data=None, *, regions, max_coaches):
-        # Expanding renders a draft, not a validated submission.
-        expand_coaches = data is not None and "add_coach_rows" in data
-        super().__init__(None if expand_coaches else data)
+        super().__init__(data)
         self.fields["region"].queryset = regions
-        # Leave space for CSRF, the signed row bound and the expansion button.
-        capacity = (settings.DATA_UPLOAD_MAX_NUMBER_FIELDS - 4 - post_field_count(self)) // 2
-        numbers = {1, *range(2, min(COACH_ROW_BATCH, max_coaches, capacity) + 1)}
-        filled_rows = {1}
-        signer = signing.Signer(salt="teams.staff_coach_rows")
-        self.invalid_coach_rows = False
-        if data is not None:
-            # Keep filled rows from older drafts after the regional limit shrinks.
-            # Beyond the first batch, trust only indices covered by current rules
-            # or by a signed bound from a page we actually rendered.
-            row_limit = max(max_coaches, COACH_ROW_BATCH)
-            if token := data.get("coach_row_limit"):
-                try:
-                    row_limit = max(row_limit, int(signer.unsign(token)))
-                except signing.BadSignature:
-                    pass
-            max_digits = len(str(row_limit))
-            for field in data:
-                if not field.startswith(("coach_name_", "coach_email_")):
-                    continue
-                prefix, _, suffix = field.rpartition("_")
-                filled = bool(data[field].strip())
-                if (
-                    prefix in ("coach_name", "coach_email")
-                    and 0 < len(suffix) <= max_digits
-                    and suffix[0] != "0" and suffix.isascii() and suffix.isdecimal()
-                    and 2 <= (number := int(suffix)) <= row_limit
-                ):
-                    if filled:
-                        filled_rows.add(number)
-                    if number <= max_coaches or filled:
-                        numbers.add(number)
-                elif filled:
-                    self.invalid_coach_rows = True
-        if len(numbers) > capacity:
-            # The bound may have changed since this draft was rendered. Keep
-            # entered rows (including sparse high indices) ahead of blank ones.
-            spare = max(0, capacity - len(filled_rows))
-            numbers = filled_rows | set(islice(sorted(numbers - filled_rows), spare))
-        remaining = max_coaches - sum(number <= max_coaches for number in numbers)
-        available = min(remaining, capacity - len(numbers))
-        if expand_coaches and available > 0:
-            missing = (number for number in range(2, max_coaches + 1) if number not in numbers)
-            added = min(available, COACH_ROW_BATCH)
-            numbers.update(islice(missing, added))
-            available -= added
-            remaining -= added
-        self.can_expand_coaches = available > 0
-        self.coach_budget_limited = available < remaining
-        last_row = max(numbers)
-        self.coach_row_limit = signer.sign(str(last_row)) if last_row > COACH_ROW_BATCH else ""
         self.coach_fields = []
-        for number in sorted(numbers):
-            suffix = f"_{number}" if number > 1 else ""
-            label = f"Coach {number}" if suffix else "Coach"
+        capacity = coach_row_capacity()
+        # Keep submitted rows when a region lowers its limit during entry.
+        for row in range(1, (capacity if data else min(max_coaches, capacity)) + 1):
+            suffix = f"_{row}" if row > 1 else ""
             name, email = f"coach_name{suffix}", f"coach_email{suffix}"
+            if row > max_coaches and name not in data and email not in data:
+                continue
             self.coach_fields.append((name, email))
+            label = "Coach" if row == 1 else f"Coach {row}"
             self.fields[name] = forms.CharField(
                 label=f"{label} name", max_length=200, required=False, widget=UnfoldAdminTextInputWidget,
             )
@@ -1138,11 +1086,6 @@ class StaffTeamForm(forms.Form):
             )
         for name in ("send_invites", "allow_same_school"):
             self.fields[name] = self.fields.pop(name)
-        if expand_coaches:
-            self.initial.update(
-                (name, field.widget.value_from_datadict(data, self.files, name))
-                for name, field in self.fields.items()
-            )
 
     def clean(self):
         data = super().clean()
@@ -1157,8 +1100,13 @@ class StaffTeamForm(forms.Form):
             elif data[email]:
                 coaches.append((data[name], data[email]))
 
-        if self.invalid_coach_rows:
-            self.add_error(None, "The available coach fields have changed. Check the region’s coach rules and try again.")
+        if any(
+            key.startswith(("coach_name_", "coach_email_")) and key not in self.fields and self.data[key].strip()
+            for key in self.data
+        ):
+            self.add_error(
+                None, "Use the available coach fields or import the team by CSV.",
+            )
         data["coaches"] = tuple(coaches)
         return data
 

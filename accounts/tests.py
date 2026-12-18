@@ -281,30 +281,23 @@ class LocalStaffTests(TestCase):
         self.assertEqual(response.status_code, 200)
 
     @override_settings(LOCAL_STAFF_LOGIN=True)
-    def test_admin_creates_staff_and_emails_link(self):
-        admin = User.objects.create_superuser(email="root@localhost.test", password=self.PASSWORD)
-        self.client.force_login(admin)
-        with self.captureOnCommitCallbacks(execute=True):
-            response = self.client.post(reverse("admin:accounts_user_add"), {
-                "email": "new@wccomps.org", "full_name": "New Lead", "staff_groups": ["circus-org-west"],
-            })
-            self.assertFalse(mail.outbox)
-        self.assertEqual(response.status_code, 302)
-        new = User.objects.get(email="new@wccomps.org")
-        self.assertEqual(new.staff_groups, ["circus-org-west"])
-        self.assertFalse(new.has_usable_password())
-        self.assertIn("/password/reset/", mail.outbox[-1].body)
-
-    def test_rolled_back_staff_creation_sends_no_link(self):
+    def test_admin_created_staff_receives_setup_link_only_after_commit(self):
         self.client.force_login(User.objects.create_superuser(email="root@localhost.test"))
+        data = {"email": "new@wccomps.org", "full_name": "New Lead", "staff_groups": ["circus-org-west"]}
+        url = reverse("admin:accounts_user_add")
         with self.captureOnCommitCallbacks(execute=True), transaction.atomic():
-            response = self.client.post(reverse("admin:accounts_user_add"), {
-                "email": "new@wccomps.org", "full_name": "New Lead", "staff_groups": ["circus-org-west"],
-            })
-            self.assertEqual(response.status_code, 302)
+            self.assertEqual(self.client.post(url, data).status_code, 302)
             transaction.set_rollback(True)
         self.assertFalse(mail.outbox)
-        self.assertFalse(User.objects.filter(email="new@wccomps.org").exists())
+        self.assertFalse(User.objects.filter(email=data["email"]).exists())
+
+        with self.captureOnCommitCallbacks(execute=True):
+            self.assertEqual(self.client.post(url, data).status_code, 302)
+            self.assertFalse(mail.outbox)
+        new = User.objects.get(email=data["email"])
+        self.assertEqual(new.staff_groups, data["staff_groups"])
+        self.assertFalse(new.has_usable_password())
+        self.assertIn("/password/reset/", mail.outbox[-1].body)
 
     def test_resend_counts_only_sent_links_and_skips_sso(self):
         self.client.force_login(User.objects.create_superuser(email="root@localhost.test"))
@@ -342,40 +335,44 @@ class LocalStaffTests(TestCase):
 class RegistrationLoginTests(TestCase):
     PASSWORD = "correct-horse-battery-staple"
 
+    @classmethod
+    def setUpTestData(cls):
+        cls.region = Region.objects.get(code="western")
+        RoleMapping.objects.create(group_name="registration-viewers", role=Role.VIEWER)
+
     def setUp(self):
-        self.region = Region.objects.get(code="western")
         self.regional = reverse("teams:register_region", args=[self.region.registration_code])
         self.admin = reverse("admin:index")
+        self.staff_landing = [reverse("staff:home"), self.admin]
+
+    def login(self, user, next_url):
+        return self.client.post(reverse("accounts:login"), {
+            "username": user.email, "password": self.PASSWORD, "next": next_url,
+        }, follow=True)
 
     @override_settings(LOCAL_STAFF_LOGIN=True)
     def test_local_staff_bypasses_registration_but_keeps_other_next(self):
-        RoleMapping.objects.create(group_name="registration-viewers", role=Role.VIEWER)
         user = User.objects.create_user(
             email="local-staff@example.test", password=self.PASSWORD, staff_groups=["registration-viewers"],
         )
-        staff_home = reverse("staff:home")
-        staff_landing = [staff_home, self.admin]
+        admin_next = f"{self.admin}?source=menu"
         for next_url, expected in (
-            (reverse("teams:register"), staff_landing),
-            (self.regional, staff_landing),
-            (self.regional.rstrip("/"), staff_landing),
-            (f"http://testserver{self.regional}?source=menu#registration-heading", staff_landing),
-            (f"{self.admin}?source=menu", [f"{self.admin}?source=menu"]),
-            ("https://example.test/admin/", [reverse("teams:dashboard"), *staff_landing]),
+            (reverse("teams:register"), self.staff_landing),
+            (self.regional, self.staff_landing),
+            (self.regional.rstrip("/"), self.staff_landing),
+            (f"http://testserver{self.regional}?source=menu#registration-heading", self.staff_landing),
+            (admin_next, [admin_next]),
+            ("https://example.test/admin/", [reverse("teams:dashboard"), *self.staff_landing]),
         ):
             with self.subTest(next_url=next_url):
                 self.client.logout()
-                response = self.client.post(reverse("accounts:login"), {
-                    "username": user.email, "password": self.PASSWORD, "next": next_url,
-                }, follow=True)
+                response = self.login(user, next_url)
                 self.assertEqual([url for url, _ in response.redirect_chain], expected)
                 self.assertEqual(response.status_code, 200)
 
     def test_team_password_login_returns_to_preselected_region(self):
         user = User.objects.create_user(email="captain@example.test", password=self.PASSWORD)
-        response = self.client.post(reverse("accounts:login"), {
-            "username": user.email, "password": self.PASSWORD, "next": self.regional,
-        }, follow=True)
+        response = self.login(user, self.regional)
         self.assertRedirects(response, self.regional)
         self.assertEqual(response.context["form"]["region"].initial, self.region.pk)
 
@@ -386,16 +383,14 @@ class RegistrationLoginTests(TestCase):
         **OIDC_SETTINGS,
     )
     def test_staff_sso_bypasses_registration_but_keeps_other_next(self):
-        RoleMapping.objects.create(group_name="registration-viewers", role=Role.VIEWER)
         user = User.objects.create_user(
             email="sso-staff@example.test", auth_source=User.Source.OIDC, oidc_groups=["registration-viewers"],
         )
-        staff_landing = [reverse("staff:home"), self.admin]
         preserves_next = f"{self.admin}?source=menu&tab=teams"
         for page, next_url, expected in (
-            ("accounts:login", reverse("teams:register"), staff_landing),
-            ("accounts:login", self.regional, staff_landing),
-            ("accounts:staff_login", self.regional, staff_landing),
+            ("accounts:login", reverse("teams:register"), self.staff_landing),
+            ("accounts:login", self.regional, self.staff_landing),
+            ("accounts:staff_login", self.regional, self.staff_landing),
             ("accounts:login", preserves_next, [preserves_next]),
         ):
             with self.subTest(page=page, next_url=next_url):

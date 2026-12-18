@@ -1,6 +1,6 @@
 <section class="team-registration-person" data-row>
   <header class="team-registration-person-head">
-    <h3 id="{{ row.prefix }}-heading" tabindex="-1" data-row-title>{{ title }} {{ forloop.counter }}</h3>
+    <h3 id="{{ row.prefix }}-heading" tabindex="-1">{{ title }} {{ forloop.counter }}</h3>
     <button type="button" class="secondary outline" data-remove hidden>Remove {{ title|lower }}</button>
   </header>
   {% if row.non_field_errors %}<p class="notice">{{ row.non_field_errors|join:" " }}</p>{% endif %}

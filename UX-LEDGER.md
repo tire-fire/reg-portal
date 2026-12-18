@@ -28,7 +28,7 @@
 | E4 | Low | Event category, live and region metadata are repeated. Share the metadata and neutral status marker. |
 | O1 | Medium | Summary pages load all versions per competition. Bulk-resolve eligibility and count slots/current uploads without fetching history. |
 | O2 | Medium | Region schedule rows reload defaults and event dates. Share defaults per request and prefetch dates for the listing. |
-| O4 | Low | Shared assets lack immutable caching. Use WhiteNoise compressed manifest storage, collect in the container build, and keep tests runnable without a manifest. Configured logos must be included at collection time. |
+| O4 | Low | Keep compressed assets at stable URLs so both versions can serve them during rolling upgrades. Prefer compatibility over immutable caching. |
 | P2 | Medium | Editing or removing a duplicate registration email leaves stale errors on peers. Reconcile affected local errors without removing independent server feedback. |
 
 ## Verification

@@ -6,7 +6,6 @@ from django.contrib.auth.decorators import login_required
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.http import FileResponse, Http404
 from django.shortcuts import get_object_or_404, redirect, render
-from django.utils import timezone
 from django.views.decorators.http import require_POST
 
 from accounts.roles import Role, has_role
@@ -37,7 +36,7 @@ def _find_slot(slots, requirement_id, member_id):
                  and (s.member.pk if s.member else None) == member_id), None)
 
 
-def _upload(request, team, slots=None, *, via, link_member=None):
+def _upload(request, team, *, via, link_member=None, staff=False):
     """Return the bound form, its requested slot, and the saved document, if any."""
     form = UploadForm(request.POST, request.FILES)
     valid = form.is_valid()
@@ -45,16 +44,18 @@ def _upload(request, team, slots=None, *, via, link_member=None):
     member_id = data.get("member")
     if "member" in form.errors or (link_member and member_id not in (None, link_member.pk)):
         return form, None, None
-    # Match only displayed requirements and people, never arbitrary POSTed IDs.
-    requirement_id = data.get("requirement")
-    if link_member:
-        slot = services.student_upload_slot(link_member, requirement_id)
-    else:
-        slot = _find_slot(slots, requirement_id, member_id)
+    member = link_member
+    if member is None and member_id is not None:
+        member = next((person for person in team.members.all() if person.pk == member_id), None)
+        if member is None:
+            return form, None, None
+    slot = services.upload_slot(team, data.get("requirement"), member, via_link=link_member is not None, staff=staff)
     document = None
     if valid and slot and slot.can_upload:
         try:
-            document = services.store(team, slot.requirement, slot.member, data["file"], actor=request.user, via=via)
+            document = services.store(
+                team, slot.requirement, slot.member, data["file"], actor=request.user, via=via, enforce_window=not staff,
+            )
         except ValidationError as exc:
             form.add_error("file", exc)
     return form, slot, document
@@ -99,8 +100,7 @@ def team_documents(request, team_id):
         if not (is_team_member or staff):
             raise PermissionDenied
         via = Document.Via.TEAM if is_team_member else Document.Via.STAFF
-        slots = services.upload_slots(team, staff=staff)
-        failed_form, attempted, document = _upload(request, team, slots, via=via)
+        failed_form, attempted, document = _upload(request, team, via=via, staff=staff)
         if document:
             messages.success(request, f"Uploaded {attempted.label}: {document.original_name}.")
             return redirect("documents:team", team.team_id)
@@ -109,27 +109,20 @@ def team_documents(request, team_id):
         user = get_user(request)
         team = load_team(team_id)
         is_team_member, staff = _team_document_access(user, team)
+    eligible = set()
     if is_team_member or staff:
-        slots = services.upload_slots(team, staff=staff)
+        slots = services.upload_slots(team)
+        for slot in slots:
+            if slot.can_upload and slot.member and slot.member.kind == TeamMember.Kind.MEMBER:
+                eligible.add(slot.member.pk)
+            if staff:
+                slot.can_upload = True
         if failed_form is not None:
             failed_slot, upload_error = _retry_slot(attempted, slots, people=team.members.all())
     else:
         slots = services.slots(team, types=services.visible_types(user, team))
         if failed_form is not None:
             upload_error = "You no longer have permission to upload documents for this team."
-    eligible = set()
-    windows = {}
-    now = timezone.now()
-    for slot in slots:
-        if not slot.can_upload or not slot.member or slot.member.kind != TeamMember.Kind.MEMBER:
-            continue
-        if staff:  # A student cannot use the sender's staff override.
-            req = slot.requirement
-            if req.pk not in windows:
-                windows[req.pk] = services.upload_window(req, team, now)[0]
-            if not windows[req.pk]:
-                continue
-        eligible.add(slot.member.pk)
     return render(request, "documents/team.html", {
         "team": team,
         "slots": slots,

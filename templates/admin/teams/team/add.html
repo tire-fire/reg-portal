@@ -1,5 +1,4 @@
 {% extends "admin/teams/team/_action_page.html" %}
-{% load unfold %}
 {% block intro %}
     {% if season %}
         <p>Create a team for the {{ season.name }} season. The same team rules apply as in self-registration, including one active team per person and per school, but registration deadlines don't apply.</p>
@@ -13,19 +12,11 @@
                 </ul>
             </details>
         {% endif %}
-        {% if form.coach_budget_limited %}
-            <p>This form can't fit as many coach rows as the regional rules allow. For more coach rows, use <a class="portal-link" href="{% url 'admin:teams_team_import_csv' %}">Import CSV</a>.</p>
+        {% if needs_csv %}
+            <p>For more coaches than fit on this form, use <a class="portal-link" href="{% url 'admin:teams_team_import_csv' %}">Import CSV</a>.</p>
         {% endif %}
     {% else %}
         <p>Select a current season before adding teams.</p>
     {% endif %}
 {% endblock %}
 {% block submit_label %}Create team{% endblock %}
-{% block hidden_inputs %}
-    {% if form.coach_row_limit %}<input type="hidden" name="coach_row_limit" value="{{ form.coach_row_limit }}">{% endif %}
-{% endblock %}
-{% block additional_actions %}
-    {% if form.can_expand_coaches %}
-        {% component "unfold/components/button.html" with submit=1 variant="default" name="add_coach_rows" value="1" %}Add coach rows{% endcomponent %}
-    {% endif %}
-{% endblock %}

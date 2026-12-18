@@ -7,7 +7,8 @@ from datetime import datetime, timedelta
 from django.conf import settings
 from django.core import signing
 from django.core.exceptions import ValidationError
-from django.db import transaction
+from django.db import connection, transaction
+from django.db.models import Q
 from django.http import Http404
 from django.shortcuts import get_object_or_404
 from django.urls import reverse
@@ -73,8 +74,6 @@ class Slot:
 
 
 def _requirements_for(team, *, member=None):
-    from django.db.models import Q
-
     left = Document.objects.filter(team=team, requirement__isnull=False)
     if member is not None:
         left = left.filter(member=member)
@@ -204,20 +203,25 @@ def visible_types(user, team):
     return list(types.filter(viewers_can_see=True))
 
 
-def upload_slots(team, *, member=None, staff=False):
-    """Checklist with upload windows for a team member, link holder, or document staff."""
-    slot_list = slots(team, member=member)
-    if staff:
-        for slot in slot_list:
-            slot.can_upload = True
-        return slot_list
-    windows = {}
+def _upload_windows(team):
     now = timezone.now()
-    for slot in slot_list:
-        key = slot.requirement.pk
+    windows = {}
+
+    def window(requirement):
+        # Current registration documents all follow the same roster window.
+        key = None if requirement.due_by_registration and is_current_region(requirement, team) else requirement.pk
         if key not in windows:
-            windows[key] = upload_window(slot.requirement, team, now)
-        slot.can_upload, slot.upload_message = windows[key]
+            windows[key] = upload_window(requirement, team, now)
+        return windows[key]
+
+    return window
+
+
+def upload_slots(team, *, member=None):
+    slot_list = slots(team, member=member)
+    window = _upload_windows(team)
+    for slot in slot_list:
+        slot.can_upload, slot.upload_message = window(slot.requirement)
     return slot_list
 
 
@@ -230,15 +234,15 @@ def _applies_to_slot(doc_type, member):
     return doc_type.applies_to_member(member) and not (member.kind == TeamMember.Kind.COACH and member.declined_at)
 
 
-def student_upload_slot(member, requirement_id):
-    """Resolve one posted slot without loading the student's checklist or current PDFs."""
+def upload_slot(team, requirement_id, member, *, via_link=False, staff=False):
+    """Resolve a posted slot without loading the checklist or current PDFs."""
     if requirement_id is None:
         return None
-    requirement = _requirements_for(member.team, member=member).filter(pk=requirement_id).first()
+    requirement = _requirements_for(team, member=member if via_link else None).filter(pk=requirement_id).first()
     if requirement is None or not _applies_to_slot(requirement.doc_type, member):
         return None
-    can_upload, upload_message = upload_window(requirement, member.team)
-    return Slot(requirement, member, None, can_upload=can_upload, upload_message=upload_message)
+    can_upload, message = (True, "") if staff else upload_window(requirement, team)
+    return Slot(requirement, member, None, can_upload=can_upload, upload_message=message)
 
 
 def _validate_size(upload, doc_type):
@@ -266,7 +270,7 @@ def _lock_team(team_id):
 
 
 @transaction.atomic
-def store(team, requirement, member, upload, *, actor=None, via=Document.Via.TEAM):
+def store(team, requirement, member, upload, *, actor=None, via=Document.Via.TEAM, enforce_window=False):
     """Save an upload as the current document for this requirement and person; older ones become history."""
     validate_pdf(upload, requirement.doc_type)
     digest = hashlib.sha256()
@@ -274,13 +278,19 @@ def store(team, requirement, member, upload, *, actor=None, via=Document.Via.TEA
         digest.update(chunk)
     upload.seek(0)
     # The team row also serializes the first upload in a slot, when no document exists to lock.
-    live_team = Team.objects.select_for_update(no_key=True).only("region", "season").filter(pk=team.pk).first()
+    live_team = Team.objects.select_for_update(no_key=True).only(
+        "region", "season", "state", "roster_override", "roster_open_until",
+    ).filter(pk=team.pk).first()
     if live_team is None:
         raise ValidationError("This team no longer exists.")
-    # A requirement deletion locks the requirement before updating its documents.
+    # Share the requirement across teams, but exclude edits and the pre_delete lock.
+    # SQLite already serializes the write transaction.
+    if connection.vendor == "postgresql":
+        table = connection.ops.quote_name(DocumentRequirement._meta.db_table)
+        with connection.cursor() as cursor:
+            cursor.execute(f"SELECT id FROM {table} WHERE id = %s FOR SHARE", [requirement.pk])
     live_requirement = (
-        DocumentRequirement.objects.select_for_update(no_key=True, of=("self",))
-        .select_related("doc_type", "schedule__region")
+        DocumentRequirement.objects.select_related("doc_type", "schedule__region")
         .filter(pk=requirement.pk, doc_type__active=True, schedule__season_id=live_team.season_id)
         .first()
     )
@@ -292,10 +302,13 @@ def store(team, requirement, member, upload, *, actor=None, via=Document.Via.TEA
         raise ValidationError("The requested document type changed.")
     if live_requirement.template != requirement.template:
         raise ValidationError("The blank form changed. Check the current instructions and select your PDF again.")
-    doc_type = live_requirement.doc_type
-    if doc_type.max_size_mb != requirement.doc_type.max_size_mb:
-        _validate_size(upload, doc_type)
     requirement = live_requirement
+    if enforce_window:
+        open_, message = upload_window(requirement, live_team)
+        if not open_:
+            raise ValidationError(message)
+    doc_type = requirement.doc_type
+    _validate_size(upload, doc_type)
     if member is not None:
         # The roster or a privacy erasure may have changed this slot while we hashed the file.
         live_member = TeamMember.objects.filter(team=team, pk=member.pk).first()
@@ -357,8 +370,10 @@ def _rejection_requirement(document):
     member = document.member
     if (member and member.team_id != document.team_id) or not _applies_to_slot(document.doc_type, member):
         return None
-    key = (document.requirement_id, document.doc_type_id, document.member_id)
-    return next((r for r in requirements_for(document.team) if _key(r, member) == key), None)
+    requirements = _requirements_for(document.team).filter(doc_type_id=document.doc_type_id)
+    if document.requirement_id:
+        return requirements.filter(pk=document.requirement_id).exclude(template="").first()
+    return requirements.filter(schedule__region_id=document.team.region_id, template="").first()
 
 
 def _send_rejection(document_id, reviewed_at, *, student=False):
@@ -379,10 +394,14 @@ def _send_rejection(document_id, reviewed_at, *, student=False):
         return
 
     requirement = _rejection_requirement(document)
-    uploads_open, upload_message = upload_window(requirement, team) if requirement else (False, "")
+    uploads_open = bool(requirement and upload_window(requirement, team)[0])
+    former_region = document.requirement.region if document.requirement_id and not (
+        is_current_region(document.requirement, team)
+    ) else None
     context = {
         "document": document, "team": team, "student": student,
-        "slot_available": requirement is not None, "uploads_open": uploads_open, "upload_message": upload_message,
+        "organizers": f"the {former_region} organizers" if former_region else "your regional organizers",
+        "slot_available": requirement is not None, "uploads_open": uploads_open,
     }
     if student and uploads_open:
         context["link"] = _member_upload_url(member)
@@ -419,16 +438,11 @@ def _member_upload_url(member):
 
 def send_upload_link(member, *, actor=None):
     team = member.team
+    requirements = [r for r in _requirements_for(team, member=member) if _applies_to_slot(r.doc_type, member)]
+    if not requirements:
+        raise ValidationError("No documents are needed from this person.")
     now = timezone.now()
-    needed = False
-    for requirement in _requirements_for(team, member=member):
-        if _applies_to_slot(requirement.doc_type, member):
-            needed = True
-            if upload_window(requirement, team, now)[0]:
-                break
-    else:
-        if not needed:
-            raise ValidationError("No documents are needed from this person.")
+    if not any(upload_window(r, team, now)[0] for r in requirements):
         raise ValidationError("Uploads are closed for this student's documents.")
     send_system_email(
         member.email,
@@ -456,7 +470,7 @@ class DueItem:
     member: TeamMember | None = None
     kind: str = "document"  # or "submission"
     key: str = ""  # "doc:<requirement id>" or "slot:<slot id>", for reminders
-    can_upload: bool = False  # whether the document is open to the student, for reminders
+    requirement: DocumentRequirement | None = None
 
     @property
     def outstanding(self):
@@ -480,7 +494,7 @@ def document_items(team, requirements=None, *, document_slots=None):
         note = slot.document.review_note if status == "rejected" else ""
         items.append(DueItem(slot.region, slot.doc_type.name, slot.member.full_name if slot.member else "",
                              slot.due, status, f"{link}#{slot.anchor}", note, slot.member, "document",
-                             f"doc:{slot.requirement.pk}", can_upload=slot.can_upload))
+                             f"doc:{slot.requirement.pk}", slot.requirement))
     return items
 
 
@@ -541,19 +555,20 @@ def plan_reminders(teams, *, keys=None, missing_only=True):
     """Who gets what. keys limits it to some "doc:<id>" / "slot:<id>" items (all of the team's if None)."""
     plans = []
     include_documents = keys is None or any(key.startswith("doc:") for key in keys)
+    include_submissions = keys is None or any(key.startswith("slot:") for key in keys)
     for team in teams:
-        items = document_items(team, document_slots=upload_slots(team)) if include_documents else []
-        items.extend(submission_items(team))
-        if keys is not None:
-            items = [i for i in items if i.key in keys]
-        if keys is None or missing_only:
-            items = [i for i in items if i.outstanding]
+        items = document_items(team) if include_documents else []
+        if include_submissions:
+            items.extend(submission_items(team))
+        items = [i for i in items if (keys is None or i.key in keys)
+                 and (i.outstanding or (keys is not None and not missing_only))]
         if not items:
             continue
         people = {}
+        window = _upload_windows(team)
         for item in items:
             member = item.member
-            if item.can_upload and item.outstanding and member is not None and member.kind == TeamMember.Kind.MEMBER:
+            if item.outstanding and member and member.kind == TeamMember.Kind.MEMBER and window(item.requirement)[0]:
                 people.setdefault(member.pk, (member, []))[1].append(item)
         plans.append(Reminder(team, items, list(people.values())))
     return plans
@@ -566,9 +581,9 @@ def send_reminders(plans, *, message, actor, subject="Reminder: documents and su
     message = message.strip()
     for plan in plans:
         team = plan.team
-        if plan.recipients:
-            send_system_email(plan.recipients, f"{subject} ({team.team_id})", "reminder", {
-                "team": team, "items": plan.items, "message": message,
+        if recipients := plan.recipients:
+            send_system_email(recipients, f"{subject} ({team.team_id})", "reminder", {
+                "team": team, "items": plan.items, "message": message, "has_student_links": bool(plan.people),
                 "link": absolute_url(f"{reverse('teams:dashboard')}?team={team.team_id}"),
             })
             sent += 1

@@ -10,14 +10,8 @@ from .rules import registration_available
 
 
 def site_logo_url(request):
-    """Only optional branding may be absent from the release manifest."""
     path = settings.SITE_LOGO
-    if not path or (settings.DEBUG and not finders.find(path)):
-        return None
-    try:
-        return static(path)
-    except ValueError:
-        return None
+    return static(path) if path and finders.find(path) else None
 
 
 def site_favicons(request):

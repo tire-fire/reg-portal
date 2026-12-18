@@ -47,22 +47,15 @@
   --pico-color: var(--ink);
   --pico-muted-color: var(--muted);
   --pico-muted-border-color: var(--line);
-  --pico-border-color: var(--line);
   --pico-border-radius: .4rem;
   --pico-primary: var(--accent);
   --pico-primary-hover: var(--accent-hover);
   --pico-primary-background: var(--action);
-  --pico-primary-border: var(--action);
   --pico-primary-hover-background: var(--action-hover);
-  --pico-primary-hover-border: var(--action-hover);
-  --pico-primary-inverse: white;
   --pico-secondary: var(--ink);
   --pico-secondary-hover: var(--accent);
   --pico-secondary-background: #2b455b;
-  --pico-secondary-border: #2b455b;
   --pico-secondary-hover-background: #182e42;
-  --pico-secondary-hover-border: #182e42;
-  --pico-secondary-inverse: white;
   --pico-form-element-background-color: var(--paper);
   --pico-form-element-color: var(--ink);
   --pico-form-element-border-color: var(--control);
@@ -73,8 +66,6 @@
   --pico-form-element-spacing-horizontal: .9rem;
   --pico-code-background-color: var(--wash);
   --pico-code-color: var(--ink);
-  --pico-table-border-color: var(--line);
-  --pico-typography-spacing-vertical: 1rem;
   --pico-text-underline-offset: .18em;
   --pico-outline-width: 0px;
   accent-color: var(--action);
@@ -101,19 +92,18 @@ body > .masthead { padding: 0; border-bottom: 1px solid var(--line); }
 body > .colophon { display: flex; justify-content: space-between; flex-wrap: wrap; gap: .5rem 1.5rem; padding-block: 1.35rem; border-top: 1px solid var(--line); }
 .colophon a { color: var(--muted); }
 
-h1,h2,h3,h4,h5,h6,legend,label { color: var(--ink); }
+h1,h2,h3,h4,h5,h6 { color: var(--ink); }
 h1,h2,h3 { text-wrap: balance; line-height: 1.16; letter-spacing: -.025em; }
 h1 { font: 700 2.8rem/1.1 var(--display); margin-bottom: 1.25rem; }
 h2 { font-size: 1.45rem; }
 h3 { font-size: 1.18rem; }
 hgroup { margin-bottom: 1.6rem; }
-hgroup > :not(:first-child):last-child { font-size: 1rem; margin-top: .6rem; color: var(--muted); }
+hgroup > :not(:first-child):last-child { margin-top: .6rem; }
 p,li { text-wrap: pretty; }
 small, .muted { color: var(--muted); }
 small { font-size: .89rem; }
 code, time, table { font-variant-numeric: tabular-nums; }
-code { white-space: normal; overflow-wrap: anywhere; }
-pre code { white-space: pre; }
+code { overflow-wrap: anywhere; }
 .prose { max-width: 72ch; line-height: 1.7; }
 .prose :is(h2,h3):not(:first-child) { margin-block: 1.75em .55em; }
 .narrow { max-width: 38rem; margin-inline: auto; }
@@ -128,15 +118,14 @@ article > :last-child, article > header > :last-child, main > :last-child { marg
 .text-link, .back-link { font-weight: 600; text-decoration-thickness: 1px; }
 .back-link { display: inline-flex; gap: .5rem; align-items: center; margin-bottom: 1.25rem; }
 .back-link::before { content: ''; width: .55rem; height: .55rem; border: solid currentColor; border-width: 0 0 2px 2px; transform: rotate(45deg); margin-left: .2rem; }
-.status { display: inline; background: transparent; color: var(--ink); padding: 0; font-size: .9rem; font-weight: 600; }
+.status { background: transparent; color: var(--ink); padding: 0; font-size: .9rem; font-weight: 600; }
 .status > span { display: inline-block; width: .65rem; height: .65rem; margin-inline-end: .45em; border-radius: 50%; border: 1px solid color-mix(in srgb, var(--ink) 30%, transparent); }
 .notice, article[role=alert] { background: var(--wash); padding: 1rem 1.25rem; margin-block: 0 1.5rem; border-radius: var(--pico-border-radius); border: 1px solid var(--line); }
 :is(.notice,article)[role=alert] { background: color-mix(in srgb, var(--accent) 6%, var(--canvas)); border-color: var(--accent); }
 [role=alert], [role=alert] :is(small,p), .field-error, [aria-invalid=true] + small { color: var(--accent); }
 
 label,legend { font-weight: 600; }
-label:has(:is([type=checkbox],[type=radio])) { display: block; font-weight: 400; padding-block: .35rem; }
-label > :is(input,select,textarea) { font-weight: 400; }
+label:has(:is([type=checkbox],[type=radio])) { font-weight: 400; padding-block: .35rem; }
 fieldset > div label { min-height: 2.5rem; margin: 0; }
 form small:is([id$="_helptext"], .field-error) { display: block; margin-block: -.5rem 1.1rem; }
 form .field-error + small[id] { margin-top: -.75rem; }
@@ -158,9 +147,8 @@ body :is(button,[type=submit],[type=button],.button-link) { font-weight: 600; mi
 body .secondary.outline { --pico-color: var(--ink); --pico-border-color: var(--control); }
 body .secondary.outline:hover { background: var(--wash); color: var(--accent); border-color: currentColor; }
 body [aria-busy=true] { cursor: progress; }
-body .actions > :is(button,[type=submit]) { width: auto; margin: 0; }
-.prose .overflow-auto > table { overflow-wrap: normal; word-break: normal; }
-summary { line-height: 1.5; }
+.actions > :is(button,[type=submit]) { width: auto; }
+.prose .overflow-auto > table { overflow-wrap: normal; }
 .overflow-auto { max-width: 100%; }
 @media (max-width: 42rem) {
   .masthead nav { justify-content: center; }

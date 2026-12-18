@@ -14,7 +14,6 @@
 
 .upload-dates dd {
   margin: 0;
-  font-variant-numeric: tabular-nums;
 }
 
 .upload-dates > :first-child dd {
@@ -95,11 +94,10 @@
   max-width: 100%;
   margin: 0;
   white-space: normal;
-  overflow-wrap: anywhere;
 }
 
 .upload-options,
-.upload-form .upload-confirmation {
+label.upload-confirmation {
   display: flex;
   align-items: baseline;
   gap: .5rem;
@@ -116,7 +114,7 @@
   min-height: 2.75rem;
 }
 
-.upload-form .upload-confirmation {
+.upload-confirmation {
   margin-block-end: 1rem;
 }
 
