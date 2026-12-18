@@ -8,7 +8,7 @@ from django.contrib.auth import get_user_model
 from django.db import transaction
 from django.db.models import Q
 
-from core.models import AuditEvent, CustomField, log_event
+from core.models import AuditEvent, CustomField, EmailLog, log_event
 
 REMOVED_NAME = "Removed person"
 
@@ -89,6 +89,9 @@ def erase_plan(email):
     count = AuditEvent.objects.filter(message__icontains=email).count()
     if count:
         lines.append(f"Remove the email from {count} timeline entr{'y' if count == 1 else 'ies'}")
+    sent = EmailLog.objects.filter(to__icontains=email).count()
+    if sent:
+        lines.append(f"Delete {sent} email log entr{'y' if sent == 1 else 'ies'}")
     return lines
 
 
@@ -118,6 +121,7 @@ def erase_person(email, *, actor=None):
     if user:
         names.add(user.full_name)
         user.delete()
+    EmailLog.objects.filter(to__icontains=email).delete()
     for event in AuditEvent.objects.filter(message__icontains=email):
         message = event.message.replace(email, "[removed]")
         for name in filter(None, names):

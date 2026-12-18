@@ -1642,3 +1642,54 @@ class TeamDetailsPlacementTests(TestCase):
         page = self.client.get(reverse("admin:teams_team_change", args=[team.pk])).content.decode()
         self.assertLess(page.index("T-shirt sizes"), page.index("Payment status"))
         self.assertLess(page.index("School name"), page.index("T-shirt sizes"))
+
+
+class StaffVerifyTests(TestCase):
+    """Organizers of the team's region and administrators can mark a captain or coach verified."""
+
+    def setUp(self):
+        self.team = services.register_team(Season.current(), registration())
+        self.captain = self.team.captain
+        self.url = reverse("admin:teams_team_verify", args=[self.team.pk, self.captain.pk])
+
+    def test_region_organizer_marks_the_captain_verified(self):
+        self.assertFalse(self.captain.is_verified)
+        self.client.force_login(west_organizer())
+        page = self.client.get(reverse("admin:teams_team_change", args=[self.team.pk]))
+        self.assertContains(page, "Mark verified")
+        self.client.post(self.url)
+        self.captain.refresh_from_db()
+        self.assertTrue(self.captain.is_verified)
+        event = self.team.events.get(kind="member.verified")
+        self.assertIn("marked verified by staff", event.message)
+        self.assertTrue(event.data["by_staff"])
+        # Labels on the checklist follow.
+        self.assertTrue(dict(services.checklist(self.team))["Captain email verified"])
+
+    def test_administrators_can_too_and_other_regions_cant(self):
+        mapping = RoleMapping.objects.create(group_name="east-org", role="organizer")
+        mapping.regions.add(Region.objects.exclude(code__in=["western", "nationals"]).first())
+        self.client.force_login(staff_user("east@wccomps.org", "east-org"))
+        self.assertIn(self.client.post(self.url).status_code, (403, 404))
+        self.captain.refresh_from_db()
+        self.assertFalse(self.captain.is_verified)
+        self.client.force_login(staff_user("admin@wccomps.org", "circus-admins"))
+        self.client.post(self.url)
+        self.captain.refresh_from_db()
+        self.assertTrue(self.captain.is_verified)
+
+    def test_viewers_cant(self):
+        mapping = RoleMapping.objects.create(group_name="west-view", role="viewer")
+        mapping.regions.add(Region.objects.get(code="western"))
+        self.client.force_login(staff_user("view@wccomps.org", "west-view"))
+        self.assertIn(self.client.post(self.url).status_code, (403, 404))
+        self.captain.refresh_from_db()
+        self.assertFalse(self.captain.is_verified)
+
+    def test_only_captains_and_coaches(self):
+        team = services.register_team(Season.current(), registration(
+            school_name="Other College", captain_email="cap2@example.edu", coach_email="coach2@example.edu",
+            members=(("Ana Ruiz", "ana@example.edu", None, {}),)))
+        student = team.members.get(email="ana@example.edu")
+        with self.assertRaises(TeamRuleError):
+            services.staff_verify(student, actor=None)

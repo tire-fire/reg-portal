@@ -1,11 +1,16 @@
 from django import forms
 from django.contrib import admin
-from django.core.exceptions import ValidationError
+from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
 from django.db.models import Count, Q
+from django.contrib import messages
+from django.shortcuts import redirect
+from django.template.response import TemplateResponse
 from django.urls import reverse
 from django.utils.html import format_html
 from unfold.admin import ModelAdmin, TabularInline
+from unfold.decorators import action, display
+from unfold.widgets import UnfoldAdminEmailInputWidget
 
 from accounts.roles import ALL_REGIONS, Role, has_role, region_scope
 from teams import services
@@ -16,6 +21,7 @@ from .csv_tools import CsvAdminMixin
 from .models import (
     AuditEvent,
     CustomField,
+    EmailLog,
     Event,
     EventCategory,
     PaymentPage,
@@ -431,6 +437,61 @@ class AuditEventAdmin(ModelAdmin):
             return None
 
     # The audit log is append-only.
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+class TestEmailForm(forms.Form):
+    to = forms.EmailField(label="Send to", widget=UnfoldAdminEmailInputWidget)
+
+
+@admin.register(EmailLog)
+class EmailLogAdmin(ModelAdmin):
+    """Every system email and whether the mail server took it. Read-only, like the audit log."""
+
+    list_display = ["created_at", "status_label", "template", "to", "subject", "team_display"]
+    list_filter = ["status", "template"]
+    search_fields = ["to", "subject", "team_label", "error"]
+    readonly_fields = [f.name for f in EmailLog._meta.fields]
+    actions_list = ["send_test"]
+
+    @display(description="Status", ordering="status",
+              label={"Accepted by the mail server": "success", "Failed": "danger"})
+    def status_label(self, obj):
+        return obj.get_status_display()
+
+    @admin.display(description="Team", ordering="team_label")
+    def team_display(self, obj):
+        return obj.team_label or "–"
+
+    @action(description="Send a test email", url_path="send-test", icon="send")
+    def send_test(self, request):
+        if not self.has_view_permission(request):
+            raise PermissionDenied
+        form = TestEmailForm(request.POST or None, initial={"to": request.user.email})
+        if request.method == "POST" and form.is_valid():
+            from core.emails import send_system_email
+
+            to = form.cleaned_data["to"]
+            try:
+                send_system_email(to, "Test email", "test", {"sender": request.user.email})
+            except Exception as exc:  # shown to the admin and kept in the log
+                messages.error(request, f"The mail server refused the test email to {to}: {exc}")
+            else:
+                messages.success(request, f"The mail server accepted the test email to {to}. "
+                                          "If it doesn't arrive, check spam, then the mail provider's activity log.")
+            return redirect("admin:core_emaillog_changelist")
+        return TemplateResponse(request, "admin/core/emaillog/test.html", {
+            **self.admin_site.each_context(request), "title": "Send a test email", "opts": self.model._meta,
+            "form": form, "change_url": reverse("admin:core_emaillog_changelist"),
+        })
+
     def has_add_permission(self, request):
         return False
 

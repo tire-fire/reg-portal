@@ -702,3 +702,33 @@ def log_event(kind, message, *, team=None, actor=None, **data):
         team=team, team_label=str(team) if team is not None else "",
         actor=actor, kind=kind, message=message, data=data,
     )
+
+
+class EmailLog(models.Model):
+    """Every system email the portal tried to send, and whether the mail server accepted it.
+
+    Accepted means handed to the mail server (e.g. SendGrid); delivery to the inbox happens after.
+    """
+
+    class Status(models.TextChoices):
+        SENT = "sent", "Accepted by the mail server"
+        FAILED = "failed", "Failed"
+
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    to = models.TextField(help_text="Recipients, comma-separated.")
+    subject = models.CharField(max_length=300)
+    template = models.CharField(max_length=100, help_text="Which email it was, e.g. verify or reminder.")
+    status = models.CharField(max_length=10, choices=Status.choices)
+    error = models.TextField(blank=True)
+    team = models.ForeignKey(
+        "teams.Team", on_delete=models.DO_NOTHING, db_constraint=False, null=True, blank=True, related_name="+",
+    )
+    team_label = models.CharField(max_length=250, blank=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        verbose_name = "email"
+        verbose_name_plural = "email log"
+
+    def __str__(self):
+        return f"{self.subject} → {self.to}"

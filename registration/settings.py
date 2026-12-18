@@ -315,6 +315,7 @@ UNFOLD = {
     "ENVIRONMENT": "registration.admin_site.environment_label",
     "DASHBOARD_CALLBACK": "registration.admin_site.dashboard",
     "SHOW_VIEW_ON_SITE": False,
+    "STYLES": [_static("admin/css/portal.css")],
     "COLORS": {
         # Tailwind's red palette, matching the logo and Pico's red theme.
         "primary": {
@@ -342,6 +343,7 @@ UNFOLD = {
                     {"title": "Documents", "icon": "description", "link": _admin_link("documents_document")},
                     {"title": "Region schedules", "icon": "event_upcoming", "link": _admin_link("core_regionschedule"), "permission": ORGANIZERS},
                     {"title": "Audit log", "icon": "history", "link": _admin_link("core_auditevent"), "permission": ADMIN_ONLY},
+                    {"title": "Email log", "icon": "mail", "link": _admin_link("core_emaillog"), "permission": ADMIN_ONLY},
                 ],
             },
             {

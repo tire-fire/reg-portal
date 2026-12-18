@@ -56,6 +56,11 @@
                         <form method="post" action="{% url 'admin:teams_team_resend' team.pk m.pk %}">{% csrf_token %}
                             {% component "unfold/components/button.html" with submit=1 variant="default" size="sm" %}{% if m.kind == "coach" %}Resend invite{% else %}Resend verification{% endif %}{% endcomponent %}
                         </form>
+                        {% if not m.declined_at %}
+                        <form method="post" action="{% url 'admin:teams_team_verify' team.pk m.pk %}" onsubmit="return confirm('Mark {{ m.email|escapejs }} as verified without them clicking the link? Only do this if you know the address is theirs.')">{% csrf_token %}
+                            {% component "unfold/components/button.html" with submit=1 variant="default" size="sm" %}Mark verified{% endcomponent %}
+                        </form>
+                        {% endif %}
                     {% endif %}
                     {% if can_manage and m.kind == "coach" %}
                         {% url 'admin:teams_team_coach' team.pk as coach_url %}

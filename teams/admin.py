@@ -761,6 +761,11 @@ class TeamAdmin(ModelAdmin):
                 name="teams_team_transition",
             ),
             path(
+                "<int:team_pk>/verify/<int:member_pk>/",
+                view(self.verify_view),
+                name="teams_team_verify",
+            ),
+            path(
                 "<int:team_pk>/resend/<int:member_pk>/",
                 view(self.resend_view),
                 name="teams_team_resend",
@@ -828,6 +833,18 @@ class TeamAdmin(ModelAdmin):
         try:
             services.resend(member, actor=request.user)
             messages.success(request, f"Requested a new link for {member.email}.")
+        except TeamRuleError as exc:
+            messages.error(request, str(exc))
+        return redirect("admin:teams_team_change", team.pk)
+
+    def verify_view(self, request, team_pk, member_pk):
+        team = self._managed_team(request, team_pk)
+        if request.method != "POST":
+            return redirect("admin:teams_team_change", team.pk)
+        member = get_object_or_404(TeamMember, team=team, pk=member_pk)
+        try:
+            services.staff_verify(member, actor=request.user)
+            messages.success(request, f"Marked {member.email} verified. It's recorded on the team's timeline.")
         except TeamRuleError as exc:
             messages.error(request, str(exc))
         return redirect("admin:teams_team_change", team.pk)

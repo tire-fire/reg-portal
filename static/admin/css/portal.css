@@ -1,0 +1,12 @@
+/* The ⋮ menu beside a related field (Change / Add another / View / Delete selected …) is a fixed
+   14rem wide and cuts the labels off. Let it fit its text, within the screen. */
+nav[id^="related-widget-wrapper-"] {
+    width: max-content !important;
+    min-width: 14rem;
+    max-width: calc(100vw - 2rem);
+}
+nav[id^="related-widget-wrapper-"] > a,
+nav[id^="related-widget-wrapper-"] > a > span {
+    overflow: visible !important;
+    text-overflow: clip !important;
+}
