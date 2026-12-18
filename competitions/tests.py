@@ -348,8 +348,10 @@ class AdminTests(CompetitionTestCase):
 
         upload = self.submit()
         path = upload.file.path
+        self.season.is_current = False
+        self.season.save(update_fields=["is_current"])
         with self.captureOnCommitCallbacks(execute=True):
-            purge_season(self.season, dry_run=False)
+            self.assertEqual(purge_season(self.season, dry_run=False), (1, 0))
             self.assertFalse(Submission.objects.exists())
             self.assertTrue(os.path.exists(path))
         self.assertFalse(os.path.exists(path))

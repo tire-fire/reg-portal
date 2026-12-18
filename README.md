@@ -258,9 +258,16 @@ visible to Viewers.
   and run **Download selected as ZIP**.
 
 When a document or submission is deleted, the portal removes its file after the database
-change commits. If storage is unavailable, run `python manage.py retry_file_deletions`
+change commits. A shared blank form stays available until the last region requesting it
+removes the form. If storage is unavailable, run `python manage.py retry_file_deletions`
 with the same private storage mounted after service is restored. The command exits with
 an error if any attempted deletions failed; it can also run periodically.
+If a queued file is already missing, first verify that the **correct volume**
+is mounted, not just that the storage directory exists. Then run
+`python manage.py retry_file_deletions --confirm-storage-online` to clear those missing paths.
+Don't use this option in scheduled jobs: an offline volume can look empty.
+Before rolling back file cleanup migrations, pause writes and run the retry command
+to drain pending blank form checks and file deletions.
 
 ## Styling
 

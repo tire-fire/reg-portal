@@ -3,11 +3,13 @@ import shutil
 import tempfile
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import timedelta
+from io import StringIO
 from unittest.mock import patch
 
 from django.core import mail
 from django.core.cache import cache
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.core.management import CommandError, call_command
 from django.db import DatabaseError, IntegrityError, connections, transaction
 from django.test import TestCase, TransactionTestCase, override_settings, skipUnlessDBFeature
 from django.urls import reverse
@@ -15,12 +17,13 @@ from django.utils import timezone
 
 from accounts.models import RoleMapping
 from core.models import Region, RegionSchedule, Season
+from core.privacy import erase_person
 from teams import services as team_services
 from teams.models import Team, TeamMember
 from teams.services import TeamRuleError
-from teams.tests import PASSWORD, links_in, path_of, registration, staff_user
+from teams.tests import links_in, path_of, registration, staff_user
 
-from competitions.models import Competition, CompetitionEntry, Submission, SubmissionSlot
+from competitions.models import Competition, CompetitionEntry, SubmissionSlot
 from core.models import AuditEvent
 
 from . import services
@@ -355,12 +358,10 @@ class DocumentTests(DocumentCase):
         self.assertFalse(os.path.exists(path))
 
     def test_storage_failure_is_retryable_after_commit(self):
-        from django.core.management import call_command
-
         self.upload(self.resume, self.ana)
         doc = Document.objects.get()
         path = doc.file.path
-        with patch.object(private_storage, "delete", side_effect=OSError("Unavailable")), self.assertLogs(level="ERROR"):
+        with patch("documents.models.Path.unlink", side_effect=OSError("Unavailable")), self.assertLogs(level="ERROR"):
             with self.captureOnCommitCallbacks(execute=True):
                 doc.delete()
         self.assertFalse(Document.objects.exists())
@@ -371,22 +372,33 @@ class DocumentTests(DocumentCase):
         self.assertFalse(PendingFileDeletion.objects.exists())
 
     def test_missing_volume_preserves_one_retry_for_duplicate_deletions(self):
-        from django.core.management import call_command
-
         doc = services.store(self.team, self.resume_req, self.ana, pdf())
         path = doc.file.path
         offline = self.media + ".offline"
         os.rename(self.media, offline)
+        os.mkdir(self.media)  # The bare mountpoint is still visible when the volume is offline.
         try:
             with self.assertLogs(level="ERROR"), self.captureOnCommitCallbacks(execute=True):
                 doc.delete()
                 PendingFileDeletion.schedule(doc.file, "default")
+            with self.assertRaisesMessage(CommandError, "--confirm-storage-online"):
+                call_command("retry_file_deletions", stderr=StringIO())
             self.assertEqual(PendingFileDeletion.objects.get().name, doc.file.name)
         finally:
+            os.rmdir(self.media)
             os.rename(offline, self.media)
         self.assertTrue(os.path.exists(path))
         call_command("retry_file_deletions")
         self.assertFalse(os.path.exists(path))
+        self.assertFalse(PendingFileDeletion.objects.exists())
+
+    def test_verified_volume_clears_retry_when_upload_directory_is_gone(self):
+        doc = services.store(self.team, self.resume_req, self.ana, pdf())
+        shutil.rmtree(os.path.dirname(doc.file.path))
+        with self.assertLogs(level="ERROR"), self.captureOnCommitCallbacks(execute=True):
+            doc.delete()
+        self.assertEqual(PendingFileDeletion.objects.get().name, doc.file.name)
+        call_command("retry_file_deletions", "--confirm-storage-online")
         self.assertFalse(PendingFileDeletion.objects.exists())
 
     def test_files_kept_when_member_removal_rolls_back(self):
@@ -402,6 +414,38 @@ class DocumentTests(DocumentCase):
 @skipUnlessDBFeature("has_select_for_update_nowait", "has_select_for_no_key_update")
 class ConcurrentUploadTests(PrivateMediaMixin, TransactionTestCase):
     serialized_rollback = True
+
+    def test_erasing_contact_prevents_upload_after_document_collection(self):
+        team = team_services.register_team(Season.current(), registration())
+        member = team.captain
+        requirement = DocumentRequirement.objects.create(
+            schedule=set_schedule(team.season, team.region), doc_type=DocumentType.objects.create(name="Resume"))
+        save = TeamMember.save
+
+        def upload_between_delete_and_anonymization():
+            try:
+                with transaction.atomic():
+                    with connections["default"].cursor() as cursor:
+                        cursor.execute("SET LOCAL lock_timeout = '250ms'")
+                    services.store(team, requirement, member, pdf())
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            def save_after_concurrent_attempt(contact, *args, **kwargs):
+                with self.assertRaises(DatabaseError) as blocked:
+                    pool.submit(upload_between_delete_and_anonymization).result(timeout=5)
+                cause = blocked.exception.__cause__
+                self.assertEqual(getattr(cause, "sqlstate", None) or getattr(cause, "pgcode", None), "55P03")
+                return save(contact, *args, **kwargs)
+
+            with patch.object(TeamMember, "save", save_after_concurrent_attempt):
+                erase_person(member.email)
+
+        member.refresh_from_db()
+        self.assertNotEqual(member.email, "captain@example.edu")
+        self.assertFalse(Document.objects.exists())
+        self.assertFalse(os.listdir(self.media))
 
     def test_first_team_upload_serializes_a_competing_upload(self):
         team = team_services.register_team(Season.current(), registration())
@@ -669,19 +713,28 @@ class GradingTests(DocumentCase):
 
 
 class BlankFormFileTests(DocumentCase):
-    def test_shared_blank_form_stays_until_its_last_request_goes(self):
-        import os
-
+    def setUp(self):
+        super().setUp()
         self.resume_req.template.save("form.pdf", pdf(), save=True)
-        copy = DocumentRequirement.objects.create(schedule=set_schedule(self.season, Region.objects.get(
-            code="nationals")), doc_type=self.resume, template=self.resume_req.template.name)
-        path = self.resume_req.template.path
+        self.copy = DocumentRequirement.objects.create(
+            schedule=set_schedule(self.season, Region.objects.get(code="nationals")),
+            doc_type=self.resume, template=self.resume_req.template.name,
+        )
+        self.path = self.resume_req.template.path
+
+    def test_shared_blank_form_stays_until_its_last_request_goes(self):
         self.resume_req.delete()
-        self.assertTrue(os.path.exists(path))
+        self.assertTrue(os.path.exists(self.path))
         with self.captureOnCommitCallbacks(execute=True):  # files go once the deletion commits
-            copy.delete()
-        self.assertFalse(os.path.exists(path))
+            self.copy.delete()
+        self.assertFalse(os.path.exists(self.path))
         self.resume.delete()  # a type with no requests left can go
+
+    def test_bulk_deletion_removes_the_shared_form_after_commit(self):
+        with self.captureOnCommitCallbacks(execute=True):
+            DocumentRequirement.objects.filter(pk__in=[self.resume_req.pk, self.copy.pk]).delete()
+            self.assertTrue(os.path.exists(self.path))
+        self.assertFalse(os.path.exists(self.path))
 
 
 class TeamPageDocumentsCardTests(DocumentCase):
