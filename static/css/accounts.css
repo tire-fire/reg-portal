@@ -36,10 +36,6 @@
   border-block-start: 1px solid var(--line);
 }
 
-.account-staff-path .actions + p {
-  margin-block-start: 1rem;
-}
-
 .account-details dd {
   margin-inline-start: 0;
 }

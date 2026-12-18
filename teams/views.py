@@ -29,7 +29,6 @@ from .forms import (
     RequiredMemberForm,
     TeamDetailsForm,
     check_member_emails,
-    coach_row_capacity,
 )
 from .models import Team, TeamMember
 from .services import TeamRuleError
@@ -104,25 +103,17 @@ def register(request, code=None):
 
     all_rules = [rules for _, rules in open_regions]
     max_members = max(max(r.max_students for r in all_rules) - 1, 0)
-    coach_limit = coach_row_capacity()
-    max_coaches = min(coach_limit, max(r.max_coaches for r in all_rules))
-    coach_import = (
-        f"Online registration supports up to {coach_limit} coaches. "
-        "Ask your organizers to import your team by CSV."
-    )
+    max_coaches = max(r.max_coaches for r in all_rules)
     MemberFormSet = django_forms.formset_factory(MemberForm, extra=0, max_num=max_members)
     CoachFormSet = django_forms.formset_factory(
-        RegistrationCoachForm, extra=max_coaches, max_num=max_coaches, absolute_max=coach_limit
+        RegistrationCoachForm, extra=max_coaches, max_num=max_coaches
     )
     region_limits = {
         region.pk: {
             "members": max(rules.max_students - 1, 0),
             "min_coaches": rules.min_coaches,
-            "max_coaches": min(rules.max_coaches, coach_limit),
-            "coaches": rules.coach_summary() + "." + (
-                f" {coach_import}" if rules.min_coaches > coach_limit else
-                f" Online registration accepts up to {coach_limit}." if rules.max_coaches > coach_limit else ""
-            ),
+            "max_coaches": rules.max_coaches,
+            "coaches": rules.coach_summary() + ".",
         }
         for region, rules in open_regions
     }
@@ -152,10 +143,8 @@ def register(request, code=None):
 
     form_valid, coaches_valid, members_valid = (item.is_valid() for item in (form, coaches, members))
     coach_error = None
-    rules = form.region_rules.get(form.cleaned_data.get("region")) if form.is_bound else None
-    if rules and rules.min_coaches > coach_limit:
-        coach_error = f"This region requires at least {rules.min_coaches} coaches. {coach_import}"
-    elif form_valid and coaches_valid:
+    if form_valid and coaches_valid:
+        rules = form.region_rules[form.cleaned_data["region"]]
         coach_rows = tuple(
             (row.cleaned_data["full_name"], row.cleaned_data["email"]) for row in coaches if not row.is_blank
         )
@@ -207,8 +196,6 @@ def register(request, code=None):
             "form": form,
             "members": members,
             "coaches": coaches,
-            "coach_limit": coach_limit,
-            "coach_import": coach_import,
             "coach_error": coach_error,
             "registration_errors": _registration_errors(form, coaches, members, coach_error) if form.is_bound else (),
             "registration_available": True,

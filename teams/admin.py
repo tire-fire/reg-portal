@@ -6,6 +6,7 @@ the same rules as the team-facing pages (teams.services) and is logged to the
 team's timeline.
 """
 
+import re
 from collections import Counter
 from datetime import timedelta
 from itertools import chain
@@ -44,7 +45,7 @@ from core.us_states import STATES as US_STATES
 from . import services
 from . import csv_import
 from .exports import people_csv, roster_csv, teams_csv
-from .forms import TEAM_MEMBER_EMAIL_MAX_LENGTH, coach_row_capacity
+from .forms import TEAM_MEMBER_EMAIL_MAX_LENGTH
 from .models import Team, TeamMember
 from .services import TeamRuleError
 
@@ -557,7 +558,6 @@ class TeamAdmin(ModelAdmin):
                 return redirect("admin:teams_team_change", team.pk)
         return self._admin_page(
             request, "admin/teams/team/add.html", "Add team", form=form, season=season, region_rules=region_rules,
-            needs_csv=max_coaches > coach_row_capacity(),
         )
 
     @action(description="Export CSV", url_path="export-csv", icon="download", permissions=["view"])
@@ -1068,15 +1068,17 @@ class StaffTeamForm(forms.Form):
         super().__init__(data)
         self.fields["region"].queryset = regions
         self.coach_fields = []
-        capacity = coach_row_capacity()
-        # Keep submitted rows when a region lowers its limit during entry.
-        for row in range(1, (capacity if data else min(max_coaches, capacity)) + 1):
-            suffix = f"_{row}" if row > 1 else ""
+        suffixes = {f"_{row}" if row > 1 else "" for row in range(1, max_coaches + 1)}
+        # Keep only the submitted extra rows when a region lowers its limit.
+        if data is not None:
+            for key in data:
+                match = re.fullmatch(r"coach_(?:name|email)(_(?:[2-9]|[1-9][0-9]+))?", key)
+                if match:
+                    suffixes.add(match[1] or "")
+        for suffix in sorted(suffixes, key=lambda value: (len(value), value)):
             name, email = f"coach_name{suffix}", f"coach_email{suffix}"
-            if row > max_coaches and name not in data and email not in data:
-                continue
             self.coach_fields.append((name, email))
-            label = "Coach" if row == 1 else f"Coach {row}"
+            label = f"Coach {suffix[1:]}" if suffix else "Coach"
             self.fields[name] = forms.CharField(
                 label=f"{label} name", max_length=200, required=False, widget=UnfoldAdminTextInputWidget,
             )
@@ -1100,13 +1102,6 @@ class StaffTeamForm(forms.Form):
             elif data[email]:
                 coaches.append((data[name], data[email]))
 
-        if any(
-            key.startswith(("coach_name_", "coach_email_")) and key not in self.fields and self.data[key].strip()
-            for key in self.data
-        ):
-            self.add_error(
-                None, "Use the available coach fields or import the team by CSV.",
-            )
         data["coaches"] = tuple(coaches)
         return data
 

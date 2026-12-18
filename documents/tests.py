@@ -249,13 +249,18 @@ class DocumentTests(DocumentCase):
         DocumentType.objects.update(order=1)
         team_type = DocumentType.objects.create(name="Team form", applies_to=DocumentType.AppliesTo.TEAM)
         requirement = DocumentRequirement.objects.create(schedule=self.west_schedule, doc_type=team_type)
+        anchors = (
+            f"document-{requirement.pk}-team",
+            f"document-{self.resume_req.pk}-{self.team.captain.pk}",
+            f"document-{self.resume_req.pk}-{self.ana.pk}",
+        )
         for order in (2, 0):
             with self.subTest(order=order):
                 DocumentType.objects.filter(pk=team_type.pk).update(order=order)
                 page = self.client.get(self.url)
-                self.assertContains(page, f'<h4 id="document-{requirement.pk}-team">Team form</h4>', count=1)
-                for member in (self.team.captain, self.ana):
-                    self.assertContains(page, f'<h4 id="document-{self.resume_req.pk}-{member.pk}">Resume</h4>', count=1)
+                for anchor in anchors:
+                    self.assertContains(page, f'id="{anchor}"', count=1)
+                    self.assertContains(page, f'id="{anchor}-file"', count=1)
 
     def test_member_removed_during_upload_is_not_offered_for_retry(self):
         response = self.upload_during_change(
@@ -333,6 +338,26 @@ class DocumentTests(DocumentCase):
                 self.assertContains(response, error)
                 self.assertContains(response, 'aria-invalid="true"', count=1)
                 self.assert_only_current_pdf(current)
+
+    def test_uploads_admitted_before_the_roster_deadline_can_finish_at_it(self):
+        admitted_at = timezone.now()
+        deadline = admitted_at + timedelta(minutes=1)
+        set_schedule(self.season, west(), roster_deadline=deadline)
+        now = admitted_at
+
+        def reach_deadline():
+            nonlocal now
+            now = deadline
+
+        for link, via in ((None, Document.Via.TEAM), (self.student_link(), Document.Via.LINK)):
+            with self.subTest(via=via), patch("django.utils.timezone.now", side_effect=lambda: now):
+                now = admitted_at
+                response = self.upload_during_change(reach_deadline, link=link, file=pdf(f"{via}.pdf"))
+                self.assertRedirects(response, link or self.url, fetch_redirect_response=False)
+                self.assertContains(self.post_resume(link, pdf("too-late.pdf")), "The roster deadline passed")
+                saved = Document.objects.get(is_current=True)
+                self.assertEqual(saved.original_name, f"{via}.pdf")
+                self.assertEqual(saved.uploaded_via, via)
 
     def test_roster_deadline_blocks_team_and_student_uploads_and_retries(self):
         now = timezone.now()
@@ -944,9 +969,13 @@ class RegionDocumentTests(DocumentCase):
         services.store(self.team, self.resume_req, self.ana, pdf(), actor=self.admin)
         page = self.client.get(reverse("teams:dashboard"))
         self.assertContains(page, "What's due")
-        self.assertContains(page, "<h3>Western</h3>", html=True)
-        self.assertContains(page, "<h3>National CCDC</h3>", html=True)
-        self.assertContains(page, "Report")
+        groups = {group: items for group, items in page.context["whats_due"]}
+        resume_url = f"{self.url}#document-{self.resume_req.pk}-{self.ana.pk}"
+        report_url = reverse("competitions:team_detail", args=[self.team.team_id, self.national.pk])
+        self.assertIn(("Resume", resume_url), [(item.name, item.url) for item in groups[west()]])
+        self.assertIn(("Report", report_url), [(item.name, item.url) for item in groups[self.national]])
+        self.assertContains(page, f'href="{resume_url}"')
+        self.assertContains(page, f'href="{report_url}"')
         self.assertContains(page, "Missing")
         self.assertContains(page, "waiting for review")
 
@@ -995,7 +1024,8 @@ class RegionDocumentTests(DocumentCase):
                 self.assertFalse(mail.outbox)
 
                 self.client.post(url, {**data, "send": "1"})
-                contacts, *students = mail.outbox
+                contacts, = [m for m in mail.outbox if self.team.captain.email in m.to]
+                students = [m for m in mail.outbox if m is not contacts]
                 self.assertIn("Resume for Ana Ruiz", contacts.body)
                 self.assertIn("Media release for Ana Ruiz", contacts.body)
                 self.assertEqual("can get upload links" in contacts.body, resume_open)
@@ -1006,16 +1036,51 @@ class RegionDocumentTests(DocumentCase):
                     self.assertIn("/documents/u/", student.body)
                 mail.outbox.clear()
 
-    def test_competition_reminder_covers_its_submissions(self):
+    def test_student_reminders_recheck_each_window_during_delivery(self):
+        ben = team_services.add_member(self.team, full_name="Ben Fox", email="ben@example.edu")
+        now = timezone.now()
+        resume_deadline = now + timedelta(minutes=1)
+        release_deadline = now + timedelta(minutes=2)
+        for requirement, deadline in ((self.resume_req, resume_deadline), (self.release_req, release_deadline)):
+            DocumentRequirement.objects.filter(pk=requirement.pk).update(due_by_registration=False, due_at=deadline)
+        send = services.send_system_email
+
+        def send_and_advance(to, subject, template, context):
+            nonlocal now
+            send(to, subject, template, context)
+            if template == "reminder_member":
+                now = release_deadline
+
+        with patch("django.utils.timezone.now", side_effect=lambda: now), \
+                patch.object(services, "send_system_email", side_effect=send_and_advance):
+            plans = services.plan_reminders([self.team])
+            now = resume_deadline
+            sent = services.send_reminders(plans, message="", actor=self.admin)
+
+        self.assertEqual(sent, 2)
+        contacts, = [m for m in mail.outbox if self.team.captain.email in m.to]
+        student, = [m for m in mail.outbox if m.to == [self.ana.email]]
+        self.assertFalse(any(ben.email in m.to for m in mail.outbox))
+        self.assertIn("Resume for Ana Ruiz", contacts.body)
+        self.assertIn("Media release", student.body)
+        self.assertNotIn("Resume", student.body)
+
+    def test_competition_reminder_only_considers_selected_submissions(self):
         self.team.state = TeamState.objects.get(slug="registered")
         self.team.save()
         self.move_to_nationals()
         CompetitionEntry.objects.create(competition=self.national, team=self.team)
         report = SubmissionSlot.objects.create(competition=self.national, name="Report")
+        appendix = SubmissionSlot.objects.create(competition=self.national, name="Appendix", required=False)
         self.client.force_login(self.admin)
         url = reverse("admin:competitions_competition_remind", args=[self.national.pk])
-        self.client.post(url, {"items": [f"slot:{report.pk}"], "audience": "missing", "message": "", "send": "1"})
-        self.assertTrue(any("National CCDC: Report" in m.body for m in mail.outbox))
+        data = {"audience": "missing", "message": "", "send": "1"}
+        self.client.post(url, {**data, "items": [f"slot:{appendix.pk}"]})
+        self.assertFalse(mail.outbox)
+        self.client.post(url, {**data, "items": [f"slot:{report.pk}"], "audience": "all"})
+        reminder, = mail.outbox
+        self.assertIn("National CCDC: Report", reminder.body)
+        self.assertNotIn("Appendix", reminder.body)
         self.national.refresh_from_db()
         self.assertIsNotNone(self.national.reminded_at)
 

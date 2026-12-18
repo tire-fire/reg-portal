@@ -451,6 +451,15 @@ class RegionRegistrationLinkTests(TestCase):
 
 
 class HealthCheckTests(TestCase):
+    def test_header_uses_collected_logo_and_omits_missing_logo(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory() as root, self.settings(DEBUG=False, STATIC_ROOT=root, SITE_LOGO="custom.png"):
+            self.assertNotContains(self.client.get(reverse("home")), "custom.png")
+            Path(root, "custom.png").touch()
+            self.assertContains(self.client.get(reverse("home")), 'src="/static/custom.png"')
+
     def test_missing_page_needs_no_database(self):
         with self.settings(DEBUG=False), self.assertNumQueries(0):
             response = self.client.get("/missing-page/")

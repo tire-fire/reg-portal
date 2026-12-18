@@ -12,9 +12,6 @@
                 </ul>
             </details>
         {% endif %}
-        {% if needs_csv %}
-            <p>For more coaches than fit on this form, use <a class="portal-link" href="{% url 'admin:teams_team_import_csv' %}">Import CSV</a>.</p>
-        {% endif %}
     {% else %}
         <p>Select a current season before adding teams.</p>
     {% endif %}

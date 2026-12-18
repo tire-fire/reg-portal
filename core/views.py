@@ -78,26 +78,31 @@ def _event_number(value):
 
 
 def _event_filters(query):
-    """Resolve public filters and keep only their canonical values for links."""
+    """Carry only calendar parameters. Resolve them against the listing's options."""
     filters = QueryDict(mutable=True)
     if query.get("when") == "past":
         filters["when"] = "past"
-    region = None
     if slug_re.fullmatch(code := query.get("region", "")):
-        region = Region.objects.filter(active=True, code=code).first()
-        if region:
-            filters["region"] = region.code
-    category = None
+        filters["region"] = code
     if category_id := _event_number(query.get("category", "")):
-        category = EventCategory.objects.filter(pk=category_id).first()
-        if category:
-            filters["category"] = str(category.pk)
-    return region, category, filters
+        filters["category"] = str(category_id)
+    return filters
 
 
 def event_list(request):
     portal = PortalSettings.load()
-    region, category, filters = _event_filters(request.GET)
+    filters = _event_filters(request.GET)
+    regions = Region.objects.filter(active=True)
+    categories = EventCategory.objects.all()
+    region = category = None
+    if code := filters.get("region"):
+        region = next((r for r in regions if r.code == code), None)
+        if not region:
+            del filters["region"]
+    if category_id := filters.get("category"):
+        category = next((c for c in categories if str(c.pk) == category_id), None)
+        if not category:
+            del filters["category"]
     show_past = "when" in filters
     events = _public_events().defer("body")
     if region:
@@ -129,8 +134,8 @@ def event_list(request):
             "show_past": show_past,
             "page": page,
             "calendar_query": filters,
-            "regions": Region.objects.filter(active=True),
-            "categories": EventCategory.objects.all(),
+            "regions": regions,
+            "categories": categories,
             "selected_region": region,
             "selected_category": category,
         },
@@ -154,7 +159,7 @@ def event_detail(request, pk):
             Event.objects.published().filter(competition__parent=competition)
             .only("title", "starts_at", "ends_at", "all_day").order_by("starts_at", "pk")
         )
-    _, _, calendar_query = _event_filters(request.GET)
+    calendar_query = _event_filters(request.GET)
     show_past = "when" in calendar_query
     if show_past and (page := _event_number(request.GET.get("page", ""))) and page > 1:
         calendar_query["page"] = str(page)

@@ -6,6 +6,7 @@ from django.contrib.auth.decorators import login_required
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.http import FileResponse, Http404
 from django.shortcuts import get_object_or_404, redirect, render
+from django.utils import timezone
 from django.views.decorators.http import require_POST
 
 from accounts.roles import Role, has_role
@@ -49,12 +50,15 @@ def _upload(request, team, *, via, link_member=None, staff=False):
         member = next((person for person in team.members.all() if person.pk == member_id), None)
         if member is None:
             return form, None, None
-    slot = services.upload_slot(team, data.get("requirement"), member, via_link=link_member is not None, staff=staff)
+    admitted_at = None if staff else timezone.now()
+    slot = services.upload_slot(
+        team, data.get("requirement"), member, via_link=link_member is not None, staff=staff, now=admitted_at,
+    )
     document = None
     if valid and slot and slot.can_upload:
         try:
             document = services.store(
-                team, slot.requirement, slot.member, data["file"], actor=request.user, via=via, enforce_window=not staff,
+                team, slot.requirement, slot.member, data["file"], actor=request.user, via=via, admitted_at=admitted_at,
             )
         except ValidationError as exc:
             form.add_error("file", exc)

@@ -80,7 +80,7 @@ def _state(value):
     return STATE_BY_NAME.get(value.lower())
 
 
-def build(key, rows, season=None):
+def build(key, rows):
     """One team's rows -> (TeamResult, Registration or None)."""
     result = TeamResult(key=key, lines=[line for line, _ in rows], people=len(rows))
     errors = result.errors
@@ -131,13 +131,6 @@ def build(key, rows, season=None):
             members.append((name, email, None, {}, role == "alternate", graduate))
     if captain is None:
         errors.append("No captain.")
-    if result.region is not None and season is not None:
-        from core import rules as team_rules
-
-        try:
-            services.check_coaches(team_rules.rules_for(season, result.region), len(coaches))
-        except TeamRuleError as exc:
-            errors.append(str(exc))
     if errors:
         return result, None
     return result, Registration(
@@ -162,7 +155,7 @@ def run(season, text, *, staff, commit=False, send_invites=True):
     results = []
     candidates = []
     for key, rows in read(text).items():
-        result, reg = build(key, rows, season)
+        result, reg = build(key, rows)
         results.append(result)
         if result.region and not has_role(staff, Role.ORGANIZER, result.region):
             result.errors.insert(0, f"You can't add teams to {result.region}.")

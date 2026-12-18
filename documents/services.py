@@ -234,14 +234,14 @@ def _applies_to_slot(doc_type, member):
     return doc_type.applies_to_member(member) and not (member.kind == TeamMember.Kind.COACH and member.declined_at)
 
 
-def upload_slot(team, requirement_id, member, *, via_link=False, staff=False):
+def upload_slot(team, requirement_id, member, *, via_link=False, staff=False, now=None):
     """Resolve a posted slot without loading the checklist or current PDFs."""
     if requirement_id is None:
         return None
     requirement = _requirements_for(team, member=member if via_link else None).filter(pk=requirement_id).first()
     if requirement is None or not _applies_to_slot(requirement.doc_type, member):
         return None
-    can_upload, message = (True, "") if staff else upload_window(requirement, team)
+    can_upload, message = (True, "") if staff else upload_window(requirement, team, now)
     return Slot(requirement, member, None, can_upload=can_upload, upload_message=message)
 
 
@@ -270,8 +270,8 @@ def _lock_team(team_id):
 
 
 @transaction.atomic
-def store(team, requirement, member, upload, *, actor=None, via=Document.Via.TEAM, enforce_window=False):
-    """Save an upload as the current document for this requirement and person; older ones become history."""
+def store(team, requirement, member, upload, *, actor=None, via=Document.Via.TEAM, admitted_at=None):
+    """Save the current upload, checking live window rules at admission time for non-staff uploads."""
     validate_pdf(upload, requirement.doc_type)
     digest = hashlib.sha256()
     for chunk in upload.chunks():
@@ -303,8 +303,8 @@ def store(team, requirement, member, upload, *, actor=None, via=Document.Via.TEA
     if live_requirement.template != requirement.template:
         raise ValidationError("The blank form changed. Check the current instructions and select your PDF again.")
     requirement = live_requirement
-    if enforce_window:
-        open_, message = upload_window(requirement, live_team)
+    if admitted_at is not None:
+        open_, message = upload_window(requirement, live_team, admitted_at)
         if not open_:
             raise ValidationError(message)
     doc_type = requirement.doc_type
@@ -555,11 +555,11 @@ def plan_reminders(teams, *, keys=None, missing_only=True):
     """Who gets what. keys limits it to some "doc:<id>" / "slot:<id>" items (all of the team's if None)."""
     plans = []
     include_documents = keys is None or any(key.startswith("doc:") for key in keys)
-    include_submissions = keys is None or any(key.startswith("slot:") for key in keys)
+    slot_ids = None if keys is None else {key.removeprefix("slot:") for key in keys if key.startswith("slot:")}
     for team in teams:
         items = document_items(team) if include_documents else []
-        if include_submissions:
-            items.extend(submission_items(team))
+        if slot_ids is None or slot_ids:
+            items.extend(submission_items(team, slot_ids=slot_ids))
         items = [i for i in items if (keys is None or i.key in keys)
                  and (i.outstanding or (keys is not None and not missing_only))]
         if not items:
@@ -581,17 +581,23 @@ def send_reminders(plans, *, message, actor, subject="Reminder: documents and su
     message = message.strip()
     for plan in plans:
         team = plan.team
-        if recipients := plan.recipients:
-            send_system_email(recipients, f"{subject} ({team.team_id})", "reminder", {
-                "team": team, "items": plan.items, "message": message, "has_student_links": bool(plan.people),
-                "link": absolute_url(f"{reverse('teams:dashboard')}?team={team.team_id}"),
-            })
-            sent += 1
+        has_student_links = False
         for member, items in plan.people:
+            window = _upload_windows(team)
+            items = [item for item in items if window(item.requirement)[0]]
+            if not items:
+                continue
             send_system_email(member.email, f"{subject} ({team.team_id})", "reminder_member", {
                 "team": team, "member": member, "items": items, "message": message,
                 "link": _member_upload_url(member),
                 "days": settings.DOCUMENT_LINK_MAX_AGE // 86400,
+            })
+            sent += 1
+            has_student_links = True
+        if recipients := plan.recipients:
+            send_system_email(recipients, f"{subject} ({team.team_id})", "reminder", {
+                "team": team, "items": plan.items, "message": message, "has_student_links": has_student_links,
+                "link": absolute_url(f"{reverse('teams:dashboard')}?team={team.team_id}"),
             })
             sent += 1
         names = ", ".join(sorted({f"{i.name}" + (f" ({i.who})" if i.who else "") for i in plan.items}))

@@ -54,8 +54,8 @@ class CsvImportScreeningTests(TestCase):
         self.season.region_schedules.create(region=other, min_coaches=1, max_coaches=2)
         build = csv_import.build
 
-        def close_after_screening(key, rows, season):
-            result = build(key, rows, season)
+        def close_after_screening(key, rows):
+            result = build(key, rows)
             if key == "beta":
                 Region.objects.filter(pk=other.pk).update(active=False)
             return result
@@ -78,6 +78,20 @@ class CsvImportScreeningTests(TestCase):
             result, = csv_import.run(self.season, CSV, staff=self.staff, commit=True)
         self.assertIn("A team needs at least 2 coaches.", result.errors)
         self.assertFalse(Team.objects.exists())
+
+    def test_confirmation_accepts_coaches_when_rules_loosen_during_screening(self):
+        self.season.region_schedules.filter(pk=self.schedule.pk).update(min_coaches=2)
+        build = csv_import.build
+
+        def loosen_after_build(*args):
+            result = build(*args)
+            self.season.region_schedules.filter(pk=self.schedule.pk).update(min_coaches=1)
+            return result
+
+        with patch.object(csv_import, "build", side_effect=loosen_after_build):
+            result, = csv_import.run(self.season, CSV, staff=self.staff, commit=True)
+        self.assertEqual(result.errors, [])
+        self.assertEqual([coach.email for coach in Team.objects.get().coaches], ["chris@example.org"])
 
 
 @skipUnlessDBFeature("has_select_for_no_key_update")

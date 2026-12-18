@@ -32,19 +32,9 @@
     --portal-warn-wash: color-mix(in oklab, var(--portal-warning) 9%, var(--portal-paper));
 }
 
-/* Unfold owns the navigation, forms, and table scroll containers. */
-body, #main { background: var(--portal-canvas); }
-body { accent-color: var(--color-primary-600); }
-
-::selection { background: var(--color-primary-700); color: var(--color-white); }
-
 :where(a[href], button, input, select, textarea, summary, [tabindex], [contenteditable]):focus-visible {
     outline: 2px solid var(--portal-link);
     outline-offset: 2px;
-}
-
-:is(a, button, input):not(:disabled, [aria-disabled="true"], .cursor-not-allowed).bg-primary-600:hover {
-    background-color: var(--color-primary-700);
 }
 
 div:has(> #header-inner) {
@@ -67,23 +57,6 @@ div:has(> #header-inner) {
     #header-inner > div > :first-child { min-inline-size: min(100%, 12rem); }
     #header-inner > div > :last-child { flex-wrap: wrap; }
 }
-
-.overflow-x-auto:has(> #result_list),
-.change-form .formset-wrapper,
-#content > .overflow-auto:has(> table) {
-    max-inline-size: 100%;
-    border-color: var(--portal-line);
-    box-shadow: none;
-}
-
-#result_list thead,
-.change-form table.formset thead,
-#content > .overflow-auto > table thead {
-    background: var(--portal-canvas);
-}
-
-#result_list :is(td, th),
-#content > .overflow-auto > table td { font-variant-numeric: tabular-nums; }
 
 #result_list .data-row > :is(td, th),
 #content > .overflow-auto > table td { overflow-wrap: break-word; }

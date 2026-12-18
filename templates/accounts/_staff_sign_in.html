@@ -1,0 +1,21 @@
+{% if oidc_enabled %}
+  <p>Use your organization's single sign-on (SSO).</p>
+{% elif local_staff %}
+  <p>Use your staff email and password to access the staff portal.</p>
+{% elif emergency_login %}
+  <p class="notice">Only emergency administrator login is available. Other staff should contact their administrator.</p>
+{% else %}
+  <p class="notice">Staff sign-in is unavailable. Contact your administrator.</p>
+{% endif %}
+{% if oidc_enabled or local_staff or emergency_login %}
+  <div class="actions">
+    {% if oidc_enabled %}
+      <a href="{% url 'oidc_authentication_init' %}?next={{ staff_next|urlencode }}" class="button-link{% if embedded %} secondary outline{% endif %}">Sign in with SSO</a>
+    {% endif %}
+    {% if local_staff or emergency_login %}
+      <a href="{% if not embedded %}{% url 'accounts:login' %}?next={{ staff_next|urlencode }}{% endif %}{% if embedded or emergency_login %}#id_username{% endif %}"{% if not embedded and local_staff %} class="button-link{% if oidc_enabled %} secondary outline{% endif %}"{% endif %}>
+        {% if local_staff %}Log in with a password{% else %}Emergency administrator login{% endif %}
+      </a>
+    {% endif %}
+  </div>
+{% endif %}

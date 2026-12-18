@@ -1,7 +1,6 @@
 from itertools import chain
 
 from django import forms
-from django.conf import settings
 from django.contrib.auth import password_validation
 from django.utils.html import format_html
 
@@ -18,12 +17,6 @@ SCHOOL_REGISTERED = (
     "A team from this school is already registered this season. If you're on that team, "
     "ask its captain or coach to add you instead of registering again."
 )
-
-
-def coach_row_capacity():
-    # Each coach posts a name and email. Reserve half the request for the
-    # captain, school, custom questions and roster, not a second team rule.
-    return settings.DATA_UPLOAD_MAX_NUMBER_FIELDS // 4
 
 
 def _check_passwords(form):

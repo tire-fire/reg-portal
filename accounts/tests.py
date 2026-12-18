@@ -241,11 +241,14 @@ class LocalStaffTests(TestCase):
             for enabled in (False, True):
                 with self.subTest(page=name, emergency=enabled), self.settings(BREAK_GLASS_LOGIN=enabled):
                     response = self.client.get(reverse(name))
-                    self.assertContains(response, "Staff sign-in is unavailable", count=int(not enabled))
-                    self.assertContains(response, "Only emergency administrator login is available", count=int(enabled))
                     self.assertNotContains(response, "Log in with a password")
-                    self.assertNotContains(response, "use the password form")
-                    self.assertContains(response, "Emergency administrator login", count=int(enabled))
+                    if enabled:
+                        self.assertContains(response, "Only emergency administrator login is available")
+                        self.assertContains(response, "Emergency administrator login")
+                        self.assertNotContains(response, "Staff sign-in is unavailable")
+                    else:
+                        self.assertContains(response, "Staff sign-in is unavailable")
+                        self.assertNotContains(response, "Emergency administrator login")
 
     @override_settings(LOCAL_STAFF_LOGIN=True)
     def test_inactive_only_region_hides_creation_actions(self):
@@ -387,16 +390,18 @@ class RegistrationLoginTests(TestCase):
             email="sso-staff@example.test", auth_source=User.Source.OIDC, oidc_groups=["registration-viewers"],
         )
         preserves_next = f"{self.admin}?source=menu&tab=teams"
+        oidc_path = re.escape(reverse("oidc_authentication_init"))
         for page, next_url, expected in (
             ("accounts:login", reverse("teams:register"), self.staff_landing),
             ("accounts:login", self.regional, self.staff_landing),
             ("accounts:staff_login", self.regional, self.staff_landing),
             ("accounts:login", preserves_next, [preserves_next]),
+            ("accounts:staff_login", preserves_next, [preserves_next]),
         ):
             with self.subTest(page=page, next_url=next_url):
                 self.client.logout()
                 response = self.client.get(reverse(page, query={"next": next_url}))
-                response_link = re.search(r'href="([^"]+)"[^>]*>Sign in with SSO</a>', response.content.decode())
+                response_link = re.search(rf'href="({oidc_path}\?[^"]+)"', response.content.decode())
                 self.assertIsNotNone(response_link)
                 provider_redirect = self.client.get(unescape(response_link.group(1)))
                 state = parse_qs(urlsplit(provider_redirect["Location"]).query)["state"][0]

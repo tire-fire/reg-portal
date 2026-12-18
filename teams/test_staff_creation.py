@@ -1,5 +1,5 @@
 from django.core import mail
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.urls import reverse
 
 from accounts.models import RoleMapping
@@ -115,6 +115,24 @@ class StaffTeamCreationTests(TestCase):
         team = Team.objects.get()
         self.assertRedirects(response, reverse("admin:teams_team_change", args=[team.pk]))
         self.assertEqual([coach.email for coach in team.coaches], ["second@example.edu"])
+
+    @override_settings(DATA_UPLOAD_MAX_NUMBER_FIELDS=64)
+    def test_sparse_stale_coach_row_uses_current_rules_and_can_be_corrected(self):
+        self.set_coach_rules(1, 17)
+        self.assertContains(self.client.get(self.add_url), 'name="coach_email_17"')
+        self.set_coach_rules(1, 1)
+
+        stale = {"coach_name_17": "Last Coach", "coach_email_17": "last@example.edu"}
+        response = self.post(**stale)
+        self.assertContains(response, "A team can have at most 1 coach.")
+        self.assertContains(response, 'name="coach_email_17" value="last@example.edu"')
+        self.assertNotContains(response, 'name="coach_email_16"')
+        self.assertFalse(Team.objects.exists())
+
+        response = self.post(coach_name="", coach_email="", **stale)
+        team = Team.objects.get()
+        self.assertRedirects(response, reverse("admin:teams_team_change", args=[team.pk]))
+        self.assertEqual([coach.email for coach in team.coaches], ["last@example.edu"])
 
     def test_creates_a_team_without_coaches_when_region_does_not_allow_them(self):
         self.set_coach_rules(0, 0)

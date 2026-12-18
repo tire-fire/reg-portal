@@ -1,5 +1,6 @@
 import io
 import os
+import re
 import zipfile
 from datetime import timedelta
 from unittest.mock import patch
@@ -342,13 +343,16 @@ class PageTests(CompetitionTestCase):
         self.assertContains(response, "Upload not saved: Report.")
         self.assertContains(response, "real PDF file")
         self.assertContains(response, "select your file again")
-        self.assertContains(response, 'value="yes" required checked', count=1)
-        self.assertContains(response, 'name="confirm" required checked', count=1)
-        self.assertContains(response, f'id="submission-{self.report.pk}-file-error"')
-        self.assertContains(
-            response, f'id="submission-{self.report.pk}-ai" name="ai_description" rows="2">'
-                      "Checked &lt;grammar&gt; only.</textarea>",
-        )
+        html = response.content.decode()
+        error_id = f'submission-{self.report.pk}-file-error'
+        forms = re.findall(r"<form\b.*?</form>", html, re.S)
+        [failed] = [form for form in forms if f'id="{error_id}"' in form]
+        for form in forms:
+            selected = form == failed
+            checked = re.findall(r"<input\b[^>]*\bchecked\b[^>]*>", form)
+            self.assertEqual(any('name="ai_used"' in tag and 'value="yes"' in tag for tag in checked), selected)
+            self.assertEqual(any('name="confirm"' in tag for tag in checked), selected)
+            self.assertEqual("Checked &lt;grammar&gt; only." in form, selected)
         self.assertNotContains(response, "fake.pdf")
         self.assertFalse(Submission.objects.exists())
 
@@ -370,8 +374,9 @@ class PageTests(CompetitionTestCase):
                 response = self.post_upload(slot=slot_id, ai_used="yes", ai_description="A private answer")
                 self.assertContains(response, "Choose a submission item on this page")
                 for hidden in (services.SLOT_REMOVED_MESSAGE, foreign.name, retired.name,
-                               "A private answer", 'name="confirm" required checked'):
+                               "A private answer"):
                     self.assertNotContains(response, hidden)
+                self.assertNotRegex(response.content.decode(), r'<input\b(?=[^>]*name="confirm")[^>]*\bchecked\b')
         self.assertFalse(Submission.objects.exists())
 
     def test_slot_removed_during_upload_explains_why_the_target_disappeared(self):

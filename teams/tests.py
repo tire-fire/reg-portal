@@ -1212,9 +1212,7 @@ class ExportTests(TestCase):
         self.assertIn("member,Ana,ana@example.edu,yes", text)
         self.assertIn("alternate,Ben,ben@example.edu", text)
         # The same file imports as a team (here it clashes, as the people are already registered).
-        result, reg = csv_import.build(
-            self.team.team_id, list(csv_import.read(text).values())[0], self.team.season
-        )
+        result, reg = csv_import.build(self.team.team_id, list(csv_import.read(text).values())[0])
         self.assertTrue(result.ok, result.errors)
         self.assertEqual(reg.coaches, (("Cory Coach", "coach@example.edu"),))
         self.assertEqual([m[4] for m in reg.members], [False, True])
@@ -1245,19 +1243,20 @@ class RegisterPageRowsTests(TestCase):
 
         region = Region.objects.get(code="southwest")
         RegionSchedule.objects.update_or_create(
-            season=Season.current(), region=region, defaults={"min_coaches": 3, "max_coaches": 3},
+            season=Season.current(), region=region, defaults={"min_coaches": 17, "max_coaches": 17},
         )
         CustomField.objects.create(
             label="Diet", key="diet", applies_to="person", field_type="multi",
             choices="\n".join(f"Choice {i}" for i in range(80)),
         )
         page = self.client.get(reverse("teams:register"))
-        self.assertContains(page, 'name="coaches-TOTAL_FORMS" value="3"')
-        rows = [(f"Coach {i}", f"coach{i}@example.edu") for i in range(3)]
+        self.assertContains(page, 'name="coaches-TOTAL_FORMS" value="17"')
+        self.assertContains(page, 'name="coaches-16-email"')
+        rows = [(f"Coach {i}", f"coach{i}@example.edu") for i in range(17)]
         data = {"coaches": rows, "region": region.pk, "members": [("Ann", "ann@example.edu")],
                 "members-0-cf_diet": ["Choice 0", "Choice 79"]}
         invalid = self.post(school_name="", **data)
-        self.assertContains(invalid, 'name="coaches-2-email" value="coach2@example.edu"')
+        self.assertContains(invalid, 'name="coaches-16-email" value="coach16@example.edu"')
         self.assertContains(invalid, 'name="members-0-email" value="ann@example.edu"')
         for choice in data["members-0-cf_diet"]:
             self.assertRegex(invalid.content.decode(), rf'name="members-0-cf_diet" value="{choice}"[^>]+checked')
@@ -1302,6 +1301,23 @@ class RegisterPageRowsTests(TestCase):
         response = self.post(coaches=[("A", "a@example.edu"), ("B", "b@example.edu"), ("C", "c@example.edu")])
         self.assertEqual(response.status_code, 200)
         self.assertIn("at most 2 coaches", response.context["coach_error"])
+
+    def test_stale_coach_row_survives_when_region_stops_allowing_coaches(self):
+        region = Region.objects.get(code="western")
+        schedule, _ = RegionSchedule.objects.update_or_create(
+            season=Season.current(), region=region, defaults={"min_coaches": 0, "max_coaches": 2},
+        )
+        schedule.max_coaches = 0
+        schedule.save(update_fields=["max_coaches"])
+
+        response = self.post(region=region.pk, coaches=[("", ""), ("Sam", "sam@example.edu")])
+        self.assertContains(response, "This region doesn&#x27;t have coaches on teams.")
+        self.assertContains(response, 'name="coaches-1-email" value="sam@example.edu"')
+        self.assertFalse(Team.objects.exists())
+
+        corrected = self.post(region=region.pk, coaches=[("", ""), ("", "")])
+        self.assertEqual(corrected.status_code, 302)
+        self.assertFalse(Team.objects.get().coaches)
 
     def test_coach_required_by_default(self):
         response = self.post(coaches=[("", "")])

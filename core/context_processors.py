@@ -1,6 +1,6 @@
 from django.conf import settings
 from django.contrib.staticfiles import finders
-from django.templatetags.static import static
+from django.contrib.staticfiles.storage import staticfiles_storage
 from django.utils.functional import SimpleLazyObject
 
 from accounts.roles import Role, has_role, is_staff_member
@@ -11,7 +11,8 @@ from .rules import registration_available
 
 def site_logo_url(request):
     path = settings.SITE_LOGO
-    return static(path) if path and finders.find(path) else None
+    if path and (finders.find(path) if settings.DEBUG else staticfiles_storage.exists(path)):
+        return staticfiles_storage.url(path)
 
 
 def site_favicons(request):

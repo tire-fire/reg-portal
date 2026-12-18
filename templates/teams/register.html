@@ -46,7 +46,7 @@
     <details>
       <summary>Deadlines and team rules by region</summary>
       <ul>{% for region, rules in open_regions %}
-        <li><strong>{{ region }}</strong>: {{ rules.summary }}{% if rules.registration_closes %}. Registration closes {{ rules.registration_closes|date:"M j, Y g:i A" }}{% endif %}{% if rules.roster_deadline and rules.roster_deadline != rules.registration_closes %}; roster changes until {{ rules.roster_deadline|date:"M j, Y g:i A" }}{% endif %}.{% if rules.min_coaches > coach_limit %} {{ coach_import }}{% endif %}</li>
+        <li><strong>{{ region }}</strong>: {{ rules.summary }}{% if rules.registration_closes %}. Registration closes {{ rules.registration_closes|date:"M j, Y g:i A" }}{% endif %}{% if rules.roster_deadline %}. Roster deadline: {{ rules.roster_deadline|date:"M j, Y g:i A" }}{% endif %}.</li>
       {% endfor %}</ul>
     </details>
   </article>
@@ -88,7 +88,7 @@
   {% if members.max_num or members.total_form_count or members.total_error_count %}
   <article id="members-section">
     <h2 id="members-heading" tabindex="-1">Other team members</h2>
-    <p>Optional at registration. You can share a private join link from Team Info after you register. Roster changes close at your regional deadline.</p>
+    <p>Optional at registration. After registering, you can add teammates or share a private join link from Team Info if your roster is open.</p>
     {% if members.non_form_errors %}<p class="notice">{{ members.non_form_errors|join:" " }}</p>{% endif %}
     <div id="members-rows">{% for row in members %}{% include "teams/_register_person.html" with title="Team member" %}{% endfor %}</div>
     <template id="members-template">{% include "teams/_register_person.html" with row=members.empty_form title="Team member" %}</template>
@@ -99,7 +99,7 @@
   </article>
   {% endif %}
   <footer class="team-registration-submit">
-    <p>After registering, check Team Info for outstanding requirements.{% if members.max_num %} You can also add teammates there while the roster is open.{% endif %}</p>
+    <p>After registering, check Team Info for outstanding requirements.</p>
     {% include "_privacy_notice.html" %}
     <button type="submit">Register team</button>
   </footer>
