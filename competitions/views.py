@@ -138,18 +138,20 @@ def team_detail(request, team_id, pk):
                     if team_services.can_view_team(request.user, team) else redirect("home"))
         is_team = bool(team_services.member_role_for(request.user, team))
     statuses = services.slot_status(competition, team)
-    if failed_slot is not None and not any(s.slot == failed_slot for s in statuses):
-        failed_slot = None
+    upload_error = None
+    if failed_slot is not None:
+        if not any(s.slot == failed_slot for s in statuses):
+            failed_slot = None
+            upload_error = services.SLOT_REMOVED_MESSAGE
+    elif failed_form is not None:
+        upload_error = ("Choose a submission item on this page and select your file again." if statuses
+                        else "There are no submission items available.")
     dates = [("Submission deadline", competition.deadline)] if statuses else []
     dates.extend((label, date) for label, date in (
         ("Submissions open", competition.submissions_open_at if statuses else None),
         ("Competition starts", competition.starts_at),
         ("Competition ends", competition.ends_at),
     ) if date)
-    upload_error = None
-    if failed_form is not None and failed_slot is None:
-        upload_error = ("Choose a submission item on this page and select your file again." if statuses
-                        else "There are no submission items available.")
     return render(request, "competitions/team_detail.html", {
         "team": team,
         "competition": competition,

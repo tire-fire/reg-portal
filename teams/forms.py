@@ -20,6 +20,14 @@ SCHOOL_REGISTERED = (
 )
 
 
+def post_field_count(form):
+    """Maximum POST values from these widgets, counting each checkbox choice."""
+    return sum(
+        len(field.widget.choices) if isinstance(field.widget, forms.CheckboxSelectMultiple) else 1
+        for field in form.fields.values()
+    )
+
+
 def _restore_registration_draft(form, data):
     """Seed an unbound form from widget values without running its validators."""
     for name, field in form.fields.items():
@@ -44,13 +52,14 @@ def _check_passwords(form):
 class _RegistrationFormSet(forms.BaseFormSet):
     _draft_count = None
 
-    def restore_draft(self, data, *, additional=0):
+    def restore_draft(self, data, *, additional=0, limit=None):
         try:
             submitted = min(int(data.get(f"{self.prefix}-TOTAL_FORMS", 0)), self.absolute_max)
         except ValueError:
             submitted = 0
         # Keep submitted rows if limits changed; only append rows up to the current limit.
-        self._draft_count = max(submitted, min(max(self.extra, submitted) + additional, self.max_num))
+        limit = self.max_num if limit is None else min(self.max_num, limit)
+        self._draft_count = max(submitted, min(max(self.extra, submitted) + additional, limit))
         for form in self:
             _restore_registration_draft(form, data)
 
@@ -273,9 +282,10 @@ def check_member_emails(form, *formsets):
     seen = {form.captain_email_value}
     ok = True
     for member in chain.from_iterable(formsets):
-        if member.is_blank:
+        value = member.cleaned_data.get("email")
+        if not value:
             continue
-        email = member.cleaned_data["email"].strip().lower()
+        email = value.strip().lower()
         problem = services.email_problem(email, form.season)
         if problem:
             member.add_error("email", forms.ValidationError(problem, code="registration_email_conflict"))

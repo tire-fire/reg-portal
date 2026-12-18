@@ -2,6 +2,7 @@ import re
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 from unittest.mock import patch
+from urllib.parse import urlencode
 
 from django.core import mail
 from django.core.cache import cache
@@ -697,6 +698,17 @@ class RegistrationValidationTests(TestCase):
         self.assertContains(response, f'<a href="{login_url}">Log in</a> first,')
         self.assertContains(response, 'href="#id_captain_email"')
 
+    def test_closed_regional_login_uses_default_team_info_destination(self):
+        region = Region.objects.get(code="western")
+        url = reverse("teams:register_region", args=[region.registration_code])
+        Season.objects.update(registration_open=False)
+        login_url = reverse("accounts:login")
+        page = self.client.get(url)
+        self.assertContains(page, f'href="{login_url}" class="button-link secondary outline"')
+        self.assertNotContains(page, reverse("accounts:login", query={"next": url}))
+        response = self.client.post(login_url, {"username": self.existing.captain.email, "password": PASSWORD})
+        self.assertRedirects(response, reverse("teams:dashboard"), fetch_redirect_response=False)
+
     def test_summary_links_to_school_member_and_coach_errors(self):
         response = self.post(school_name="", **{
             "coaches-0-email": "",
@@ -723,6 +735,21 @@ class RegistrationValidationTests(TestCase):
         self.assertContains(response, 'id="id_members-1-email_error"')
         self.assertIn("already used elsewhere", response.context["members"][0].errors["email"][0])
         self.assertEqual(response.context["members"][1].errors["email"], [services.EMAIL_TAKEN])
+
+    def test_correcting_format_error_preserves_unrelated_email_errors(self):
+        data = {
+            "members-0-full_name": "Invalid", "members-0-email": "bad-email",
+            "members-1-full_name": "Repeated", "members-1-email": "sam@example.edu",
+            "members-2-full_name": "Taken", "members-2-email": "coach@example.edu",
+        }
+        format_link = '<li data-email-format><a href="#id_members-0-email">'
+        draft = self.post(**data)
+        self.assertContains(draft, format_link)
+        retry = self.post(**{**data, "members-0-email": "corrected@example.edu"})
+        self.assertNotContains(retry, 'href="#id_members-0-email"')
+        for response in (draft, retry):
+            self.assertContains(response, '<li data-duplicate><a href="#id_members-1-email">')
+            self.assertContains(response, '<li data-email-conflict><a href="#id_members-2-email">')
 
     def test_coach_same_as_captain(self):
         response = self.post(**{"coaches-0-email": "robin@example.edu"})
@@ -764,6 +791,13 @@ class RegisterCheckTests(TestCase):
         self.assertEqual((taken["status"], taken["code"]), ("error", "email_taken"))
         account = self.check("captain_email", "captain@example.edu").json()
         self.assertEqual(account["code"], "email_taken")
+
+    def test_live_email_format_validation_matches_submit(self):
+        for value in ("not-an-email", OVERLONG_TEAM_EMAIL):
+            with self.subTest(value=value):
+                response = self.check("member_email", value)
+                self.assertEqual(response.json()["code"], "email_format")
+        self.assertEqual(self.check("member_email", "corrected@example.edu").json()["status"], "ok")
 
     def test_account_exists_for_captain_only(self):
         User.objects.create_user(email="old@example.edu", password=PASSWORD)
@@ -1250,6 +1284,54 @@ class RegisterPageRowsTests(TestCase):
         self.assertContains(invalid, 'name="coaches-11-email" value="coach11@example.edu"')
         self.assertEqual(self.post(coaches=rows).status_code, 302)
         self.assertCountEqual([coach.email for coach in Team.objects.get().coaches], [email for _, email in rows])
+
+    def test_legacy_coach_expansion_leaves_room_for_the_roster_and_multi_select_answers(self):
+        from core.models import CustomField
+
+        set_coach_rules(1, 1000)
+        PortalSettings.objects.filter(pk=1).update(max_team_members=8, max_alternates=4, max_graduates=2)
+        PresentationRole.objects.create(name="Budget test role")
+        CustomField.objects.create(
+            label="Diet", key="diet", applies_to="person", field_type="multi", choices="A\nB\nC",
+        )
+        url = reverse("teams:register")
+        rows = [("", "")] * 934 + [("Last coach", "last@example.edu")]
+        data = _register_data(
+            coaches=rows, members=[("", "")] * 11, school_name="",
+            captain_is_graduate="on", captain_cf_diet=["A", "B", "C"], csrfmiddlewaretoken="unused",
+            another_team_shown="1", another_team="on",
+        )
+        for prefix in ("coaches", "members"):
+            data.update({f"{prefix}-MIN_NUM_FORMS": "0", f"{prefix}-MAX_NUM_FORMS": "1000"})
+        for i in range(11):
+            data.update({
+                f"members-{i}-presentation_role": "", f"members-{i}-is_alternate": "on",
+                f"members-{i}-is_graduate": "on", f"members-{i}-cf_diet": ["A", "B", "C"],
+            })
+
+        def post(fields):
+            return self.client.post(url, urlencode(fields, doseq=True), content_type="application/x-www-form-urlencoded")
+
+        expanded = post({**data, "add_coach_rows": "1"})
+        self.assertContains(expanded, 'name="coaches-934-email" value="last@example.edu"')
+        self.assertContains(expanded, "This form fits up to")
+        self.assertNotContains(expanded, 'name="add_coach_rows"')
+        total = expanded.context["coaches"].total_form_count()
+        self.assertGreater(total, len(rows))
+        for i in range(len(rows), total):
+            data.update({f"coaches-{i}-full_name": "", f"coaches-{i}-email": ""})
+        retry = post({**data, "coaches-TOTAL_FORMS": str(total)})
+        self.assertContains(retry, 'name="coaches-934-email" value="last@example.edu"')
+        self.assertContains(retry, 'href="#id_school_name"')
+
+    def test_oversized_sparse_draft_keeps_entered_rows_when_rules_shrink(self):
+        set_coach_rules(1, 1)
+        response = self.post(add_coach_rows="1", **{
+            "coaches-TOTAL_FORMS": "1000", "coaches-999-full_name": "Last coach",
+            "coaches-999-email": "last@example.edu",
+        })
+        self.assertContains(response, 'name="coaches-0-email" value="last@example.edu"')
+        self.assertContains(response, 'name="coaches-TOTAL_FORMS" value="1"')
 
     def test_school_acknowledgment_stays_editable_when_adding_coach_rows(self):
         set_coach_rules(1, 30)

@@ -10,7 +10,7 @@
         <section class="portal-section" aria-labelledby="csv-results">
             <h3 class="portal-display" id="csv-results">{% if committed %}Import results{% else %}{% block preview_title %}Preview: nothing has been saved yet{% endblock %}{% endif %}</h3>
             {% if not committed %}
-                <form method="post" class="portal-import-confirm">
+                <form method="post" enctype="multipart/form-data" class="portal-import-confirm">
                     {% csrf_token %}
                     <input type="hidden" name="csv_text" value="{{ csv_text }}">
                     <input type="hidden" name="step" value="import">

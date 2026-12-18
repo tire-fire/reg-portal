@@ -1,3 +1,5 @@
+from urllib.parse import urlencode
+
 from django.core import mail
 from django.test import TestCase
 from django.urls import reverse
@@ -110,6 +112,32 @@ class StaffTeamCreationTests(TestCase):
         team = Team.objects.get()
         self.assertRedirects(response, reverse("admin:teams_team_change", args=[team.pk]))
         self.assertEqual(team.region, self.region)
+
+    def test_legacy_coach_limit_expansion_stays_under_browser_post_budget(self):
+        self.set_coach_rules(1, 1000)
+        fields = {
+            "school_city": "Portland", "school_state": "OR", "captain_is_graduate": "on",
+            "allow_same_school": "on", "csrfmiddlewaretoken": "unused",
+        }
+        for number in range(2, 991):
+            fields.update({f"coach_name_{number}": "", f"coach_email_{number}": ""})
+        fields.update(coach_name_990="Last coach", coach_email_990="last@example.edu")
+        draft = self.post(add_coach_rows="1", **fields)
+        self.assertContains(draft, "fit as many coach rows as the regional rules allow")
+        self.assertContains(draft, 'name="coach_email_990" value="last@example.edu"')
+        self.assertNotContains(draft, 'name="add_coach_rows"')
+
+        form = draft.context["form"]
+        self.assertGreater(len(form.coach_fields), 990)
+        rendered = dict.fromkeys(form.fields, "")
+        rendered.update(fields, **self.data, coach_row_limit=form.coach_row_limit)
+        response = self.client.post(
+            self.add_url, urlencode(rendered), content_type="application/x-www-form-urlencoded",
+        )
+        self.assertEqual(response.status_code, 302)
+        self.assertCountEqual(
+            [coach.email for coach in Team.objects.get().coaches], ["first@example.edu", "last@example.edu"],
+        )
 
     def test_keeps_submitted_high_row_without_allocating_sparse_rows(self):
         self.set_coach_rules(1, 500)

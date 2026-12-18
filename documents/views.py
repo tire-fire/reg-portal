@@ -6,8 +6,10 @@ from django.contrib.auth.decorators import login_required
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.http import FileResponse, Http404
 from django.shortcuts import get_object_or_404, redirect, render
+from django.utils import timezone
 from django.views.decorators.http import require_POST
 
+from accounts.roles import Role, has_role
 from teams import services as team_services
 from teams.models import TeamMember
 from teams.views import load_team
@@ -35,7 +37,7 @@ def _find_slot(slots, requirement_id, member_id):
                  and (s.member.pk if s.member else None) == member_id), None)
 
 
-def _upload(request, team, slots, *, via, link_member=None):
+def _upload(request, team, slots=None, *, via, link_member=None):
     """Return the bound form, its requested slot, and the saved document, if any."""
     form = UploadForm(request.POST, request.FILES)
     valid = form.is_valid()
@@ -43,10 +45,12 @@ def _upload(request, team, slots, *, via, link_member=None):
     member_id = data.get("member")
     if "member" in form.errors or (link_member and member_id not in (None, link_member.pk)):
         return form, None, None
-    if link_member:
-        member_id = link_member.pk
     # Match only displayed requirements and people, never arbitrary POSTed IDs.
-    slot = _find_slot(slots, data.get("requirement"), member_id)
+    requirement_id = data.get("requirement")
+    if link_member:
+        slot = services.student_upload_slot(link_member, requirement_id)
+    else:
+        slot = _find_slot(slots, requirement_id, member_id)
     document = None
     if valid and slot and slot.can_upload:
         try:
@@ -65,6 +69,8 @@ def _retry_slot(attempted, slots, *, people):
     slot = _find_slot(slots, attempted.requirement.pk, member.pk if member else None)
     if slot is None:
         return None, "That document is no longer on this checklist."
+    if slot.requirement.doc_type_id != attempted.requirement.doc_type_id:
+        return None, "The requested document type changed. Choose a document from the updated checklist."
     if not slot.can_upload:
         return None, slot.upload_message
     return slot, None
@@ -111,7 +117,19 @@ def team_documents(request, team_id):
         slots = services.slots(team, types=services.visible_types(user, team))
         if failed_form is not None:
             upload_error = "You no longer have permission to upload documents for this team."
-    eligible = {s.member.pk for s in slots if s.can_upload and s.member and s.member.kind == TeamMember.Kind.MEMBER}
+    eligible = set()
+    windows = {}
+    now = timezone.now()
+    for slot in slots:
+        if not slot.can_upload or not slot.member or slot.member.kind != TeamMember.Kind.MEMBER:
+            continue
+        if staff:  # A student cannot use the sender's staff override.
+            req = slot.requirement
+            if req.pk not in windows:
+                windows[req.pk] = services.upload_window(req, team, now)[0]
+            if not windows[req.pk]:
+                continue
+        eligible.add(slot.member.pk)
     return render(request, "documents/team.html", {
         "team": team,
         "slots": slots,
@@ -121,6 +139,7 @@ def team_documents(request, team_id):
         "failed_slot": failed_slot,
         "upload_error": upload_error,
         "is_team_member": is_team_member,
+        "can_view_admin_team": not is_team_member and has_role(user, Role.VIEWER, team.region),
         "link_days": settings.DOCUMENT_LINK_MAX_AGE // 86400,
     })
 
@@ -134,7 +153,7 @@ def send_link(request, team_id, member_id):
         raise PermissionDenied
     member = get_object_or_404(TeamMember, team=team, pk=member_id, kind=TeamMember.Kind.MEMBER)
     try:
-        services.send_upload_link(member, actor=request.user, staff=staff)
+        services.send_upload_link(member, actor=request.user)
         messages.success(request, f"Sent an upload link to {member.email}.")
     except ValidationError as exc:
         messages.error(request, " ".join(exc.messages))
@@ -166,10 +185,9 @@ def link_page(request, token):
     if member is None:
         return render(request, "documents/link_invalid.html", status=400)
     team = member.team
-    slots = services.upload_slots(team, member=member)
     failed_form = failed_slot = upload_error = None
     if request.method == "POST":
-        failed_form, attempted, document = _upload(request, team, slots, via=Document.Via.LINK, link_member=member)
+        failed_form, attempted, document = _upload(request, team, via=Document.Via.LINK, link_member=member)
         if document:
             messages.success(request, f"Uploaded {attempted.doc_type.name}: {document.original_name}.")
             return redirect("documents:link", token)
@@ -178,7 +196,8 @@ def link_page(request, token):
         if member is None:
             return render(request, "documents/link_invalid.html", status=400)
         team = member.team
-        slots = services.upload_slots(team, member=member)
+    slots = services.upload_slots(team, member=member)
+    if failed_form is not None:
         failed_slot, upload_error = _retry_slot(attempted, slots, people=(member,))
     return render(request, "documents/link.html", {
         "member": member,

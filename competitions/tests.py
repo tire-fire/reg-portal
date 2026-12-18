@@ -15,9 +15,11 @@ from django.utils.formats import localize
 
 from accounts.models import RoleMapping
 from core.models import AuditEvent, EventCategory, Region, Season, TeamState
+from documents import services as document_services
 from documents.tests import PrivateMediaMixin
 from teams import services as team_services
 from teams.tests import registration, staff_user, west_organizer
+from teams.views import load_team
 
 from . import services
 from .models import Competition, CompetitionEntry, Submission, SubmissionSlot
@@ -94,12 +96,37 @@ class EligibilityTests(CompetitionTestCase):
         )
         other.regions.add(self.west)
         services.enter_teams(other, [self.team], actor=None)
-        from teams.views import load_team
 
         team = load_team(self.team.team_id)
         with self.assertNumQueries(1):
             counts = {c.pk: (c.uploaded, c.total) for c in services.competition_summaries(team)}
         self.assertEqual(counts, {self.competition.pk: (1, 4), other.pk: (0, 0)})
+
+    def test_submission_items_load_active_slots_in_bulk_across_competitions_with_history(self):
+        other = Competition.objects.create(name="Practice", season=self.season, status=Competition.Status.PUBLISHED)
+        CompetitionEntry.objects.create(competition=other, team=self.team)
+        other_report = other.slots.create(name="Zulu report", order=1)
+        other_optional = other.slots.create(name="Alpha appendix", order=2, required=False)
+        for name in ("first.pdf", "second.pdf", "third.pdf"):
+            self.submit(upload=pdf(name))
+            services.submit(other, self.team, other_report, pdf(name), actor=self.captain, ai_used=False)
+        self.submit(self.slides, pptx())
+        SubmissionSlot.objects.filter(pk=self.slides.pk).update(retired=True)
+
+        team = load_team(self.team.team_id)
+        with self.assertNumQueries(2):
+            items = document_services.submission_items(team)
+        self.assertEqual(
+            [(item.group, item.name, item.status) for item in items],
+            [(self.competition, "Report", "done"), (self.competition, "MSA", "missing"),
+             (self.competition, "SOW", "missing"), (self.competition, "Final invoice", "missing"),
+             (other, "Zulu report", "done"), (other, "Alpha appendix", "optional")],
+        )
+        slot_ids = {self.report.pk, self.slides.pk, other_report.pk, other_optional.pk}
+        with self.assertNumQueries(1):
+            selected = document_services.submission_items(team, iter([other, self.competition]), slot_ids)
+        self.assertEqual([item.key for item in selected],
+                         [f"slot:{other_report.pk}", f"slot:{other_optional.pk}", f"slot:{self.report.pk}"])
 
     def test_viewer_gets_summary_without_restricted_links(self):
         self.client.force_login(staff_user("viewer@example.test", "circus-viewers"))
@@ -236,6 +263,8 @@ class PageTests(CompetitionTestCase):
     def test_no_upload_wording_once_every_slot_is_gone(self):
         self.competition.instructions = "Submit your report as one PDF."
         self.competition.save()
+        dashboard = reverse("teams:dashboard")
+        self.assertContains(self.client.get(dashboard), " · due ")
         self.competition.slots.update(retired=True)
         page = self.client.get(self.url)
         self.assertContains(page, "nothing to upload for this competition")
@@ -246,7 +275,9 @@ class PageTests(CompetitionTestCase):
         self.assertContains(listing, "nothing to upload for this competition")
         self.assertContains(listing, "your team isn")
         self.assertContains(listing, f"Payment: {self.team.get_payment_status_display()}")
-        self.assertContains(self.client.get(reverse("teams:dashboard")), "No files to upload")
+        page = self.client.get(dashboard)
+        self.assertContains(page, "No files to upload")
+        self.assertNotContains(page, " · due ")
 
     def test_team_uploads_through_the_page(self):
         self.assertContains(self.client.get(reverse("teams:dashboard")), "Western Regional")
@@ -346,17 +377,54 @@ class PageTests(CompetitionTestCase):
         self.assertContains(response, f'aria-describedby="submission-{self.report.pk}-confirm-error"')
         self.assertFalse(Submission.objects.exists())
 
-    def test_foreign_slot_does_not_echo_the_slot_or_its_answers(self):
+    def test_unavailable_slot_does_not_echo_the_slot_or_its_answers(self):
         other = Competition.objects.create(name="Other", season=self.season)
-        slot = other.slots.create(name="Hidden task")
-        response = self.client.post(self.url, {
-            "slot": slot.pk, "file": pdf(), "ai_used": "yes", "ai_description": "A private answer", "confirm": "on",
-        })
-        self.assertContains(response, "Choose a submission item on this page")
-        self.assertNotContains(response, "Hidden task")
-        self.assertNotContains(response, "A private answer")
-        self.assertNotContains(response, 'name="confirm" required checked')
+        foreign = other.slots.create(name="Hidden task")
+        retired = self.competition.slots.create(name="Removed task", retired=True)
+        for slot_id in (foreign.pk, retired.pk, -1):
+            with self.subTest(slot_id=slot_id):
+                response = self.client.post(self.url, {
+                    "slot": slot_id, "file": pdf(), "ai_used": "yes",
+                    "ai_description": "A private answer", "confirm": "on",
+                })
+                self.assertContains(response, "Choose a submission item on this page")
+                self.assertNotContains(response, "The organizers have removed that upload slot.")
+                self.assertNotContains(response, "Hidden task")
+                self.assertNotContains(response, "Removed task")
+                self.assertNotContains(response, "A private answer")
+                self.assertNotContains(response, 'name="confirm" required checked')
         self.assertFalse(Submission.objects.exists())
+
+    def test_slot_removed_during_upload_explains_why_the_target_disappeared(self):
+        selected = self.competition.slots.filter(pk=self.report.pk)
+        validate = services.validate_upload
+        for deleted in (False, True):
+            with self.subTest(deleted=deleted), transaction.atomic():
+                if deleted:
+                    self.competition.slots.exclude(pk=self.report.pk).update(retired=True)
+
+                def validate_after_removal(upload, slot):
+                    if deleted:
+                        selected.delete()
+                    else:
+                        selected.update(retired=True)
+                    return validate(upload, slot)
+
+                with patch.object(services, "validate_upload", validate_after_removal):
+                    response = self.client.post(self.url, {
+                        "slot": self.report.pk, "file": pdf(content=PDF if deleted else b"not a pdf"),
+                        "ai_used": "yes", "ai_description": "Private answer", "confirm": "on",
+                    })
+                self.assertContains(response, "The organizers have removed that upload slot.")
+                self.assertNotContains(response, "select your file again")
+                self.assertNotContains(response, f'id="submission-{self.report.pk}"')
+                self.assertNotContains(response, "Private answer")
+                if deleted:
+                    self.assertContains(response, "nothing to upload for this competition")
+                else:
+                    self.assertContains(response, f'id="submission-{self.slides.pk}"')
+                self.assertFalse(Submission.objects.exists())
+                transaction.set_rollback(True)
 
     def test_deleted_team_redirects_to_a_working_page(self):
         validate = services.validate_upload

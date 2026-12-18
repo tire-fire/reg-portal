@@ -2,11 +2,12 @@
 
 import hashlib
 import zipfile
+from collections import defaultdict
 from dataclasses import dataclass
 
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
-from django.db.models import Count, FilteredRelation, Q
+from django.db.models import Count, Exists, FilteredRelation, OuterRef, Q
 from django.urls import reverse
 from django.utils import timezone
 
@@ -19,6 +20,7 @@ from teams.models import Team
 from .models import FILE_TYPES, Competition, CompetitionEntry, Submission, SubmissionSlot
 
 DEFAULT_STATES = ("registered", "playing")
+SLOT_REMOVED_MESSAGE = "The organizers have removed that upload slot."
 
 # (name, instructions, required, types, max MB). The rubric's compliance section
 # grades the MSA, SOW and final invoice alongside the report.
@@ -321,7 +323,7 @@ def submit(competition, team, slot, upload, *, actor, ai_used=None, ai_descripti
     if slot.competition_id != competition.pk:
         raise ValidationError("That upload slot belongs to another competition.")
     if slot.retired:
-        raise ValidationError("The organizers have removed that upload slot.")
+        raise ValidationError(SLOT_REMOVED_MESSAGE)
     _validate_submission_actor(actor, competition, team, now, ai_used, ai_description)
     extension = validate_upload(upload, slot)
     digest = hashlib.sha256()
@@ -344,7 +346,7 @@ def submit(competition, team, slot, upload, *, actor, ai_used=None, ai_descripti
             pk=slot.pk, competition=competition, retired=False,
         ).first()
         if active_slot is None:
-            raise ValidationError("The organizers have removed that upload slot.")
+            raise ValidationError(SLOT_REMOVED_MESSAGE)
         if (active_slot.file_types, active_slot.max_size_mb) != (slot.file_types, slot.max_size_mb):
             extension = validate_upload(upload, active_slot)
         slot = active_slot
@@ -383,6 +385,22 @@ def submit(competition, team, slot, upload, *, actor, ai_used=None, ai_descripti
 
 
 # What the team has handed in -------------------------------------------------------------
+
+
+def active_submission_checks(team, competition_ids, *, slot_ids=None):
+    """Map competition IDs to (slot ID, name, required, uploaded) rows in slot order."""
+    slots = SubmissionSlot.objects.filter(competition_id__in=competition_ids, retired=False)
+    if slot_ids is not None:
+        slots = slots.filter(pk__in=slot_ids)
+    current = Submission.objects.filter(
+        competition_id=OuterRef("competition_id"), team=team, slot_id=OuterRef("pk"), is_current=True,
+    )
+    checks = defaultdict(list)
+    for competition_id, slot_id, name, required, uploaded in slots.annotate(uploaded=Exists(current)).values_list(
+        "competition_id", "pk", "name", "required", "uploaded",
+    ):
+        checks[competition_id].append((slot_id, name, required, uploaded))
+    return checks
 
 
 @dataclass

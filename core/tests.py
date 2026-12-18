@@ -11,7 +11,7 @@ from django.utils import timezone
 from django.utils.html import escape
 
 from core.custom_fields import format_answer
-from core.models import CustomField, Event, EventCategory, PortalSettings, Region, Season, TeamState
+from core.models import CustomField, Event, EventCategory, PortalSettings, Region, RegionSchedule, Season, TeamState
 from core.rules import open_regions, registration_available
 from core.templatetags.events import event_when
 from teams.models import Team
@@ -30,6 +30,18 @@ def make_team(team_id, *, season=None, state=None, **extra):
         team_id=team_id, school_name="Example University", region=Region.objects.get(code="western"),
         season=season or Season.current(), state=state or TeamState.initial(), **extra,
     )
+
+
+class CoachRuleLimitTests(TestCase):
+    def test_portal_and_regional_rules_allow_500_but_reject_larger_configurations(self):
+        for rules in (PortalSettings(), RegionSchedule(season=Season.current(), region=Region.objects.first())):
+            with self.subTest(model=type(rules).__name__):
+                rules.min_coaches = rules.max_coaches = 500
+                rules.full_clean(validate_unique=False, validate_constraints=False)
+                rules.min_coaches = rules.max_coaches = 501
+                with self.assertRaises(ValidationError) as exc:
+                    rules.full_clean(validate_unique=False, validate_constraints=False)
+                self.assertEqual(set(exc.exception.message_dict), {"min_coaches", "max_coaches"})
 
 
 class SeasonRegistrationTests(TestCase):
@@ -602,6 +614,21 @@ class CsvToolTests(TestCase):
         self.assertNotIn("southwest", exported)
         # Regions and events stay admin-only.
         self.assertEqual(self.client.get(reverse("admin:core_region_csv_import")).status_code, 403)
+
+    def test_multibyte_event_csv_can_be_confirmed_from_preview(self):
+        # Below 2 MiB, but over the request limit if percent-encoded. The test
+        # client defaults to multipart even if the browser form omits enctype.
+        body = "界" * 40_000
+        text = "title,starts_at,body\n" + "".join(f"Forum {i},2027-03-23,{body}\n" for i in range(17))
+        preview = self.upload("event", text)
+        self.assertEqual(preview.context["ok_count"], 17)
+        self.assertRegex(
+            preview.content.decode(),
+            r'<form\b(?=[^>]*\bportal-import-confirm\b)[^>]*enctype="multipart/form-data"',
+        )
+        response = self.upload("event", "", step="import", csv_text=preview.context["csv_text"])
+        self.assertRedirects(response, reverse("admin:core_event_changelist"))
+        self.assertEqual(Event.objects.filter(title__startswith="Forum ", body=body).count(), 17)
 
     def test_event_import_one_region_and_update_by_id(self):
         text = (

@@ -19,7 +19,7 @@
     <h2 id="registration-errors-title">Check your registration</h2>
     <ul>
       {% for error in registration_errors %}
-        <li{% if error.duplicate %} data-duplicate{% elif error.email_conflict %} data-email-conflict{% endif %}><a href="#{{ error.target }}">{% if error.row %}<span data-error-row>{{ error.row }}: </span>{% endif %}{% if error.label %}{{ error.label }}: {% endif %}<span data-error-message>{{ error.message|striptags|force_escape }}</span></a></li>
+        <li{% if error.duplicate %} data-duplicate{% elif error.email_conflict %} data-email-conflict{% elif error.email_format %} data-email-format{% endif %}><a href="#{{ error.target }}">{% if error.row %}<span data-error-row>{{ error.row }}: </span>{% endif %}{% if error.label %}{{ error.label }}: {% endif %}<span data-error-message>{{ error.message|striptags|force_escape }}</span></a></li>
       {% endfor %}
     </ul>
   </div>
@@ -41,6 +41,7 @@
     {% include "_field.html" with field=form.region %}
     {{ form.state_regions|json_script:"state-regions" }}
     {{ region_limits|json_script:"region-limits" }}
+    {{ row_budget|json_script:"registration-row-budget" }}
     <details>
       <summary>Deadlines and team rules by region</summary>
       <ul>{% for region, rules in open_regions %}
@@ -76,6 +77,7 @@
     <h2 id="coaches-heading" tabindex="-1">Coaches</h2>
     <p>Each coach must accept their email invitation to confirm their role.</p>
     <p class="muted" id="coach-rule" role="status">{% if coaches.max_num > 1 %}Up to {{ coaches.max_num }} coaches, depending on your region.{% endif %}</p>
+    <p class="muted" id="coach-budget-limit"{% if not coach_budget_limited %} hidden{% endif %}>This form fits up to <span>{{ coach_capacity }}</span> coach rows. If you need more, remove optional team member rows or contact your organizers.</p>
     {% if coach_error or coaches.non_form_errors %}<p class="notice">{{ coach_error|default_if_none:"" }} {{ coaches.non_form_errors|join:" " }}</p>{% endif %}
     <div id="coaches-rows">{% for row in coaches %}{% include "teams/_register_person.html" with title="Coach" %}{% endfor %}</div>
     <template id="coaches-template">{% include "teams/_register_person.html" with row=coaches.empty_form title="Coach" %}</template>
@@ -89,7 +91,7 @@
     <p>Optional at registration. You can share a private join link from Team Info after you register. Roster changes close at your regional deadline.</p>
     {% if members.non_form_errors %}<p class="notice">{{ members.non_form_errors|join:" " }}</p>{% endif %}
     <div id="members-rows">{% for row in members %}{% include "teams/_register_person.html" with title="Team member" %}{% endfor %}</div>
-    <template id="members-template">{% include "teams/_register_person.html" with row=members.empty_form title="Team member" %}</template>
+    <template id="members-template">{% include "teams/_register_person.html" with row=member_template title="Team member" %}</template>
     <div class="actions">
       <button type="button" class="secondary outline" id="members-add" aria-controls="members-rows" hidden>+ Add team member</button>
       <small class="muted" role="status" id="members-count"></small>
@@ -123,12 +125,18 @@
   for (const link of summary?.querySelectorAll("li a") ?? []) {
     const target = document.getElementById(link.hash.slice(1));
     summaryTargets.set(link, target);
-    const item = link.closest("[data-duplicate], [data-email-conflict]");
+    const item = link.closest("[data-duplicate], [data-email-conflict], [data-email-format]");
     if (!item) continue;
-    const message = document.getElementById(`${target.id}_error`);
-    const duplicate = item.hasAttribute("data-duplicate");
-    if (!duplicate) message.setAttribute("role", "status");
-    submittedEmails.set(target, { message, link, duplicate, value: emailKey(target.defaultValue) });
+    let submitted = submittedEmails.get(target);
+    if (!submitted) {
+      const message = document.getElementById(`${target.id}_error`);
+      const duplicate = item.hasAttribute("data-duplicate");
+      const format = item.hasAttribute("data-email-format");
+      if (!duplicate) message.setAttribute("role", "status");
+      submitted = { message, links: [], duplicate, format, value: emailKey(target.defaultValue) };
+      submittedEmails.set(target, submitted);
+    }
+    submitted.links.push(link);
   }
 
   function syncSummary() {
@@ -214,10 +222,12 @@
     updateInvalid(input);
   }
 
-  function clearSubmittedError(input, { message, link }) {
+  function clearSubmittedError(input, { message, links }) {
     removeMessage(input, message);
-    link.closest("li").remove();
-    summaryTargets.delete(link);
+    for (const link of links) {
+      link.closest("li").remove();
+      summaryTargets.delete(link);
+    }
     submittedEmails.delete(input);
   }
 
@@ -268,7 +278,7 @@
 
   async function check(input) {
     const value = input.value.trim();
-    if (!value || input.validity.typeMismatch) return;
+    if (!value) return;
     try {
       const params = new URLSearchParams({ field: input.dataset.check, value });
       const request = fetch(`${checkUrl}?${params}`, { headers: { Accept: "application/json" } });
@@ -279,10 +289,14 @@
       if (pending.get(input) !== request || !input.isConnected || input.value.trim() !== value) return;
       const submitted = submittedEmails.get(input);
       const showLogin = result.code === "account_exists";
-      if (submitted && !submitted.duplicate) {
+      if (submitted?.format) {
+        if (result.code === "email_format") return;
+        clearSubmittedError(input, submitted);
+        syncSummary();
+      } else if (submitted && !submitted.duplicate && result.code !== "email_format") {
         if (result.status === "error") {
           submitted.value = emailKey(value);
-          const summaryMessage = submitted.link.querySelector("[data-error-message]");
+          const summaryMessage = submitted.links[0].querySelector("[data-error-message]");
           if (summaryMessage.textContent !== result.message) {
             writeMessage(submitted.message, result.message, showLogin);
             summaryMessage.textContent = result.message;
@@ -316,13 +330,15 @@
   });
 
   const limits = JSON.parse(document.getElementById("region-limits").textContent);
+  const budget = JSON.parse(document.getElementById("registration-row-budget").textContent);
   const region = document.getElementById("id_region");
   const chosen = () => limits[region?.value];
   const firstControl = "input:not([type=hidden]), select, textarea";
 
-  function rows(prefix, { max, label, limit, minimum, onUpdate }) {
+  function rows(prefix, { max, label, limit, minimum, other, onUpdate }) {
     const container = document.getElementById(`${prefix}-rows`);
     if (!container) return null;
+    const otherRows = document.getElementById(`${other}-rows`);
     const template = document.getElementById(`${prefix}-template`);
     const initialRows = container.childElementCount;
     const total = document.getElementById(`id_${prefix}-TOTAL_FORMS`);
@@ -348,11 +364,14 @@
       row.querySelector("[data-remove]").hidden = false;
       return row;
     }
-    const capacity = () => Math.min(max, limit() ?? max);
-    function updateControls(cap = capacity()) {
+    const regionalCapacity = () => Math.min(max, limit() ?? max);
+    const capacity = () => Math.max(0, Math.min(regionalCapacity(),
+      Math.floor((budget.fields - (otherRows?.childElementCount ?? 0) * budget[other]) / budget[prefix])));
+    function updateControls() {
       const count = container.childElementCount;
+      const cap = capacity();
       add.disabled = count >= cap;
-      onUpdate?.(count, cap);
+      onUpdate?.(count, cap, regionalCapacity());
     }
     function update(initial = false) {
       const cap = capacity();
@@ -360,7 +379,7 @@
         const start = container.childElementCount;
         const needed = Math.min(cap, initialRows, Math.max(1, minimum() ?? 0));
         // Only trim unused rows; keep entered values and any submission errors.
-        while (container.childElementCount > (initial ? needed : cap)) {
+        while (container.childElementCount > (initial ? needed : regionalCapacity())) {
           const row = container.lastElementChild;
           if (row.querySelector(".notice, .field-error") || Array.from(row.querySelectorAll(firstControl)).some(input => input.value)) break;
           row.remove();
@@ -368,12 +387,12 @@
         while (container.childElementCount < needed) append();
         if (start !== container.childElementCount) renumber(start);
       }
-      updateControls(cap);
     }
     add.addEventListener("click", () => {
+      if (container.childElementCount >= capacity()) return;
       const row = append();
       renumber(container.childElementCount - 1);
-      updateControls();
+      refreshRowControls();
       row.querySelector(firstControl)?.focus();
     });
     container.addEventListener("click", event => {
@@ -384,7 +403,7 @@
       const neighbor = row.nextElementSibling || row.previousElementSibling;
       row.remove();
       renumber(index);
-      updateControls();
+      refreshRowControls();
       reconcileDuplicates();
       const target = neighbor?.querySelector(firstControl) ||
         (add.disabled ? container.parentElement.querySelector("h2") : add);
@@ -393,16 +412,18 @@
     for (const button of container.querySelectorAll("[data-remove]")) button.hidden = false;
     add.hidden = max === 0;
     update(true);
-    return update;
+    return { update, updateControls };
   }
 
   const count = document.getElementById("members-count");
   const rule = document.getElementById("coach-rule");
   const defaultRule = rule?.textContent;
+  const coachBudgetLimit = document.getElementById("coach-budget-limit");
   const updates = [
     rows("members", {
       max: {{ members.max_num|default:0 }},
       label: "Team member",
+      other: "coaches",
       limit: () => chosen()?.members,
       onUpdate: (n, cap) => {
         count.textContent = `${n} of ${cap} additional team members added.`;
@@ -411,16 +432,23 @@
     rows("coaches", {
       max: {{ coaches.max_num|default:0 }},
       label: "Coach",
+      other: "members",
       limit: () => chosen()?.max_coaches,
       minimum: () => chosen()?.min_coaches,
-      onUpdate: () => {
+      onUpdate: (_, cap, regionalCap) => {
+        coachBudgetLimit.hidden = cap >= regionalCap;
+        coachBudgetLimit.querySelector("span").textContent = cap;
         const limits = chosen();
         rule.textContent = limits ? `${region.options[region.selectedIndex].text}: ${limits.coaches}.` : defaultRule;
       },
     }),
   ].filter(Boolean);
+  function refreshRowControls() {
+    updates.forEach(rows => rows.updateControls());
+  }
   function updateRegion() {
-    updates.forEach(update => update());
+    updates.forEach(rows => rows.update());
+    refreshRowControls();
     reconcileDuplicates();
   }
   // Suggest the regional from the school's state until the user picks one.
@@ -434,6 +462,7 @@
     if (!chosenByUser) region.value = stateRegions[event.target.value] ?? "";
     updateRegion();
   });
+  refreshRowControls();
   reconcileDuplicates();
   if (summary && !summary.hidden) summary.focus();
 })();

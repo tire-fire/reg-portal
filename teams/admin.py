@@ -11,6 +11,7 @@ from datetime import timedelta
 from itertools import chain, islice
 
 from django import forms
+from django.conf import settings
 from django.contrib import admin, messages
 from django.core import signing
 from django.core.exceptions import PermissionDenied, ValidationError
@@ -45,7 +46,7 @@ from core.us_states import STATES as US_STATES
 from . import services
 from . import csv_import
 from .exports import people_csv, roster_csv, teams_csv
-from .forms import COACH_ROW_BATCH, TEAM_MEMBER_EMAIL_MAX_LENGTH
+from .forms import COACH_ROW_BATCH, TEAM_MEMBER_EMAIL_MAX_LENGTH, post_field_count
 from .models import Team, TeamMember
 from .services import TeamRuleError
 
@@ -411,7 +412,7 @@ class TeamAdmin(ModelAdmin):
             request, queryset, f"Remind {len(plans)} of {len(teams)} teams", form, rows,
             action_name="bulk_remind", submit_label=f"Send to {len(plans)} team{'s' if len(plans) != 1 else ''}",
             intro="Each team's captain and coaches get its own list of what's missing, rejected or overdue, with "
-                  "due dates and links; students who owe a document get their own upload link.",
+                  "due dates and links. Students get a link for outstanding documents they can still upload.",
         )
 
     def has_move_permission(self, request):
@@ -1071,7 +1072,10 @@ class StaffTeamForm(forms.Form):
         expand_coaches = data is not None and "add_coach_rows" in data
         super().__init__(None if expand_coaches else data)
         self.fields["region"].queryset = regions
-        numbers = {1, *range(2, min(COACH_ROW_BATCH, max_coaches) + 1)}
+        # Leave space for CSRF, the signed row bound and the expansion button.
+        capacity = (settings.DATA_UPLOAD_MAX_NUMBER_FIELDS - 4 - post_field_count(self)) // 2
+        numbers = {1, *range(2, min(COACH_ROW_BATCH, max_coaches, capacity) + 1)}
+        filled_rows = {1}
         signer = signing.Signer(salt="teams.staff_coach_rows")
         self.invalid_coach_rows = False
         if data is not None:
@@ -1096,17 +1100,27 @@ class StaffTeamForm(forms.Form):
                     and suffix[0] != "0" and suffix.isascii() and suffix.isdecimal()
                     and 2 <= (number := int(suffix)) <= row_limit
                 ):
+                    if filled:
+                        filled_rows.add(number)
                     if number <= max_coaches or filled:
                         numbers.add(number)
                 elif filled:
                     self.invalid_coach_rows = True
-        available = max_coaches - sum(number <= max_coaches for number in numbers)
+        if len(numbers) > capacity:
+            # The bound may have changed since this draft was rendered. Keep
+            # entered rows (including sparse high indices) ahead of blank ones.
+            spare = max(0, capacity - len(filled_rows))
+            numbers = filled_rows | set(islice(sorted(numbers - filled_rows), spare))
+        remaining = max_coaches - sum(number <= max_coaches for number in numbers)
+        available = min(remaining, capacity - len(numbers))
         if expand_coaches and available > 0:
             missing = (number for number in range(2, max_coaches + 1) if number not in numbers)
             added = min(available, COACH_ROW_BATCH)
             numbers.update(islice(missing, added))
             available -= added
+            remaining -= added
         self.can_expand_coaches = available > 0
+        self.coach_budget_limited = available < remaining
         last_row = max(numbers)
         self.coach_row_limit = signer.sign(str(last_row)) if last_row > COACH_ROW_BATCH else ""
         self.coach_fields = []

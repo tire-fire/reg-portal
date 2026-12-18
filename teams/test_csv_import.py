@@ -3,6 +3,7 @@ from unittest.mock import patch
 
 from django.db import connection, transaction
 from django.test import TestCase, TransactionTestCase, skipUnlessDBFeature
+from django.urls import reverse
 
 from accounts.models import User
 from core import csv_tools
@@ -114,6 +115,28 @@ class CsvImportLockTests(TransactionTestCase):
             Team.objects.filter(season=season).values_list("region_id", flat=True),
             [lower.pk, higher.pk],
         )
+
+    def test_region_changelist_in_reverse_order_waits_before_editing_either_row(self):
+        lower = Region.objects.create(code="lower", name="Z Region")
+        higher = Region.objects.create(code="higher", name="A Region")
+        self.client.force_login(User.objects.create_superuser(email="admin@example.org", password=None))
+        url = reverse("admin:core_region_changelist")
+        data = {
+            "_save": "Save", "form-TOTAL_FORMS": "2", "form-INITIAL_FORMS": "2",
+            "form-0-id": higher.pk, "form-0-order": 1,
+            "form-1-id": lower.pk, "form-1-order": 2,
+        }
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with transaction.atomic(), connection.cursor() as cursor:
+                Region.objects.select_for_update().get(pk=lower.pk)
+                edit = submit_blocked(pool, self.client.post, url, data)
+                cursor.execute("SET LOCAL lock_timeout = '1s'")
+                csv_tools.run(RegionCsv(None, None), "code,name\nlower,Updated Z\nhigher,Updated A\n", commit=True)
+            self.assertRedirects(edit.result(timeout=5), url, fetch_redirect_response=False)
+        lower.refresh_from_db()
+        higher.refresh_from_db()
+        self.assertEqual((lower.name, lower.order), ("Updated Z", 2))
+        self.assertEqual((higher.name, higher.order), ("Updated A", 1))
 
     def test_rejected_groups_do_not_wait_for_an_unrelated_season_write(self):
         Season.objects.filter(is_current=True).update(is_current=False)

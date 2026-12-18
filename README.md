@@ -205,7 +205,9 @@ last).
 
 - **One team:** **Admin → Teams → Teams → +** opens the Add team page, for the school, region,
   captain and coaches. For large rosters, **Add coach rows** shows more fields without
-  creating the team. Add players on the team page afterwards.
+  creating the team. Region schedules support up to 500 coaches. If registration
+  questions leave too little room for the full roster, add optional players on
+  the team page afterwards.
 - **Many teams:** **Teams → ⋯ → Import CSV**. Use one row per person, with the columns
   `team, school_name, school_city, school_state, region, role, name, email, graduate`. Rows that
   share a `team` value form one team. `role` is `captain`, `coach`, `member` or `alternate`.
@@ -252,7 +254,8 @@ visible to Viewers.
   from Team Info → Documents. They can also **email an upload link** to a
   student. The link opens a page, with no account needed, where that student
   uploads only their own documents. It expires after 30 days and stops working
-  if the student's email changes.
+  if the student's email changes. The portal only sends a student a link when
+  they can still upload. Organizers can upload directly after a deadline.
 - **Review:** in **Admin → Teams → Documents**, staff accept or reject uploads.
   A rejection emails the team with your note. Missing or rejected required
   documents appear on the team checklist.
@@ -260,14 +263,16 @@ visible to Viewers.
   and run **Download selected as ZIP**.
 
 When a document or submission is deleted, the portal removes its file after the database
-change commits. If storage is unavailable, run `python manage.py retry_file_deletions`
+change commits. A shared blank form stays available until the last region requesting it
+removes the form. If storage is unavailable, run `python manage.py retry_file_deletions`
 with the same private storage mounted after service is restored. The command exits with
 an error if any attempted deletions failed; it can also run periodically.
 If a queued file is already missing, first verify that the **correct volume**
 is mounted, not just that the storage directory exists. Then run
 `python manage.py retry_file_deletions --confirm-storage-online` to clear those missing paths.
 Don't use this option in scheduled jobs: an offline volume can look empty.
-Drain the queue before rolling back the migration that created it.
+Before rolling back file cleanup migrations, pause writes and run the retry command
+to drain pending blank form checks and file deletions.
 
 ## Styling
 

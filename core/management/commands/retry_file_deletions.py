@@ -1,6 +1,6 @@
 from django.core.management.base import BaseCommand, CommandError
 
-from documents.models import PendingFileDeletion
+from documents.models import PendingFileDeletion, PendingTemplateDeletion
 
 
 class Command(BaseCommand):
@@ -14,6 +14,9 @@ class Command(BaseCommand):
         )
 
     def handle(self, confirm_storage_online=False, **options):
+        for candidate in PendingTemplateDeletion.objects.all():
+            candidate.queue_file()
+
         failed = 0
         for pending in PendingFileDeletion.objects.all():
             try:

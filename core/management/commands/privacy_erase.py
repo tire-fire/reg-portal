@@ -1,7 +1,7 @@
 from django.core.management.base import BaseCommand
 
 from core.privacy import erase_person, erase_plan
-from documents.models import PendingFileDeletion
+from documents.models import has_pending_file_deletions
 
 
 class Command(BaseCommand):
@@ -21,5 +21,5 @@ class Command(BaseCommand):
             self.stdout.write(self.style.SUCCESS("Database records erased."))
         else:
             self.stdout.write("Dry run: nothing changed. Run again with --yes to erase.")
-        if PendingFileDeletion.objects.exists():
+        if has_pending_file_deletions():
             self.stderr.write("File cleanup is pending on this portal. Run manage.py retry_file_deletions.")

@@ -14,7 +14,7 @@ from pathlib import Path
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.files.storage import FileSystemStorage
-from django.db import models, transaction
+from django.db import connections, models, transaction
 from django.utils.functional import LazyObject
 
 
@@ -59,19 +59,76 @@ class PendingFileDeletion(models.Model):
 
     def remove_file(self, *, confirm_storage_online=False):
         using = self._state.db
-        with transaction.atomic(using=using):
-            # Claim with a write on both SQLite and PostgreSQL. An unlink failure
-            # rolls back the claim; a competing retry sees zero rows after success.
-            deleted, _ = PendingFileDeletion.objects.using(using).filter(pk=self.pk).delete()
-            if not deleted:
+        pending = PendingFileDeletion.objects.using(using).filter(pk=self.pk)
+        if connections[using].vendor == "sqlite":
+            import fcntl
+
+            if not pending.exists():
                 return
+            # Serialize SQLite cleanup workers on the existing volume, not the
+            # database writer. Never create lock files on a bare mountpoint.
+            root = os.open(private_storage.location, os.O_RDONLY | os.O_DIRECTORY)
             try:
-                Path(private_storage.path(self.name)).unlink()
-            except FileNotFoundError:
-                if not confirm_storage_online:
-                    raise
-                # Resolving "." requires search access to the root as a directory.
-                os.stat(os.path.join(private_storage.location, "."))
+                fcntl.flock(root, fcntl.LOCK_EX)
+                if pending.exists():
+                    self._unlink(confirm_storage_online)
+                    pending.delete()
+            finally:
+                os.close(root)
+        else:
+            with transaction.atomic(using=using):
+                deleted, _ = pending.delete()
+                if deleted:
+                    self._unlink(confirm_storage_online)
+
+    def _unlink(self, confirm_storage_online):
+        try:
+            Path(private_storage.path(self.name)).unlink()
+        except FileNotFoundError:
+            if not confirm_storage_online:
+                raise
+            # Resolving "." requires search access to the root as a directory.
+            os.stat(os.path.join(private_storage.location, "."))
+
+
+class PendingTemplateDeletion(models.Model):
+    """One candidate per deleted requirement, without locking sharing rows."""
+
+    requirement_id = models.BigIntegerField(primary_key=True)
+    name = models.CharField(max_length=255, db_index=True)
+
+    @classmethod
+    def schedule(cls, requirement_id, name, using):
+        candidate = cls.objects.using(using).create(requirement_id=requirement_id, name=name)
+        transaction.on_commit(candidate._remove_file, using=using, robust=True)
+
+    def queue_file(self):
+        using = self._state.db
+        candidates = PendingTemplateDeletion.objects.using(using).filter(name=self.name)
+        with transaction.atomic(using=using):
+            if connections[using].vendor == "postgresql":
+                # Serialize handoff for this path only, after the deletion commits.
+                with connections[using].cursor() as cursor:
+                    cursor.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                                   [f"template cleanup:{self.name}"])
+            deleted, _ = candidates.filter(pk=self.pk).delete()
+            if not deleted or DocumentRequirement.objects.using(using).filter(template=self.name).exists():
+                return None
+
+            # No references remain, so all candidates for this path are committed.
+            # Hand them off atomically to the ordinary, deduplicated unlink queue.
+            candidates.delete()
+            pending, _ = PendingFileDeletion.objects.using(using).get_or_create(name=self.name)
+            return pending
+
+    def _remove_file(self):
+        pending = self.queue_file()
+        if pending is not None:
+            pending.remove_file()
+
+
+def has_pending_file_deletions():
+    return PendingFileDeletion.objects.exists() or PendingTemplateDeletion.objects.exists()
 
 
 def document_path(instance, filename):

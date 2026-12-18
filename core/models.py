@@ -3,7 +3,7 @@ from pathlib import Path
 
 from django.conf import settings
 from django.core.exceptions import ObjectDoesNotExist, ValidationError
-from django.core.validators import RegexValidator
+from django.core.validators import MaxValueValidator, RegexValidator
 from django.db import models
 from django.db.models import Q
 from django.utils import timezone
@@ -475,6 +475,10 @@ class CustomField(models.Model):
             })
 
 
+# Keep coach pairs from consuming the entire registration POST budget.
+_COACH_LIMIT = MaxValueValidator(500)
+
+
 class RegionSchedule(models.Model):
     """A region's deadlines and team rules for one season. Set by region leaders.
 
@@ -505,9 +509,9 @@ class RegionSchedule(models.Model):
     )
     one_team_per_school = models.BooleanField(null=True, blank=True)
     min_coaches = models.PositiveIntegerField(
-        null=True, blank=True, help_text="0 makes coaches optional."
+        null=True, blank=True, help_text="0 makes coaches optional.", validators=[_COACH_LIMIT],
     )
-    max_coaches = models.PositiveIntegerField(null=True, blank=True)
+    max_coaches = models.PositiveIntegerField(null=True, blank=True, validators=[_COACH_LIMIT])
 
     class Meta:
         ordering = ["season", "region__order", "region__name"]
@@ -554,8 +558,10 @@ class PortalSettings(models.Model):
     one_team_per_school = models.BooleanField(
         default=True, help_text="Otherwise a school can register more teams after a warning."
     )
-    min_coaches = models.PositiveIntegerField(default=1, help_text="0 makes coaches optional.")
-    max_coaches = models.PositiveIntegerField(default=2)
+    min_coaches = models.PositiveIntegerField(
+        default=1, help_text="0 makes coaches optional.", validators=[_COACH_LIMIT],
+    )
+    max_coaches = models.PositiveIntegerField(default=2, validators=[_COACH_LIMIT])
     staff_notification_email = models.EmailField(
         blank=True, help_text="Gets an email when a team is ready for review."
     )

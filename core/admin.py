@@ -83,6 +83,18 @@ class RegionAdmin(CsvAdminMixin, ModelAdmin):
         ("Registration", {"fields": ["active", "selectable_at_registration", "order"]}),
     ]
 
+    def changelist_view(self, request, extra_context=None):
+        if request.method == "POST" and "_save" in request.POST:
+            with transaction.atomic():
+                return super().changelist_view(request, extra_context)
+        return super().changelist_view(request, extra_context)
+
+    def _get_list_editable_queryset(self, request, prefix):
+        # Lock before binding in the same order as region and team CSVs. Django
+        # matches posted forms by PK, independently of the display order.
+        edited = super()._get_list_editable_queryset(request, prefix)
+        return edited.order_by("pk").select_for_update()
+
     def get_fieldsets(self, request, obj=None):
         fieldsets = super().get_fieldsets(request, obj)
         if obj is None:  # adding: no link yet

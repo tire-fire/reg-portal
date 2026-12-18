@@ -11,7 +11,7 @@
 | C1 | High | Registration loses the region at login. Offer login first and preserve the original registration path for all login links. |
 | C3 L3 | Medium | Competition list links to denied details for viewers and to Team Info for staff. Respect existing permissions and return to the correct record. |
 | C4 P4 H4 O3 | Medium | `core/views.py`, `events/`: past archive is unbounded and detail loses filters. Page past results deterministically, omit unused bodies, preserve filter and page context. |
-| H1 | Medium | CSV confirmation URL-encoding can exceed the request cap. Use multipart confirmation to avoid percent expansion without persisting a second server-side copy of personal data. |
+| H1 | Medium | Large UTF-8 CSVs can preview but fail on confirmation. Both team and setup imports use multipart forms for upload and confirmation so the browser does not percent-encode the CSV. |
 | H3 | Medium | Registration renders one coach even when more are required without JS. Supply enough server-rendered rows, preserving entered data. |
 | L1 | High | Document notice omits viewers and private links and promises deletion timing. Describe actual access; refer retention to policy. |
 | L2 | Medium | Public registration links check the season but not regional windows. Share actual availability across entry points. |
@@ -31,13 +31,16 @@
 | O4 | Low | Shared assets lack immutable caching. Use WhiteNoise compressed manifest storage, collect in the container build, and keep tests runnable without a manifest. Configured logos must be included at collection time. |
 | P2 | Medium | Editing or removing a duplicate registration email leaves stale errors on peers. Reconcile affected local errors without removing independent server feedback. |
 
-## Disposition and evidence
+## Verification
 
-Implemented all 26 entries. For M2, successful uploads keep the existing redirect and identify the saved item and file in feedback; failed uploads focus the affected row. No change to authorization or document retention.
+- H1: `CsvToolTests.test_multibyte_event_csv_can_be_confirmed_from_preview` checks the rendered confirmation form's encoding and imports 17 events from a multibyte CSV just under 2 MiB.
+- M2: Successful uploads redirect and name the saved file. Failed uploads keep the current row in view when it is still available.
+
+### Original UX pass (before cleanup)
 
 - Scoped Django tests: 222 passed, one PostgreSQL-only concurrency case skipped under SQLite. Includes regional windows, role boundaries, competition counts with replacement history and overlapping memberships, invalid forms, upload retries and filtered archives.
 - Collected static assets and compiled the HTML templates. WebKit checked 26 rendered states at 360 and 1280 CSS pixels: no page-width overflow or broken in-page links in public main content. Checked focus on the error summary, its first field link, and upload errors; duplicate correction by edit and removal; staff sign-in jump; CSV replacement by keyboard; and past-event page and region preservation.
 - With scripts blocked, both required coach rows and their submitted values were present on retry, and disclosure text fields remained available. With scripts enabled, choosing No and then Yes preserved the disclosure during correction.
 - Region admin Edit link measured 6.47:1 in light mode and 9.04:1 in dark mode. A two-season schedule list fetched calendar dates in one query. Competition summary counts used one query for an already-loaded team.
-- A 2,040,402-byte multibyte event CSV previewed and imported all 17 records using multipart confirmation in a rolled-back transaction. Checked mixed and invalid team previews, invitation settings and event warnings.
-- Limits: no live SSO, production data, physical devices or screen reader testing. Pyflakes flagged existing unused imports in `documents/tests.py`, `teams/forms.py` and `teams/views.py`.
+- Checked mixed and invalid team previews, invitation settings and event warnings.
+- Limits: no live SSO, production data, physical devices or screen reader testing.

@@ -51,7 +51,7 @@ class ReminderForm(forms.Form):
     message = forms.CharField(
         widget=UnfoldAdminTextareaWidget(attrs={"rows": 5}), required=False, max_length=4000,
         help_text="Your message, at the top of the email. Captains and coaches get the team's list; students "
-        "who still owe a document get their own upload link.",
+        "get a private link for outstanding documents they can still upload.",
     )
 
     def __init__(self, *args, items, **kwargs):

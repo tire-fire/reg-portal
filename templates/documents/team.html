@@ -4,7 +4,7 @@
 <div class="upload-page">
   {% if is_team_member %}
   <a class="back-link" href="{% url 'teams:dashboard' %}?team={{ team.team_id }}">Back to Team Info</a>
-  {% else %}
+  {% elif can_view_admin_team %}
   <a class="back-link" href="{% url 'admin:teams_team_change' team.pk %}">Back to team record</a>
   {% endif %}
   <hgroup>
